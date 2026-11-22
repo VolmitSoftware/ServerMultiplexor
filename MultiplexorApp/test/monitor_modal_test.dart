@@ -160,6 +160,7 @@ void main() {
         InstanceModalAction.pullToLocal,
         InstanceModalAction.profile,
         InstanceModalAction.pushToRemote,
+        InstanceModalAction.uploadJar,
         InstanceModalAction.addons,
         InstanceModalAction.backups,
         InstanceModalAction.settings,
@@ -273,6 +274,16 @@ void main() {
       expect(modalActionIdForHotkey(stopped.hitboxes, 'z'), isNull);
       expect(modalActionIdForHotkey(stopped.hitboxes, ''), isNull);
       expect(modalActionIdForHotkey(stopped.hitboxes, 'ss'), isNull);
+    });
+
+    test('Remote cards offer Upload jar on u; Local cards keep Update', () {
+      final MonitorFrame remote = instanceOverlay(remote: true);
+      final MonitorFrame local = instanceOverlay(state: RuntimeState.stopped);
+
+      expect(plainRows(remote).join('\n'), contains('[u] Upload jar'));
+      expect(modalActionIdForHotkey(remote.hitboxes, 'u'), 'im:uploadJar');
+      expect(plainRows(local).join('\n'), isNot(contains('Upload jar')));
+      expect(modalActionIdForHotkey(local.hitboxes, 'u'), 'im:update');
     });
 
     test('keeps every visible card hotkey unique', () {
@@ -676,6 +687,20 @@ void main() {
       );
     });
 
+    test('a press on the card or scrim keeps the focused button marked', () {
+      for (final String hovered in <String>[modalScrimHitId, modalCardHitId]) {
+        final List<String> rows = instanceOverlay(
+          selectedId: 'im:restart',
+          hoveredId: hovered,
+        ).rows.map(Ansi.strip).toList();
+        expect(
+          rows.where((String row) => row.contains('▸')),
+          hasLength(1),
+          reason: 'hovering $hovered',
+        );
+      }
+    });
+
     test('returns null when a modal has no enabled button hitboxes', () {
       expect(
         moveModalSelection(const <MonitorHitbox>[], null, ModalMove.down),
@@ -975,20 +1000,25 @@ void main() {
       expect(plainRows(frame).join('\n'), isNot(contains('New')));
     });
 
-    test('offers account, files, create-many, and bulk actions remotely', () {
-      final MonitorFrame frame = workspaceOverlay(remote: true);
-      expect(buttonIds(frame), <String>{
-        'wm:connect',
-        'wm:files',
-        'wm:createMany',
-        'wm:bulkActions',
-      });
-      final String text = plainRows(frame).join('\n');
-      expect(text, contains('[c] Connection'));
-      expect(text, contains('[f] Files'));
-      expect(text, contains('[m] Create many'));
-      expect(text, contains('[b] Bulk actions'));
-    });
+    test(
+      'offers account, files, create-many, bulk actions and Projects remotely',
+      () {
+        final MonitorFrame frame = workspaceOverlay(remote: true);
+        expect(buttonIds(frame), <String>{
+          'wm:connect',
+          'wm:files',
+          'wm:createMany',
+          'wm:bulkActions',
+          'wm:projects',
+        });
+        final String text = plainRows(frame).join('\n');
+        expect(text, contains('[c] Connection'));
+        expect(text, contains('[f] Files'));
+        expect(text, contains('[m] Create many'));
+        expect(text, contains('[b] Bulk actions'));
+        expect(text, contains('[j] Projects'));
+      },
+    );
   });
 
   group('overlayModal tones', () {

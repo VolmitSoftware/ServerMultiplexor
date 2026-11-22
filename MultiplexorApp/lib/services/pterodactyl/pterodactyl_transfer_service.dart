@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import '../../utils/terminal/term_io.dart';
 import '../storage_settings.dart';
 import 'pterodactyl_models.dart';
 import 'pterodactyl_service.dart';
@@ -51,6 +53,7 @@ final class PterodactylTransferService {
         const PterodactylTransferFileEngine(),
     PterodactylTransferLinkStore linkStore =
         const PterodactylTransferLinkStore(),
+    Stream<Object?> Function()? interruptSignals,
   }) : _metadataDirectoryPath = metadataDirectoryPath,
        _baselineStore = PterodactylTransferBaselineStore(
          metadataDirectoryPath: metadataDirectoryPath,
@@ -63,7 +66,8 @@ final class PterodactylTransferService {
        _temporaryDirectoryDeleter =
            temporaryDirectoryDeleter ?? _deleteTemporaryDirectory,
        _fileEngine = fileEngine,
-       _linkStore = linkStore;
+       _linkStore = linkStore,
+       _interruptSignals = interruptSignals ?? _processInterrupts;
 
   final String _metadataDirectoryPath;
   final PterodactylTransferBaselineStore _baselineStore;
@@ -76,11 +80,40 @@ final class PterodactylTransferService {
   final PterodactylTransferFileEngine _fileEngine;
   final PterodactylTransferLinkStore _linkStore;
 
+  /// Ctrl+C and termination requests observed while Remote files may change.
+  final Stream<Object?> Function() _interruptSignals;
+
   static const String _driveRaceWarning =
       'Close files for this server in Multiplexor Drive before transferring; '
       'another SFTP client can still change Remote files during the operation.';
   static const Duration _startOfflineAcceptanceGrace = Duration(seconds: 10);
   static final Set<String> _heldTransferLocks = <String>{};
+  static final Map<String, Directory> _tempSessions = <String, Directory>{};
+  static final Set<String> _ownTempSessionNames = <String>{};
+  static final List<RandomAccessFile> _tempSessionLocks = <RandomAccessFile>[];
+  static const Duration _legacyTempAge = Duration(days: 1);
+
+  static Stream<Object?> _processInterrupts() {
+    final List<StreamSubscription<ProcessSignal>> watches =
+        <StreamSubscription<ProcessSignal>>[];
+    late final StreamController<Object?> signals;
+    signals = StreamController<Object?>(
+      onListen: () {
+        for (final ProcessSignal signal in <ProcessSignal>[
+          ProcessSignal.sigint,
+          if (!Platform.isWindows) ProcessSignal.sigterm,
+        ]) {
+          watches.add(signal.watch().listen(signals.add));
+        }
+      },
+      onCancel: () async {
+        for (final StreamSubscription<ProcessSignal> watch in watches) {
+          await watch.cancel();
+        }
+      },
+    );
+    return signals.stream;
+  }
 
   Future<PterodactylTransferPlan> planPull({
     required String profileId,
@@ -94,9 +127,10 @@ final class PterodactylTransferService {
     final String consumer = await _localInstances.currentConsumer();
     final PterodactylTransferRemoteTarget target = await _resolveStableTarget(
       profileId: _requiredName(profileId, noun: 'profile'),
-      serverIdentifier: _requiredName(serverIdentifier, noun: 'remote server'),
+      serverIdentifier: _requiredSelector(serverIdentifier),
       operation: 'Pull',
     );
+    await _requireNoIncompleteTransfer(target);
     await _requireRemoteOffline(target, operation: 'Pull');
     final List<String> warnings = <String>[_driveRaceWarning];
     _BackendSnapshot? snapshot;
@@ -149,6 +183,7 @@ final class PterodactylTransferService {
       'local-name:${plan.localConsumer}:${plan.localInstanceName}',
       'remote:${plan.profileId}:${plan.serverUuid}',
     ]);
+    final _InterruptGuard interrupts = _InterruptGuard(_interruptSignals());
     PterodactylLocalInstance? local;
     PterodactylTransferBackendSession? backend;
     _BackendSnapshot? snapshot;
@@ -159,6 +194,7 @@ final class PterodactylTransferService {
         approved,
         operation: 'Pull',
       );
+      await _requireNoIncompleteTransfer(target, locked: true);
       await _requireRemoteOffline(target, operation: 'Pull');
       backend = await _remoteGateway.openBackend(target);
       snapshot = await _captureBackend(
@@ -176,6 +212,7 @@ final class PterodactylTransferService {
       }
       await _closeBackend(backend, warnings);
       backend = null;
+      interrupts.check();
       local = await _localInstances.createStopped(
         plan.localInstanceName,
         consumer: plan.localConsumer,
@@ -199,10 +236,10 @@ final class PterodactylTransferService {
         source: snapshot.transferable,
         targetRootPath: local.path,
         changes: actualChanges,
-        mode: PterodactylTransferMode.mirror,
         operationId: _operationId(target),
         replaceDestinationLinks: true,
       );
+      interrupts.check();
       if (!_writeLaunchMetadata(local, target)) {
         final String argsFileName = Platform.isWindows
             ? 'win_args.txt'
@@ -243,6 +280,9 @@ final class PterodactylTransferService {
           );
         }
       }
+      if (interrupts.triggered) {
+        throw StateError('Pull interrupted; no Local instance was created.');
+      }
       Error.throwWithStackTrace(error, stackTrace);
     } finally {
       try {
@@ -256,6 +296,7 @@ final class PterodactylTransferService {
           );
         }
       } finally {
+        await interrupts.close();
         locks.release();
       }
     }
@@ -303,6 +344,7 @@ final class PterodactylTransferService {
       expectedUuid: selection.expectedUuid,
       operation: 'Push',
     );
+    await _requireNoIncompleteTransfer(target);
     final PterodactylTransferRemoteState remoteState = await _remoteGateway
         .state(target);
     if (remoteState != PterodactylTransferRemoteState.offline &&
@@ -697,6 +739,7 @@ final class PterodactylTransferService {
     required bool startIfStopped,
     required bool newTarget,
     String? approvedSourceFingerprint,
+    _ResumeState? resume,
   }) async {
     final PterodactylLocalInstance local = await _localInstances.resolve(
       initialPlan.localInstanceName,
@@ -736,13 +779,16 @@ final class PterodactylTransferService {
       'local:${local.consumer}:${_canonicalPath(local.path)}',
       'remote:${approved.profileId}:${approved.uuid}',
     ]);
+    // Held until the push commits or rolls back: Ctrl+C must not end the
+    // process between a half-written Remote file and its restore.
+    final _InterruptGuard interrupts = _InterruptGuard(_interruptSignals());
     PterodactylTransferBackendSession? backend;
     _BackendSnapshot? authoritativeSnapshot;
     _BackendSnapshot? preApplySnapshot;
     _BackendSnapshot? verificationSnapshot;
     Directory? stage;
     final List<Directory> failedSnapshots = <Directory>[];
-    _TransferBackup? backup;
+    _TransferBackup? backup = resume?.backup;
     bool keepBackup = true;
     bool remoteMutationStarted = false;
     bool committed = false;
@@ -752,6 +798,9 @@ final class PterodactylTransferService {
     late PterodactylTransferPlan authoritativePlan;
     PterodactylTransferFileManifest? baseline;
     try {
+      if (resume != null) {
+        _requireUnfinishedRecord(resume.backup.recoveryManifestPath);
+      }
       final PterodactylLocalInstance lockedLocal = await _localInstances
           .resolve(local.name, consumer: initialPlan.localConsumer);
       _requireLocalIdentity(
@@ -779,6 +828,11 @@ final class PterodactylTransferService {
         );
       }
       target = await _recheckStableTarget(approved, operation: 'Push');
+      await _requireNoIncompleteTransfer(
+        target,
+        locked: true,
+        resuming: resume?.backup.recoveryManifestPath,
+      );
       baseline = initialPlan.mode == PterodactylTransferMode.update
           ? _readCommonBaseline(local, target)
           : null;
@@ -804,7 +858,7 @@ final class PterodactylTransferService {
         );
       }
 
-      if (initialPlan.isNoop) {
+      if (resume == null && initialPlan.isNoop) {
         backend = await _remoteGateway.openBackend(target);
         authoritativeSnapshot = await _captureBackend(
           target,
@@ -870,6 +924,7 @@ final class PterodactylTransferService {
         await _remoteGateway.stop(target);
         await _waitUntilOffline(target);
       }
+      interrupts.check();
       target = await _recheckStableTarget(target, operation: 'Push');
       await _requireRemoteOffline(target, operation: 'Push');
       backend ??= await _remoteGateway.openBackend(target);
@@ -882,17 +937,27 @@ final class PterodactylTransferService {
       );
       target = await _recheckStableTarget(target, operation: 'Push');
       await _requireRemoteOffline(target, operation: 'Push');
+      // A resumed push plans against the Remote as its backup recorded it.
       authoritativePlan = _planFromManifests(
         initialPlan: initialPlan,
         local: local,
         target: target,
         source: source,
-        destination: authoritativeSnapshot.transferable,
+        destination: resume == null
+            ? authoritativeSnapshot.transferable
+            : await _scanRemoteTransfer(resume.backup.backupPath),
         targetWasRunning: wasRunning,
         baseline: baseline,
       );
       _requireAuthoritativePlan(initialPlan, authoritativePlan);
-      if (authoritativePlan.isNoop) {
+      if (resume != null) {
+        _verifyUntouchedRemote(
+          before: resume.before,
+          after: authoritativeSnapshot.full,
+          changes: authoritativePlan.changes,
+        );
+      }
+      if (resume == null && authoritativePlan.isNoop) {
         await _closeBackend(backend, cleanupWarnings);
         backend = null;
         final List<String> warnings = cleanupWarnings;
@@ -934,10 +999,22 @@ final class PterodactylTransferService {
 
       final String operationId = _operationId(target);
       keepBackup = StorageSettings(_metadataDirectoryPath).keepDownloads;
-      backup = await _createBackupFromSnapshot(
+      interrupts.check();
+      backup ??= await _createBackupFromSnapshot(
         target: target,
         snapshot: authoritativeSnapshot,
         operationId: operationId,
+        record: _TransferRecord(
+          localInstanceName: local.name,
+          localConsumer: local.consumer,
+          localInstancePath: initialPlan.localInstancePath,
+          mode: authoritativePlan.mode,
+          sourceFingerprint: source.fingerprint,
+          remoteWasRunning: wasRunning,
+          relink: relink,
+          startIfStopped: startIfStopped,
+          changes: authoritativePlan.changes,
+        ),
       );
       final PterodactylTransferFileManifest transferSource =
           authoritativePlan.mode == PterodactylTransferMode.mirror
@@ -971,10 +1048,28 @@ final class PterodactylTransferService {
       target = await _recheckStableTarget(target, operation: 'Push');
       await _requireRemoteOffline(target, operation: 'Push');
 
+      interrupts.check();
+      _writeRecoveryManifest(backup, status: 'applying');
       remoteMutationStarted = true;
+      // An upload that already finished when Ctrl+C arrives is verified and
+      // committed; one cut short fails here and is rolled back below.
+      final Map<String, PterodactylTransferFileEntry> present =
+          preApplySnapshot.full.files;
       await backend.applyFrom(
         sourcePath: stage.path,
         mode: authoritativePlan.mode,
+        // A resumed plan comes from the backup, so the crashed run may have
+        // deleted some of these already; deleting a missing file fails.
+        deletePaths: authoritativePlan.mode == PterodactylTransferMode.update
+            ? <String>[
+                for (final PterodactylTransferChange change
+                    in authoritativePlan.changes)
+                  if (change.kind == PterodactylTransferChangeKind.delete &&
+                      change.entryKind == PterodactylTransferEntryKind.file &&
+                      present.containsKey(change.path))
+                    change.path,
+              ]
+            : const <String>[],
       );
       target = await _recheckStableTarget(target, operation: 'Push');
       await _requireRemoteOffline(target, operation: 'Push');
@@ -988,9 +1083,10 @@ final class PterodactylTransferService {
         source: transferSource,
         remote: verificationSnapshot.transferable,
         mode: authoritativePlan.mode,
+        changes: authoritativePlan.changes,
       );
       _verifyUntouchedRemote(
-        before: preApplySnapshot.full,
+        before: resume?.before ?? preApplySnapshot.full,
         after: verificationSnapshot.full,
         changes: authoritativePlan.changes,
       );
@@ -1001,10 +1097,13 @@ final class PterodactylTransferService {
       await _requireRemoteOffline(target, operation: 'Push commit');
       committed = true;
     } catch (error, stackTrace) {
+      final bool interrupted = interrupts.triggered;
+      final String outcome = interrupted ? 'Push interrupted' : 'Push failed';
       if (remoteMutationStarted &&
           !committed &&
           backup != null &&
           backend != null) {
+        final String backupName = backup.name;
         Object? rollbackFailure;
         try {
           target = await _prepareRemoteForRollback(target);
@@ -1057,7 +1156,7 @@ final class PterodactylTransferService {
             _writeRecoveryManifest(
               backup,
               status: 'rolled_back',
-              failure: '$error',
+              failure: interrupted ? 'interrupted' : '$error',
             );
           } catch (manifestError) {
             manifestWarning = '$manifestError';
@@ -1082,15 +1181,13 @@ final class PterodactylTransferService {
               runtimeFailure = '$restoreError';
             }
           }
-          if (manifestWarning != null || runtimeFailure != null) {
-            throw StateError(
-              'Push failed, Remote rollback was verified'
-              '${runtimeFailure == null ? '' : ', but runtime restoration failed: $runtimeFailure'}'
-              '${manifestWarning == null ? '' : '. Recovery metadata warning: $manifestWarning'}'
-              '. Original failure: $error',
-            );
-          }
-          Error.throwWithStackTrace(error, stackTrace);
+          throw StateError(
+            '$outcome. Remote files were restored from backup $backupName, '
+            'which is kept as the restore point'
+            '${runtimeFailure == null ? '' : ', but runtime restoration failed: $runtimeFailure'}'
+            '${manifestWarning == null ? '' : '. Recovery metadata warning: $manifestWarning'}'
+            '${interrupted ? '.' : '. Original failure: $error'}',
+          );
         }
         bool recoveryOffline = false;
         try {
@@ -1103,18 +1200,28 @@ final class PterodactylTransferService {
           _writeRecoveryManifest(
             backup,
             status: 'rollback_failed',
-            failure: '$error',
+            failure: interrupted ? 'interrupted' : '$error',
             rollbackFailure: '$rollbackFailure',
           );
         } catch (_) {
           // Preserve the actual Remote recovery failure.
         }
         throw StateError(
-          'Push failed and automatic rollback verification also failed. '
+          '$outcome and automatic rollback verification also failed. '
           '${recoveryOffline ? 'Remote was left stopped.' : 'Remote runtime state could not be verified.'} '
-          'Recovery manifest: '
+          'Backup $backupName is kept as the restore point; push or pull '
+          'this server again to restore it. Recovery manifest: '
           '${backup.recoveryManifestPath}. Original failure: $error. '
           'Rollback failure: $rollbackFailure',
+        );
+      }
+      // No Remote file changed, so a backup taken for this push restores
+      // nothing. A resumed push keeps the original restore point.
+      if (backup != null && resume == null) {
+        await _cleanupPrivateDirectory(
+          Directory(p.dirname(backup.recoveryManifestPath)),
+          cleanupWarnings,
+          noun: 'Unused Remote backup',
         );
       }
       if (wasRunning) {
@@ -1122,10 +1229,13 @@ final class PterodactylTransferService {
           await _restorePriorRunningState(target);
         } catch (restoreError) {
           throw StateError(
-            'Push failed before upload, and prior Remote runtime restoration '
+            '$outcome before upload, and prior Remote runtime restoration '
             'could not be verified: $restoreError. Original failure: $error',
           );
         }
+      }
+      if (interrupted) {
+        throw StateError('Push interrupted before any Remote file changed.');
       }
       Error.throwWithStackTrace(error, stackTrace);
     } finally {
@@ -1149,7 +1259,10 @@ final class PterodactylTransferService {
           );
         }
       } finally {
-        if (!committed) locks.release();
+        if (!committed) {
+          await interrupts.close();
+          locks.release();
+        }
       }
     }
 
@@ -1205,8 +1318,382 @@ final class PterodactylTransferService {
         warnings: warnings,
       );
     } finally {
+      await interrupts.close();
       locks.release();
     }
+  }
+
+  /// The unfinished Push recorded for this Remote, if any, without changing
+  /// files. Stale backups whose upload never started are removed.
+  Future<PterodactylIncompleteTransfer?> findIncompleteTransfer({
+    required String profileId,
+    required String serverIdentifier,
+  }) async {
+    final PterodactylTransferRemoteTarget target = await _resolveStableTarget(
+      profileId: _requiredName(profileId, noun: 'profile'),
+      serverIdentifier: _requiredSelector(serverIdentifier),
+      operation: 'Transfer check',
+    );
+    final _TransferLockSet locks = _acquireTransferLocks(<String>[
+      'remote:${target.profileId}:${target.uuid}',
+    ]);
+    try {
+      return (await _incompleteTransferFor(target))?.toPublic();
+    } finally {
+      locks.release();
+    }
+  }
+
+  /// Finishes a Push that stopped part-way. Local files must still match that
+  /// Push; the Remote may differ from its backup only in the planned paths.
+  Future<PterodactylTransferResult> resumeIncompleteTransfer(
+    PterodactylIncompleteTransfer unfinished,
+  ) async {
+    final _TransferBackup backup = _readRecoveryManifest(
+      unfinished.recoveryManifestPath,
+    );
+    final _TransferRecord? record = backup.record;
+    if (record == null) {
+      throw StateError(
+        'Backup ${backup.name} predates resumable records; restore it '
+        'instead.',
+      );
+    }
+    final PterodactylLocalInstance local = await _localInstances.resolve(
+      record.localInstanceName,
+      consumer: record.localConsumer,
+    );
+    _requireLocalIdentity(
+      local,
+      consumer: record.localConsumer,
+      expectedPath: record.localInstancePath,
+    );
+    if (await _localInstances.isRunning(local)) {
+      throw StateError('Resume requires Local ${local.name} to be stopped.');
+    }
+    final PterodactylTransferRemoteTarget target = await _resolveStableTarget(
+      profileId: backup.target.profileId,
+      serverIdentifier: backup.target.identifier,
+      expectedUuid: backup.target.uuid,
+      operation: 'Resume',
+    );
+    final PterodactylTransferFileManifest before = await _verifiedBackup(
+      backup,
+    );
+    final PterodactylTransferFileManifest source = await _scanLocalTransfer(
+      local,
+    );
+    final PterodactylTransferFileManifest beforeTransferable =
+        await _scanRemoteTransfer(backup.backupPath);
+    final PterodactylTransferPlan plan = _plan(
+      direction: PterodactylTransferDirection.push,
+      mode: record.mode,
+      localInstanceName: local.name,
+      localConsumer: local.consumer,
+      localInstancePath: _canonicalPath(local.path),
+      target: target,
+      targetExists: true,
+      targetWasRunning: false,
+      sourceFingerprint: source.fingerprint,
+      changes: _fileEngine.diff(
+        source: source,
+        target: beforeTransferable,
+        mode: record.mode,
+        baseline: record.mode == PterodactylTransferMode.update
+            ? _readCommonBaseline(local, target)
+            : null,
+      ),
+      destination: beforeTransferable,
+    );
+    if (source.fingerprint != record.sourceFingerprint ||
+        !_sameChanges(plan.changes, record.changes)) {
+      throw StateError(
+        'Local ${local.name} changed since the unfinished Push. Restore '
+        'backup ${backup.name} instead.',
+      );
+    }
+    return _executePush(
+      initialPlan: plan,
+      relink: record.relink,
+      restorePreviousRunningState: true,
+      startIfStopped: record.startIfStopped || record.remoteWasRunning,
+      newTarget: false,
+      resume: _ResumeState(backup: backup, before: before),
+    );
+  }
+
+  /// Puts back the Remote files saved before an unfinished Push and verifies
+  /// them against the backup. A Remote that was running is started again.
+  Future<PterodactylTransferRestoreResult> restoreIncompleteTransfer(
+    PterodactylIncompleteTransfer unfinished,
+  ) async {
+    final _TransferBackup recorded = _readRecoveryManifest(
+      unfinished.recoveryManifestPath,
+    );
+    final PterodactylTransferRemoteTarget approved = await _resolveStableTarget(
+      profileId: recorded.target.profileId,
+      serverIdentifier: recorded.target.identifier,
+      expectedUuid: recorded.target.uuid,
+      operation: 'Restore',
+    );
+    final _TransferLockSet locks = _acquireTransferLocks(<String>[
+      'remote:${approved.profileId}:${approved.uuid}',
+    ]);
+    final _InterruptGuard interrupts = _InterruptGuard(_interruptSignals());
+    _TransferBackup backup = recorded;
+    PterodactylTransferBackendSession? backend;
+    _BackendSnapshot? snapshot;
+    final List<Directory> failedSnapshots = <Directory>[];
+    final List<String> warnings = <String>[];
+    try {
+      backup = _requireUnfinishedRecord(recorded.recoveryManifestPath);
+      await _verifiedBackup(backup);
+      PterodactylTransferRemoteTarget target = await _prepareRemoteForRollback(
+        approved,
+      );
+      backend = await _remoteGateway.openBackend(target);
+      await backend.restoreFrom(backup.backupPath);
+      target = await _prepareRemoteForRollback(target);
+      snapshot = await _captureBackend(
+        target,
+        session: backend,
+        pendingCleanup: failedSnapshots,
+        cleanupWarnings: warnings,
+      );
+      if (snapshot.full.fingerprint != backup.fingerprint) {
+        throw StateError(
+          'Restored Remote files do not match backup ${backup.name}.',
+        );
+      }
+      _retireRecoveryRecord(backup, status: 'restored');
+      await _closeBackend(backend, warnings);
+      backend = null;
+      final bool restarted = await _finishRuntimeState(
+        target,
+        shouldStart: backup.record?.remoteWasRunning ?? false,
+        warnings: warnings,
+      );
+      final bool keepBackup = StorageSettings(
+        _metadataDirectoryPath,
+      ).keepDownloads;
+      if (!keepBackup) {
+        await _cleanupPrivateDirectory(
+          Directory(p.dirname(backup.recoveryManifestPath)),
+          warnings,
+          noun: 'Remote backup',
+        );
+      }
+      return PterodactylTransferRestoreResult(
+        transfer: unfinished,
+        remoteRestarted: restarted,
+        backupKept: keepBackup,
+        warnings: warnings,
+      );
+    } catch (error, stackTrace) {
+      if (interrupts.triggered) {
+        throw StateError(
+          'Restore interrupted; backup ${backup.name} is still the restore '
+          'point.',
+        );
+      }
+      Error.throwWithStackTrace(error, stackTrace);
+    } finally {
+      try {
+        if (backend != null) await _closeBackend(backend, warnings);
+        await _cleanupSnapshot(snapshot, warnings);
+        for (final Directory directory in failedSnapshots) {
+          await _cleanupPrivateDirectory(
+            directory,
+            warnings,
+            noun: 'Remote snapshot',
+          );
+        }
+      } finally {
+        await interrupts.close();
+        locks.release();
+      }
+    }
+  }
+
+  /// Drops the record of an unfinished Push without touching the Remote, which
+  /// keeps the files it has now. The backup goes too unless downloads are
+  /// kept. Returns cleanup warnings.
+  Future<List<String>> discardIncompleteTransfer(
+    PterodactylIncompleteTransfer unfinished,
+  ) async {
+    final _TransferBackup recorded = _readRecoveryManifest(
+      unfinished.recoveryManifestPath,
+    );
+    // No Panel lookup: a server deleted from the Panel is a reason to discard.
+    final _TransferLockSet locks = _acquireTransferLocks(<String>[
+      'remote:${recorded.target.profileId}:${recorded.target.uuid}',
+    ]);
+    try {
+      final _TransferBackup backup = _requireUnfinishedRecord(
+        recorded.recoveryManifestPath,
+      );
+      _retireRecoveryRecord(backup, status: 'discarded');
+      final List<String> warnings = <String>[];
+      if (!StorageSettings(_metadataDirectoryPath).keepDownloads) {
+        await _cleanupPrivateDirectory(
+          Directory(p.dirname(backup.recoveryManifestPath)),
+          warnings,
+          noun: 'Remote backup',
+        );
+      }
+      return warnings;
+    } finally {
+      locks.release();
+    }
+  }
+
+  /// Another process may have resumed, restored, or discarded the Push since
+  /// its record was read, so callers holding the Remote lock read it again.
+  _TransferBackup _requireUnfinishedRecord(String manifestPath) {
+    if (FileSystemEntity.typeSync(manifestPath, followLinks: false) ==
+        FileSystemEntityType.notFound) {
+      throw StateError(
+        'This unfinished push was already handled by another Multiplexor '
+        'process.',
+      );
+    }
+    final _TransferBackup current = _readRecoveryManifest(manifestPath);
+    if (current.status != 'applying' && current.status != 'rollback_failed') {
+      throw StateError(
+        'The push recorded in backup ${current.name} was already handled '
+        '(${current.status}).',
+      );
+    }
+    return current;
+  }
+
+  /// Ends a recovery record. A legacy record without its Push plan is removed
+  /// rather than rewritten, since records are only ever written with one.
+  void _retireRecoveryRecord(_TransferBackup backup, {required String status}) {
+    if (backup.record == null) {
+      File(backup.recoveryManifestPath).deleteSync();
+      return;
+    }
+    _writeRecoveryManifest(backup, status: status);
+  }
+
+  Future<PterodactylTransferFileManifest> _verifiedBackup(
+    _TransferBackup backup,
+  ) async {
+    final PterodactylTransferFileManifest files = await _fileEngine.scan(
+      backup.backupPath,
+      allowSymlinks: false,
+    );
+    if (files.fingerprint != backup.fingerprint) {
+      throw StateError(
+        'Backup ${backup.name} no longer matches its recovery record.',
+      );
+    }
+    return files;
+  }
+
+  bool _sameChanges(
+    List<PterodactylTransferChange> current,
+    List<_RecordedChange> recorded,
+  ) {
+    String key(String entry, String kind, String path) => '$entry:$kind:$path';
+    final List<String> left =
+        current
+            .map(
+              (PterodactylTransferChange change) =>
+                  key(change.entryKind.name, change.kind.name, change.path),
+            )
+            .toList()
+          ..sort();
+    final List<String> right =
+        recorded
+            .map(
+              (_RecordedChange change) =>
+                  key(change.entryKind, change.kind, change.path),
+            )
+            .toList()
+          ..sort();
+    return left.length == right.length &&
+        Iterable<int>.generate(
+          left.length,
+        ).every((int index) => left[index] == right[index]);
+  }
+
+  Future<void> _requireNoIncompleteTransfer(
+    PterodactylTransferRemoteTarget target, {
+    bool locked = false,
+    String? resuming,
+  }) async {
+    final _TransferLockSet? locks = locked
+        ? null
+        : _acquireTransferLocks(<String>[
+            'remote:${target.profileId}:${target.uuid}',
+          ]);
+    try {
+      final _TransferBackup? unfinished = await _incompleteTransferFor(target);
+      if (unfinished == null ||
+          resuming != null &&
+              p.equals(unfinished.recoveryManifestPath, resuming)) {
+        return;
+      }
+      throw PterodactylIncompleteTransferException(unfinished.toPublic());
+    } finally {
+      locks?.release();
+    }
+  }
+
+  /// Reads every recovery record for [target]. Callers hold the Remote's
+  /// transfer lock, so no record belongs to a transfer still in progress.
+  Future<_TransferBackup?> _incompleteTransferFor(
+    PterodactylTransferRemoteTarget target,
+  ) async {
+    final Directory backups = Directory(
+      p.join(_metadataDirectoryPath, 'pterodactyl-transfers', 'backups'),
+    );
+    if (FileSystemEntity.typeSync(backups.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return null;
+    }
+    final List<_TransferBackup> unfinished = <_TransferBackup>[];
+    final List<Directory> entries =
+        backups.listSync(followLinks: false).whereType<Directory>().toList()
+          ..sort(
+            (Directory left, Directory right) =>
+                left.path.compareTo(right.path),
+          );
+    for (final Directory root in entries) {
+      final String manifestPath = p.join(root.path, 'recovery.json');
+      if (FileSystemEntity.typeSync(manifestPath, followLinks: false) !=
+          FileSystemEntityType.file) {
+        continue;
+      }
+      final _TransferBackup backup;
+      try {
+        backup = _readRecoveryManifest(manifestPath);
+      } on Object {
+        continue;
+      }
+      if (backup.target.profileId != target.profileId ||
+          backup.target.uuid != target.uuid) {
+        continue;
+      }
+      if (backup.status == 'applying' || backup.status == 'rollback_failed') {
+        unfinished.add(backup);
+      } else if (backup.status == 'prepared' && backup.record != null) {
+        // The process stopped after its backup and before any upload.
+        await _cleanupPrivateDirectory(
+          root,
+          <String>[],
+          noun: 'Unused Remote backup',
+        );
+      }
+    }
+    if (unfinished.isEmpty) return null;
+    unfinished.sort(
+      (_TransferBackup left, _TransferBackup right) =>
+          left.createdAt.compareTo(right.createdAt),
+    );
+    return unfinished.first;
   }
 
   Future<PterodactylTransferRemoteTarget> waitForNewTargetReady({
@@ -1599,7 +2086,6 @@ final class PterodactylTransferService {
           target: empty,
           mode: PterodactylTransferMode.update,
         ),
-        mode: PterodactylTransferMode.update,
         operationId: '$operationId-stage',
       );
       _hardenPrivateTree(stage.path);
@@ -1618,7 +2104,17 @@ final class PterodactylTransferService {
     required PterodactylTransferFileManifest source,
     required PterodactylTransferFileManifest remote,
     required PterodactylTransferMode mode,
+    required List<PterodactylTransferChange> changes,
   }) {
+    for (final PterodactylTransferChange change in changes) {
+      if (change.kind == PterodactylTransferChangeKind.delete &&
+          change.entryKind == PterodactylTransferEntryKind.file &&
+          remote.files.containsKey(change.path)) {
+        throw StateError(
+          'Remote verification found ${change.path}, which Push deletes.',
+        );
+      }
+    }
     for (final MapEntry<String, PterodactylTransferFileEntry> item
         in source.files.entries) {
       final PterodactylTransferFileEntry? uploaded = remote.files[item.key];
@@ -1884,9 +2380,85 @@ final class PterodactylTransferService {
     final Directory root = _ensurePrivateDirectory(
       p.join(_metadataDirectoryPath, 'pterodactyl-transfers', 'tmp'),
     );
-    final Directory directory = root.createTempSync(prefix);
+    final Directory directory = _tempSession(root).createTempSync(prefix);
     _hardenPrivateTree(directory.path);
     return directory;
+  }
+
+  /// This process's folder for snapshots and staging under [root]. A session
+  /// keeps its sibling `.lock` locked until the process exits, so a session
+  /// whose lock can be taken was left by a crashed or killed process.
+  Directory _tempSession(Directory root) {
+    final String key = p.normalize(root.path);
+    final Directory? existing = _tempSessions[key];
+    if (existing != null && existing.existsSync()) return existing;
+    _removeAbandonedTempSessions(root);
+    final Random random = Random.secure();
+    final String suffix = List<String>.generate(
+      8,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    final String name = 'session-$pid-$suffix';
+    final RandomAccessFile lock = File(
+      p.join(root.path, '$name.lock'),
+    ).openSync(mode: FileMode.write);
+    lock.lockSync(FileLock.exclusive);
+    _tempSessionLocks.add(lock);
+    _ownTempSessionNames.add(name);
+    final Directory session = Directory(p.join(root.path, name))..createSync();
+    _tempSessions[key] = session;
+    return session;
+  }
+
+  void _removeAbandonedTempSessions(Directory root) {
+    for (final FileSystemEntity entity in root.listSync(followLinks: false)) {
+      final String name = p.basename(entity.path);
+      if (entity is File &&
+          name.startsWith('session-') &&
+          name.endsWith('.lock')) {
+        final String session = name.substring(0, name.length - 5);
+        if (_ownTempSessionNames.contains(session)) continue;
+        final RandomAccessFile handle;
+        try {
+          handle = entity.openSync(mode: FileMode.append);
+        } on FileSystemException {
+          continue;
+        }
+        try {
+          try {
+            handle.lockSync(FileLock.exclusive);
+          } on FileSystemException {
+            continue;
+          }
+          final Directory folder = Directory(p.join(root.path, session));
+          if (FileSystemEntity.typeSync(folder.path, followLinks: false) ==
+              FileSystemEntityType.directory) {
+            folder.deleteSync(recursive: true);
+          }
+        } on FileSystemException {
+          continue;
+        } finally {
+          handle.closeSync();
+        }
+        try {
+          entity.deleteSync();
+        } on FileSystemException {
+          // Removed by the next process that starts a session.
+        }
+      } else if (entity is Directory &&
+          (name.startsWith('snapshot-') || name.startsWith('stage-'))) {
+        // Folders from before sessions have no owner record; only clearly
+        // abandoned ones are removed.
+        try {
+          if (DateTime.now().difference(entity.statSync().modified) >
+              _legacyTempAge) {
+            entity.deleteSync(recursive: true);
+          }
+        } on FileSystemException {
+          continue;
+        }
+      }
+    }
   }
 
   Directory _ensurePrivateDirectory(String path) {
@@ -1973,7 +2545,7 @@ final class PterodactylTransferService {
     if (profile.isNotEmpty) {
       return _TargetSelection(
         profileId: _requiredName(profile, noun: 'profile'),
-        serverIdentifier: _requiredName(server, noun: 'remote server'),
+        serverIdentifier: _requiredSelector(server),
         expectedUuid: null,
       );
     }
@@ -2039,6 +2611,11 @@ final class PterodactylTransferService {
     final String token = sha256
         .convert(utf8.encode(tokenParts.join('\u0000')))
         .toString();
+    final List<String> replacements = <String>[
+      for (final PterodactylTransferChange change in changes)
+        if (change.replacedBy case final String replacement)
+          'Deletes ${change.path}: $replacement replaces it.',
+    ];
     return PterodactylTransferPlan(
       direction: direction,
       mode: mode,
@@ -2055,7 +2632,8 @@ final class PterodactylTransferService {
       confirmationToken: token,
       createdAt: _clock().toUtc(),
       changes: changes,
-      warnings: warnings ?? const <String>[_driveRaceWarning],
+      // Shares the caller's list: snapshot cleanup warnings land after this.
+      warnings: (warnings ?? <String>[_driveRaceWarning])..addAll(replacements),
     );
   }
 
@@ -2250,6 +2828,7 @@ final class PterodactylTransferService {
     required PterodactylTransferRemoteTarget target,
     required _BackendSnapshot snapshot,
     required String operationId,
+    required _TransferRecord record,
   }) async {
     final Directory backupsRoot = _ensurePrivateDirectory(
       p.join(_metadataDirectoryPath, 'pterodactyl-transfers', 'backups'),
@@ -2280,7 +2859,6 @@ final class PterodactylTransferService {
           target: empty,
           mode: PterodactylTransferMode.update,
         ),
-        mode: PterodactylTransferMode.update,
         operationId: '$operationId-backup',
       );
       _hardenPrivateTree(backupRoot.path);
@@ -2297,6 +2875,8 @@ final class PterodactylTransferService {
         target: target,
         createdAt: _clock().toUtc(),
         fingerprint: verified.fingerprint,
+        status: 'prepared',
+        record: record,
       );
       _writeRecoveryManifest(backup, status: 'prepared');
       _hardenPrivateTree(backupRoot.path);
@@ -2317,50 +2897,145 @@ final class PterodactylTransferService {
     String? failure,
     String? rollbackFailure,
   }) {
+    final _TransferRecord record =
+        backup.record ??
+        (throw StateError(
+          'Backup ${backup.name} has no Push plan; its record is never '
+          'rewritten.',
+        ));
     final File destination = File(backup.recoveryManifestPath);
     destination.parent.createSync(recursive: true);
     final File temporary = File('${destination.path}.tmp');
-    final String encoded = const JsonEncoder.withIndent('  ')
-        .convert(<String, Object?>{
-          'schema_version': 1,
-          'status': status,
-          'profile_id': backup.target.profileId,
-          'server_identifier': backup.target.identifier,
-          'server_uuid': backup.target.uuid,
-          'server_name': backup.target.name,
-          'backup_path': backup.backupPath,
-          'backup_fingerprint': backup.fingerprint,
-          'created_at': backup.createdAt.toIso8601String(),
-          'updated_at': _clock().toUtc().toIso8601String(),
-          'failure': ?failure,
-          'rollback_failure': ?rollbackFailure,
-        });
+    final String encoded = const JsonEncoder.withIndent('  ').convert(
+      <String, Object?>{
+        'schema_version': 2,
+        'status': status,
+        'profile_id': backup.target.profileId,
+        'server_identifier': backup.target.identifier,
+        'server_uuid': backup.target.uuid,
+        'server_name': backup.target.name,
+        'backup_path': backup.backupPath,
+        'backup_fingerprint': backup.fingerprint,
+        'created_at': backup.createdAt.toIso8601String(),
+        'updated_at': _clock().toUtc().toIso8601String(),
+        'local_instance_name': record.localInstanceName,
+        'local_consumer': record.localConsumer,
+        'local_instance_path': record.localInstancePath,
+        'mode': record.mode.name,
+        'source_fingerprint': record.sourceFingerprint,
+        'remote_was_running': record.remoteWasRunning,
+        'relink': record.relink,
+        'start_if_stopped': record.startIfStopped,
+        'planned_changes': <Map<String, String>>[
+          for (final _RecordedChange change in record.changes)
+            <String, String>{
+              'path': change.path,
+              'kind': change.kind,
+              'entry': change.entryKind,
+            },
+        ],
+        'failure': ?failure,
+        'rollback_failure': ?rollbackFailure,
+      },
+    );
     temporary.writeAsStringSync('$encoded\n', flush: true);
     _replaceLocalFileAtomically(temporary, destination);
   }
 
-  void _replaceLocalFileAtomically(File temporary, File destination) {
-    final File previous = File('${destination.path}.previous');
-    if (previous.existsSync()) {
-      if (temporary.existsSync()) temporary.deleteSync();
-      throw StateError('Transfer metadata recovery file already exists.');
+  /// Parses a recovery record. Schema 1 records carry no Local context and
+  /// only support a restore or a discard.
+  _TransferBackup _readRecoveryManifest(String manifestPath) {
+    final String normalized = p.normalize(p.absolute(manifestPath));
+    final String backups = p.normalize(
+      p.absolute(
+        p.join(_metadataDirectoryPath, 'pterodactyl-transfers', 'backups'),
+      ),
+    );
+    if (!p.isWithin(backups, normalized) ||
+        p.basename(normalized) != 'recovery.json' ||
+        FileSystemEntity.typeSync(normalized, followLinks: false) !=
+            FileSystemEntityType.file) {
+      throw StateError('Recovery record is outside Multiplexor backups.');
     }
-    bool movedPrevious = false;
-    bool installedNew = false;
+    final Object? decoded = jsonDecode(File(normalized).readAsStringSync());
+    if (decoded is! Map<String, Object?>) {
+      throw const FormatException('Invalid recovery record');
+    }
+    String text(String key) {
+      final Object? value = decoded[key];
+      if (value is! String || value.isEmpty) {
+        throw FormatException('Recovery record field "$key" is invalid');
+      }
+      return value;
+    }
+
+    final String backupPath = p.normalize(text('backup_path'));
+    if (!p.equals(backupPath, p.join(p.dirname(normalized), 'files'))) {
+      throw const FormatException('Recovery record backup path is invalid');
+    }
+    final Object? schema = decoded['schema_version'];
+    _TransferRecord? record;
+    if (schema == 2) {
+      final Object? changes = decoded['planned_changes'];
+      final Object? wasRunning = decoded['remote_was_running'];
+      final Object? relink = decoded['relink'];
+      final Object? startIfStopped = decoded['start_if_stopped'];
+      if (changes is! List<Object?> ||
+          wasRunning is! bool ||
+          relink is! bool ||
+          startIfStopped is! bool) {
+        throw const FormatException('Recovery record plan is invalid');
+      }
+      record = _TransferRecord.recorded(
+        localInstanceName: text('local_instance_name'),
+        localConsumer: text('local_consumer'),
+        localInstancePath: text('local_instance_path'),
+        mode: PterodactylTransferMode.values.byName(text('mode')),
+        sourceFingerprint: text('source_fingerprint'),
+        remoteWasRunning: wasRunning,
+        relink: relink,
+        startIfStopped: startIfStopped,
+        changes: <_RecordedChange>[
+          for (final Object? change in changes)
+            if (change is Map<String, Object?> &&
+                change['path'] is String &&
+                change['kind'] is String &&
+                change['entry'] is String)
+              _RecordedChange(
+                path: change['path']! as String,
+                kind: change['kind']! as String,
+                entryKind: change['entry']! as String,
+              )
+            else
+              throw const FormatException('Recovery record plan is invalid'),
+        ],
+      );
+    } else if (schema != 1) {
+      throw const FormatException('Unsupported recovery record');
+    }
+    final Object? failure = decoded['failure'];
+    return _TransferBackup(
+      backupPath: backupPath,
+      recoveryManifestPath: normalized,
+      target: PterodactylTransferRemoteTarget(
+        profileId: text('profile_id'),
+        identifier: text('server_identifier'),
+        uuid: text('server_uuid'),
+        name: text('server_name'),
+      ),
+      createdAt: DateTime.parse(text('created_at')).toUtc(),
+      fingerprint: text('backup_fingerprint'),
+      status: text('status'),
+      record: record,
+      failure: failure is String ? failure : null,
+    );
+  }
+
+  /// rename() replaces an existing file atomically on POSIX and, through
+  /// MoveFileEx, on Windows; a crash leaves either the old or the new file.
+  void _replaceLocalFileAtomically(File temporary, File destination) {
     try {
-      if (destination.existsSync()) {
-        destination.renameSync(previous.path);
-        movedPrevious = true;
-      }
       temporary.renameSync(destination.path);
-      installedNew = true;
-      if (movedPrevious) previous.deleteSync();
-    } catch (_) {
-      if (installedNew && destination.existsSync()) destination.deleteSync();
-      if (movedPrevious && previous.existsSync()) {
-        previous.renameSync(destination.path);
-      }
-      rethrow;
     } finally {
       if (temporary.existsSync()) temporary.deleteSync();
     }
@@ -2422,6 +3097,18 @@ final class PterodactylTransferService {
     return safe.isEmpty ? 'remote' : safe;
   }
 
+  /// Server selectors are resolved against the Panel, never used as paths, so
+  /// names may hold any printable text.
+  String _requiredSelector(String value) {
+    final String normalized = value.trim();
+    if (normalized.isEmpty || RegExp(r'[\x00-\x1f\x7f]').hasMatch(normalized)) {
+      throw ArgumentError(
+        'remote server is empty or contains unsafe characters.',
+      );
+    }
+    return normalized;
+  }
+
   String _requiredName(String value, {required String noun}) {
     final String normalized = value.trim();
     if (normalized.isEmpty ||
@@ -2465,6 +3152,9 @@ final class _TransferBackup {
     required this.target,
     required this.createdAt,
     required this.fingerprint,
+    required this.status,
+    this.record,
+    this.failure,
   });
 
   final String backupPath;
@@ -2472,6 +3162,129 @@ final class _TransferBackup {
   final PterodactylTransferRemoteTarget target;
   final DateTime createdAt;
   final String fingerprint;
+  final String status;
+  final _TransferRecord? record;
+  final String? failure;
+
+  /// The backup folder name operators see in messages and prompts.
+  String get name => p.basename(p.dirname(recoveryManifestPath));
+
+  PterodactylIncompleteTransfer toPublic() => PterodactylIncompleteTransfer(
+    recoveryManifestPath: recoveryManifestPath,
+    backupPath: backupPath,
+    backupName: name,
+    status: status,
+    profileId: target.profileId,
+    serverIdentifier: target.identifier,
+    serverUuid: target.uuid,
+    serverName: target.name,
+    startedAt: createdAt,
+    remoteWasRunning: record?.remoteWasRunning ?? false,
+    localInstanceName: record?.localInstanceName,
+    localConsumer: record?.localConsumer,
+    mode: record?.mode,
+    failure: failure,
+  );
+}
+
+/// What a Push intended, recorded before its upload so an interrupted run can
+/// be resumed against the same plan.
+final class _TransferRecord {
+  _TransferRecord({
+    required this.localInstanceName,
+    required this.localConsumer,
+    required this.localInstancePath,
+    required this.mode,
+    required this.sourceFingerprint,
+    required this.remoteWasRunning,
+    required this.relink,
+    required this.startIfStopped,
+    required List<PterodactylTransferChange> changes,
+  }) : changes = List<_RecordedChange>.unmodifiable(<_RecordedChange>[
+         for (final PterodactylTransferChange change in changes)
+           _RecordedChange(
+             path: change.path,
+             kind: change.kind.name,
+             entryKind: change.entryKind.name,
+           ),
+       ]);
+
+  _TransferRecord.recorded({
+    required this.localInstanceName,
+    required this.localConsumer,
+    required this.localInstancePath,
+    required this.mode,
+    required this.sourceFingerprint,
+    required this.remoteWasRunning,
+    required this.relink,
+    required this.startIfStopped,
+    required List<_RecordedChange> changes,
+  }) : changes = List<_RecordedChange>.unmodifiable(changes);
+
+  final String localInstanceName;
+  final String localConsumer;
+  final String localInstancePath;
+  final PterodactylTransferMode mode;
+  final String sourceFingerprint;
+  final bool remoteWasRunning;
+
+  /// The Push's own postconditions, so a resume finishes it the same way.
+  final bool relink;
+  final bool startIfStopped;
+  final List<_RecordedChange> changes;
+}
+
+final class _RecordedChange {
+  const _RecordedChange({
+    required this.path,
+    required this.kind,
+    required this.entryKind,
+  });
+
+  final String path;
+  final String kind;
+  final String entryKind;
+}
+
+final class _ResumeState {
+  const _ResumeState({required this.backup, required this.before});
+
+  final _TransferBackup backup;
+
+  /// The full backup manifest: the Remote as it was before the unfinished
+  /// Push started uploading.
+  final PterodactylTransferFileManifest before;
+}
+
+/// Defers Ctrl+C and termination for a transfer. Signals are recorded and
+/// handled at safe points instead of ending the process.
+final class _InterruptGuard {
+  _InterruptGuard(Stream<Object?> signals) {
+    TermIo.instance.deferSignalExit();
+    _subscription = signals.listen((Object? _) => triggered = true);
+  }
+
+  late final StreamSubscription<Object?> _subscription;
+  bool triggered = false;
+  bool _closed = false;
+
+  void check() {
+    if (triggered) throw const _TransferInterrupted();
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _subscription.cancel();
+    TermIo.instance.resumeSignalExit();
+  }
+}
+
+final class _TransferInterrupted implements Exception {
+  const _TransferInterrupted();
+
+  @override
+  String toString() => 'Transfer interrupted.';
 }
 
 final class _HeldTransferLock {
@@ -2525,44 +3338,11 @@ final class PterodactylDriveTransferGateway
     required String profileId,
     required String serverIdentifier,
   }) async {
-    final String selector = serverIdentifier.trim().toLowerCase();
-    if (selector.isEmpty) {
-      throw ArgumentError.value(
-        serverIdentifier,
-        'serverIdentifier',
-        'must not be empty',
-      );
-    }
-    final List<PterodactylClientServer> servers = await remote.listServers(
-      profileId,
+    final PterodactylClientServer selected = resolvePterodactylServerSelector(
+      await remote.listServers(profileId),
+      serverIdentifier,
+      profileId: profileId.trim(),
     );
-    final List<PterodactylClientServer> exactIdentity = servers
-        .where(
-          (PterodactylClientServer server) =>
-              server.identifier.toLowerCase() == selector ||
-              server.uuid.toLowerCase() == selector,
-        )
-        .toList(growable: false);
-    PterodactylClientServer? selected;
-    if (exactIdentity.length == 1) {
-      selected = exactIdentity.single;
-    } else if (exactIdentity.isEmpty) {
-      final List<PterodactylClientServer> names = servers
-          .where(
-            (PterodactylClientServer server) =>
-                server.name.toLowerCase() == selector,
-          )
-          .toList(growable: false);
-      if (names.length == 1) selected = names.single;
-      if (names.length > 1) {
-        throw StateError(
-          'Remote server name is ambiguous; use its exact identifier.',
-        );
-      }
-    }
-    if (selected == null) {
-      throw StateError('Remote server not found: $serverIdentifier');
-    }
     return PterodactylTransferRemoteTarget(
       profileId: profileId.trim(),
       identifier: selected.identifier,
@@ -2682,11 +3462,13 @@ final class _PterodactylDriveBackendSession
   Future<void> applyFrom({
     required String sourcePath,
     required PterodactylTransferMode mode,
+    List<String> deletePaths = const <String>[],
   }) => _session.applyFrom(
     sourcePath: sourcePath,
     mode: mode == PterodactylTransferMode.update
         ? PterodactylSmbDirectWriteMode.update
         : PterodactylSmbDirectWriteMode.mirror,
+    deletePaths: deletePaths,
   );
 
   @override

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'pterodactyl_console_protocol.dart';
+import 'pterodactyl_console_replay.dart';
+import 'pterodactyl_errors.dart';
 import 'pterodactyl_models.dart';
 import 'pterodactyl_profile.dart';
 
@@ -29,10 +31,14 @@ final class DartIoPterodactylConsoleSocketConnector
   const DartIoPterodactylConsoleSocketConnector({
     this.pingInterval = const Duration(seconds: 20),
     this.connectTimeout = const Duration(seconds: 15),
+    this.trustedCertificatePath,
   });
 
   final Duration pingInterval;
   final Duration connectTimeout;
+
+  /// The profile's private CA; Wings nodes are usually signed by it too.
+  final String? trustedCertificatePath;
 
   @override
   Future<PterodactylConsoleSocket> connect(
@@ -41,13 +47,43 @@ final class DartIoPterodactylConsoleSocketConnector
   }) async {
     _requireSecureSocketUri(socketUri);
     _requirePanelOrigin(origin);
-    final WebSocket socket = await WebSocket.connect(
+    final String? certificate = trustedCertificatePath;
+    // Owned even without a CA so a timeout can force-close the pending
+    // upgrade instead of leaving it to the shared default client.
+    final HttpClient client = certificate == null
+        ? HttpClient()
+        : HttpClient(
+            context: SecurityContext(withTrustedRoots: true)
+              ..setTrustedCertificates(certificate),
+          );
+    final Future<WebSocket> pending = WebSocket.connect(
       socketUri.toString(),
       headers: <String, String>{'Origin': origin},
       compression: CompressionOptions.compressionOff,
-    ).timeout(connectTimeout);
-    socket.pingInterval = pingInterval;
-    return _DartIoPterodactylConsoleSocket(socket);
+      customClient: client,
+    );
+    try {
+      final WebSocket socket = await pending.timeout(connectTimeout);
+      socket.pingInterval = pingInterval;
+      // The upgraded socket is detached from the client, so closing it here
+      // only releases the client's idle state.
+      client.close();
+      return _DartIoPterodactylConsoleSocket(socket);
+    } on TimeoutException {
+      client.close(force: true);
+      // A socket that still wins the race has no owner left to close it.
+      unawaited(
+        pending.then<void>(
+          (WebSocket orphan) =>
+              orphan.close(WebSocketStatus.goingAway, 'Connect timed out'),
+          onError: (Object _) {},
+        ),
+      );
+      rethrow;
+    } catch (_) {
+      client.close(force: true);
+      rethrow;
+    }
   }
 
   static void _requirePanelOrigin(String origin) {
@@ -113,9 +149,11 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
         const DartIoPterodactylConsoleSocketConnector(),
     Duration reconnectInitialDelay = const Duration(milliseconds: 250),
     Duration reconnectMaximumDelay = const Duration(seconds: 5),
+    Duration authenticationTimeout = const Duration(seconds: 15),
   }) : serverIdentifier = _validateIdentifier(serverIdentifier),
        _loadCredentials = loadCredentials,
        _connector = connector,
+       _authenticationTimeout = authenticationTimeout,
        _reconnectInitialDelay = _validateReconnectDelay(
          reconnectInitialDelay,
          'reconnectInitialDelay',
@@ -139,6 +177,14 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
   final PterodactylConsoleSocketConnector _connector;
   final Duration _reconnectInitialDelay;
   final Duration _reconnectMaximumDelay;
+  final Duration _authenticationTimeout;
+
+  /// How long lines of a reconnect replay may be held back before they are
+  /// shown anyway.
+  static const Duration _replayWindow = Duration(seconds: 3);
+  final PterodactylConsoleReplayFilter _replay =
+      PterodactylConsoleReplayFilter();
+  Timer? _replayTimer;
   final StreamController<PterodactylConsoleEvent> _events =
       StreamController<PterodactylConsoleEvent>.broadcast(sync: true);
   final Completer<void> _done = Completer<void>();
@@ -155,6 +201,13 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
   bool _closed = false;
   bool _hasConnected = false;
   bool _authenticated = false;
+
+  /// Host of the node socket being opened, for failure messages.
+  String? _nodeHost;
+
+  /// Wings replays its recent log on `send logs`. Only a new socket needs
+  /// that replay; a token refresh keeps the socket and its scrollback.
+  bool _historyPending = true;
 
   @override
   Stream<PterodactylConsoleEvent> get events => _events.stream;
@@ -177,15 +230,10 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
           await _loadCredentials(serverIdentifier);
       await _open(credentials);
       await _waitForAuthentication();
-    } catch (_) {
-      _emit(
-        const PterodactylConsoleConnectionEvent(
-          PterodactylConsoleConnectionState.error,
-          message: 'Unable to establish the secure remote console.',
-        ),
-      );
-      await close();
-      rethrow;
+    } catch (error) {
+      final String reason = _failureReason(error);
+      await _end(reason);
+      throw PterodactylConsoleUnavailableException(reason);
     }
   }
 
@@ -212,6 +260,7 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
 
   Future<void> _open(PterodactylWebsocketCredentials credentials) async {
     _requireSecureSocketUri(credentials.socketUri);
+    _nodeHost = credentials.socketUri.host;
     final PterodactylConsoleSocket next = await _connector.connect(
       credentials.socketUri,
       origin: profile.origin,
@@ -263,9 +312,15 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
     final PterodactylConsoleEvent event = PterodactylConsoleEventParser.parse(
       message,
     );
+    if (event case PterodactylConsoleOutput(:final List<String> lines)) {
+      final List<String> shown = _replay.accept(lines);
+      if (shown.isNotEmpty) _emit(PterodactylConsoleOutput(shown));
+      return;
+    }
     _emit(event);
     switch (event) {
       case PterodactylConsoleAuthenticated():
+        final bool reconnected = _hasConnected;
         _hasConnected = true;
         _authenticated = true;
         final Completer<void>? authentication = _authentication;
@@ -277,19 +332,48 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
             ),
           );
         }
-        unawaited(_requestInitialData());
+        final bool history = _historyPending;
+        _historyPending = false;
+        if (history && reconnected) _beginReplay();
+        unawaited(_requestInitialData(history: history));
       case PterodactylConsoleTokenExpiring():
         _refreshAuthentication();
       case PterodactylConsoleTokenExpired():
         _refreshAuthentication();
+      case PterodactylConsoleDaemonMessage(
+        isError: true,
+        :final String message,
+      ):
+        // Wings answers a bad token with `jwt error` and never sends auth
+        // success, so waiting for the timeout only delays the same failure.
+        final Completer<void>? authentication = _authentication;
+        if (!_authenticated &&
+            authentication != null &&
+            !authentication.isCompleted) {
+          authentication.completeError(_ConsoleAuthenticationRejected(message));
+        }
       default:
         break;
     }
   }
 
-  Future<void> _requestInitialData() async {
+  /// The log replay that follows repeats lines shown before the drop.
+  void _beginReplay() {
+    _flushReplay();
+    _replay.beginReplay();
+    _replayTimer = Timer(_replayWindow, _flushReplay);
+  }
+
+  void _flushReplay() {
+    _replayTimer?.cancel();
+    _replayTimer = null;
+    final List<String> released = _replay.flush();
+    if (released.isNotEmpty) _emit(PterodactylConsoleOutput(released));
+  }
+
+  Future<void> _requestInitialData({required bool history}) async {
     try {
-      await requestLogs();
+      if (history) await requestLogs();
       await requestStats();
     } catch (_) {
       _emit(
@@ -319,7 +403,12 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
     _refreshing = operation;
     unawaited(
       operation
-          .catchError((Object _) async {
+          .catchError((Object error) async {
+            final String? fatal = _fatalApiReason(error);
+            if (fatal != null) {
+              await _end(fatal);
+              return;
+            }
             _emit(
               const PterodactylConsoleConnectionEvent(
                 PterodactylConsoleConnectionState.error,
@@ -348,8 +437,18 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
     );
     final PterodactylConsoleSocket? previous = _socket;
     if (credentials.socketUri == _socketUri) {
-      _authentication = Completer<void>();
-      await _send(PterodactylConsoleFrames.authenticate(credentials.token));
+      final Completer<void> authentication = Completer<void>();
+      _authentication = authentication;
+      try {
+        await _send(PterodactylConsoleFrames.authenticate(credentials.token));
+      } catch (_) {
+        // Nobody awaits this completer yet; a later close() would otherwise
+        // fail it as an unhandled asynchronous error.
+        if (identical(_authentication, authentication)) {
+          _authentication = null;
+        }
+        rethrow;
+      }
       await _waitForAuthentication();
     } else {
       try {
@@ -379,7 +478,7 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
       throw StateError('Remote console authentication was not started.');
     }
     try {
-      await authentication.future.timeout(const Duration(seconds: 15));
+      await authentication.future.timeout(_authenticationTimeout);
     } finally {
       if (identical(_authentication, authentication)) {
         _authentication = null;
@@ -432,10 +531,10 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
         _closeSocket(socket, WebSocketStatus.goingAway, 'Transport error'),
       );
     }
+    // Before the first auth success, connect() owns the failure: it reports
+    // the reason and closes the session.
     if (_hasConnected && _refreshing == null) {
       _startReconnect();
-    } else if (!_hasConnected) {
-      _finish();
     }
   }
 
@@ -464,6 +563,8 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
 
   Future<void> _reconnect() async {
     Duration delay = _reconnectInitialDelay;
+    bool busyReported = false;
+    _historyPending = true;
     while (!_closed && _socket == null) {
       _emit(
         const PterodactylConsoleConnectionEvent(
@@ -479,8 +580,28 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
         await _open(credentials);
         await _waitForAuthentication();
         return;
-      } catch (_) {
+      } catch (error) {
         if (_closed) return;
+        final String? fatal =
+            _fatalApiReason(error) ??
+            (error is _ConsoleAuthenticationRejected
+                ? _failureReason(error)
+                : null);
+        if (fatal != null) {
+          await _end(fatal);
+          return;
+        }
+        if (_serverBusy(error) && !busyReported) {
+          busyReported = true;
+          _emit(
+            const PterodactylConsoleConnectionEvent(
+              PterodactylConsoleConnectionState.disconnected,
+              message:
+                  'The server is installing, restoring, or transferring; the '
+                  'console reconnects when it is ready.',
+            ),
+          );
+        }
         _retireActiveSocket('Reconnect attempt failed');
         delay = _nextReconnectDelay(delay);
       }
@@ -574,6 +695,60 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
     }
   }
 
+  /// Stops a session that retrying cannot repair, telling the frontend why.
+  Future<void> _end(String reason) async {
+    if (_closed) return;
+    _emit(
+      PterodactylConsoleConnectionEvent(
+        PterodactylConsoleConnectionState.ended,
+        message: reason,
+      ),
+    );
+    await close();
+  }
+
+  /// Client errors mean the key, permission, or server is gone; repeating the
+  /// same request cannot succeed. Timeouts, rate limits, and a busy server
+  /// are transient.
+  static String? _fatalApiReason(Object error) => switch (error) {
+    PterodactylApiException(:final int statusCode, :final String message)
+        when statusCode >= 400 &&
+            statusCode < 500 &&
+            statusCode != HttpStatus.requestTimeout &&
+            statusCode != HttpStatus.tooManyRequests &&
+            !_serverBusy(error) =>
+      message,
+    _ => null,
+  };
+
+  /// The panel answers 409 while the server installs, restores a backup, or
+  /// moves to another node.
+  static bool _serverBusy(Object error) =>
+      error is PterodactylApiException &&
+      error.statusCode == HttpStatus.conflict;
+
+  String _failureReason(Object error) => switch (error) {
+    PterodactylException(:final String message) => message,
+    _ConsoleAuthenticationRejected(:final String message) =>
+      message.isEmpty
+          ? 'The remote console refused authentication.'
+          : 'The remote console refused authentication ($message).',
+    StateError() when !_hasConnected =>
+      'The remote console closed before it finished connecting.',
+    TimeoutException() =>
+      'The remote console did not authenticate within '
+          '${_authenticationTimeout.inSeconds} seconds.',
+    final TlsException tls when pterodactylCertificateRejected(tls) =>
+      'The server node\'s TLS certificate is not trusted, so the remote '
+          'console cannot connect.',
+    final TlsException tls =>
+      'TLS handshake with ${_nodeHost ?? 'the server node'} failed: '
+          '${pterodactylTlsReason(tls)}; check that the node serves HTTPS on '
+          'that port.',
+    FormatException(:final String message) => message,
+    _ => 'Unable to reach the server node for the remote console.',
+  };
+
   void _emit(PterodactylConsoleEvent event) {
     if (!_events.isClosed) _events.add(event);
   }
@@ -583,6 +758,8 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
     if (_closed) return;
     _closed = true;
     _cancelReconnectDelay();
+    _replayTimer?.cancel();
+    _replayTimer = null;
     _failAuthentication();
     _generation++;
     _authenticated = false;
@@ -632,6 +809,13 @@ final class PterodactylConsoleSession implements PterodactylConsoleConnection {
     }
     return value;
   }
+}
+
+/// A `jwt error` or `daemon error` frame received in place of auth success.
+final class _ConsoleAuthenticationRejected implements Exception {
+  const _ConsoleAuthenticationRejected(this.message);
+
+  final String message;
 }
 
 void _requireSecureSocketUri(Uri socketUri) {

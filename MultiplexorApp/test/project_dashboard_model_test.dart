@@ -1,5 +1,10 @@
+import 'dart:convert';
+
 import 'package:multiplexor/services/projects/project_build_limits.dart';
 import 'package:multiplexor/services/projects/project_dashboard_model.dart';
+import 'package:multiplexor/services/projects/project_dashboard_summary.dart';
+import 'package:multiplexor/services/projects/project_dashboard_tree.dart';
+import 'package:multiplexor/services/projects/project_dashboard_view.dart';
 import 'package:multiplexor/utils/terminal/ansi.dart';
 import 'package:multiplexor/utils/terminal/button.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
@@ -118,7 +123,7 @@ void main() {
     }
   });
 
-  test('delivery progress and failure remain visible after compilation', () {
+  test('delivery progress and warnings remain visible after compilation', () {
     Map<String, Object?> job = <String, Object?>{
       'status': 'succeeded',
       'deliveryStatus': 'running',
@@ -131,13 +136,35 @@ void main() {
       job: job,
       registered: true,
     );
-    expect(row.status, 'running');
+    expect(row.status, 'delivering');
     expect(row.task, 'Delivering to exports');
     job['deliveryStatus'] = 'failed';
-    job['deliveryError'] = 'Delivery to exports failed';
-    expect(row.status, 'failed');
-    expect(row.error, 'Delivery to exports failed');
-    expect(job['status'], 'succeeded');
+    job['deliveryWarning'] = 'Delivery to exports failed';
+    expect(row.status, 'succeeded');
+    expect(row.displayStatus, 'undelivered');
+    expect(row.warning, 'Delivery to exports failed');
+    expect(row.error, isEmpty);
+  });
+
+  test('a target served from retained artifacts reads reused', () {
+    Map<String, Object?> job = <String, Object?>{
+      'status': 'succeeded',
+      'reusedFrom': 'run-1',
+    };
+    ProjectDashboardRow row = ProjectDashboardRow(
+      project: 'example',
+      target: 'bukkit',
+      name: 'Example',
+      job: job,
+      registered: true,
+    );
+    expect(row.status, 'succeeded');
+    expect(row.displayStatus, 'reused');
+    job['deliveryWarning'] = 'Delivery to exports failed';
+    expect(row.displayStatus, 'undelivered');
+    job.remove('deliveryWarning');
+    job.remove('reusedFrom');
+    expect(row.displayStatus, 'built');
   });
 
   test('finished and interrupted run timers stop advancing', () {
@@ -199,7 +226,7 @@ void main() {
           now: DateTime.utc(2026, 1, 1, 0, 10, 3),
         );
         String header = Ansi.strip(frame.lines[1]);
-        expect(header, startsWith(completed ? 'SUCCEEDED' : 'RUNNING'));
+        expect(header, startsWith(completed ? 'FINISHED' : 'RUNNING'));
         expect(header, endsWith('${completed ? 'Total' : 'Elapsed'} 10m 3s'));
         expect(header.length, columns);
       }
@@ -849,7 +876,7 @@ void main() {
     expect(nodes.single.isBranch, isFalse);
     expect(frame.targetRows.values, <int>[0]);
     expect(frame.disclosures, isEmpty);
-    expect(frame.lines.join('\n'), contains('1 TARGETS'));
+    expect(frame.lines.join('\n'), contains('PROJECTS / 1 TARGET '));
     expect(frame.checkboxes.values.map((ButtonSpan span) => span.id), <String>[
       'all',
       'gloss:bukkit',
@@ -905,9 +932,11 @@ void main() {
         columns: columns,
         showOutput: true,
       );
-      expect(frame.targetColumns, 48);
-      expect(frame.lines[4], contains('AGE'));
-      expect(frame.lines[4], isNot(contains('TASK')));
+      // The detail column joins once the log beside it keeps 60 columns.
+      expect(frame.targetColumns, columns == 120 ? 48 : greaterThan(48));
+      expect(columns - frame.targetColumns, greaterThanOrEqualTo(60));
+      expect(frame.lines[4], contains('TIME'));
+      expect(frame.lines[4].contains('DETAIL'), columns > 120);
       for (MapEntry<int, int> hit in frame.targetRows.entries) {
         expect(frame.lines[hit.key], contains(nodes[hit.value].displayLabel));
       }
@@ -1146,7 +1175,17 @@ void main() {
           columns: size.$1,
           lines: size.$2,
           nodes: projectDashboardTree(
-            projectDashboardRows(catalog, run),
+            projectDashboardRows(catalog, <String, Object?>{
+              'id': 'run-2',
+              'status': 'failed',
+              'jobs': <Object?>[
+                <String, Object?>{'key': 'iris:bukkit', 'status': 'succeeded'},
+                <String, Object?>{
+                  'key': 'iris:fabric-26.1',
+                  'status': 'failed',
+                },
+              ],
+            }),
             <String>{},
           ),
           checked: <String>{},
@@ -1164,8 +1203,8 @@ void main() {
         expect(buttons.map((ButtonSpan button) => button.id), <String>[
           'back',
           'build',
-          'limits',
-          if (size.$1 >= 80) ...<String>['locations', 'setup'],
+          'deploy',
+          if (size.$1 >= 80) ...<String>['retry', 'limits'],
           'actions',
         ]);
         String row = frame.lines[frame.buttons.keys.single];
@@ -1174,7 +1213,8 @@ void main() {
           expect(button.colEnd, lessThanOrEqualTo(size.$1));
           String label = switch (button.id) {
             'actions' => 'MORE',
-            'setup' => 'CONVERT',
+            'deploy' => 'DELIVER',
+            'retry' => 'REBUILD FAILED',
             _ => button.id.toUpperCase(),
           };
           expect(
@@ -1182,13 +1222,10 @@ void main() {
             contains(label),
           );
         }
-        expect(frame.lines.last, contains('e/z tree'));
-        expect(frame.lines.last, contains('i convert'));
+        expect(frame.lines.last, contains('r rebuild failed'));
         if (size.$1 >= 80) {
-          expect(frame.lines.last, contains('Enter open'));
-          expect(frame.lines.last, contains('t output'));
-        } else {
-          expect(frame.lines.last, contains('t log'));
+          expect(frame.lines.last, contains('d deliver'));
+          expect(frame.lines.last, contains('l full log'));
         }
       }
     },
@@ -1244,5 +1281,487 @@ void main() {
   test('log and identity text cannot inject terminal controls', () {
     expect(projectText('\x1b[2Jhidden\r\n\x07'), 'hidden');
     expect(projectOutputText('\x1b[2Jfirst\r\nsecond\x07'), 'first\nsecond');
+  });
+
+  Map<String, Object?> job(
+    String project,
+    String target,
+    String status, {
+    Map<String, Object?> extra = const <String, Object?>{},
+  }) => <String, Object?>{
+    'key': '$project:$target',
+    'project': project,
+    'target': target,
+    'status': status,
+    ...extra,
+  };
+
+  test('rows show each target\'s latest result across kept runs', () {
+    Map<String, Object?> newest = <String, Object?>{
+      'id': 'run-new',
+      'status': 'succeeded',
+      'jobs': <Object?>[job('iris', 'bukkit', 'succeeded')],
+    };
+    Map<String, Object?> older = <String, Object?>{
+      'id': 'run-old',
+      'status': 'failed',
+      'jobs': <Object?>[
+        job('iris', 'bukkit', 'failed'),
+        job('iris', 'fabric-26.1', 'failed'),
+        job('gone', 'bukkit', 'succeeded'),
+      ],
+    };
+    List<ProjectDashboardRow> rows = projectDashboardRows(
+      catalog,
+      newest,
+      earlier: <Map<String, Object?>>[older],
+    );
+    expect(
+      rows.map((ProjectDashboardRow row) => '${row.key}=${row.status}'),
+      <String>['iris:bukkit=succeeded', 'iris:fabric-26.1=failed'],
+    );
+    expect(rows.map((ProjectDashboardRow row) => row.runId), <String>[
+      'run-new',
+      'run-old',
+    ]);
+  });
+
+  test('rows prefer live builds, then started ones, over queued runs', () {
+    Map<String, Object?> started(String status) => <String, Object?>{
+      'startedAt': '2026-01-01T00:00:00Z',
+      'status': status,
+    };
+    Map<String, Object?> queued = <String, Object?>{
+      'id': 'run-queued',
+      'status': 'queued',
+      'jobs': <Object?>[
+        job('iris', 'bukkit', 'queued'),
+        job('iris', 'fabric-26.1', 'queued'),
+      ],
+    };
+    Map<String, Object?> live = <String, Object?>{
+      'id': 'run-live',
+      'status': 'running',
+      'jobs': <Object?>[
+        job('iris', 'bukkit', 'running', extra: started('running')),
+      ],
+    };
+    List<ProjectDashboardRow> rows = projectDashboardRows(
+      catalog,
+      queued,
+      earlier: <Map<String, Object?>>[live],
+    );
+    expect(
+      rows.map(
+        (ProjectDashboardRow row) => '${row.key}=${row.status}=${row.runId}',
+      ),
+      <String>[
+        'iris:bukkit=running=run-live',
+        'iris:fabric-26.1=queued=run-queued',
+      ],
+    );
+
+    Map<String, Object?> cancelled = <String, Object?>{
+      'id': 'run-cancelled',
+      'status': 'cancelled',
+      'jobs': <Object?>[
+        job('iris', 'bukkit', 'cancelled'),
+        job('iris', 'fabric-26.1', 'blocked'),
+      ],
+    };
+    Map<String, Object?> good = <String, Object?>{
+      'id': 'run-good',
+      'status': 'succeeded',
+      'jobs': <Object?>[
+        job('iris', 'bukkit', 'succeeded', extra: started('succeeded')),
+        job('iris', 'fabric-26.1', 'succeeded', extra: started('succeeded')),
+      ],
+    };
+    rows = projectDashboardRows(
+      catalog,
+      cancelled,
+      earlier: <Map<String, Object?>>[good],
+      retained: <String>{'iris:bukkit'},
+    );
+    expect(
+      rows.map(
+        (ProjectDashboardRow row) =>
+            '${row.key}=${row.status}=${row.runId}=${row.deliverable}',
+      ),
+      <String>[
+        'iris:bukkit=succeeded=run-good=true',
+        'iris:fabric-26.1=blocked=run-cancelled=false',
+      ],
+    );
+  });
+
+  test('DELIVER follows kept jars rather than the newest result', () {
+    List<String> buttons(Set<String> retained) => renderProjectDashboard(
+      columns: 100,
+      lines: 24,
+      nodes: projectDashboardTree(
+        projectDashboardRows(catalog, <String, Object?>{
+          'id': 'run-cancelled',
+          'status': 'cancelled',
+          'jobs': <Object?>[job('iris', 'bukkit', 'cancelled')],
+        }, retained: retained),
+        <String>{},
+      ),
+      checked: <String>{},
+      limits: ProjectBuildLimits(jobs: 3, memoryMiB: 12288, workers: 6),
+      selected: 0,
+      run: null,
+      logs: <String>[],
+      notice: '',
+      stale: false,
+      theme: MonitorTheme.plainAscii(),
+      now: DateTime.utc(2026),
+    ).buttons.values.single.map((ButtonSpan button) => button.id).toList();
+    expect(buttons(<String>{'iris:bukkit'}), contains('deploy'));
+    expect(buttons(<String>{}), isNot(contains('deploy')));
+  });
+
+  test('run labels name projects, outcome and age', () {
+    DateTime now = DateTime.utc(2026, 1, 1, 12);
+    Map<String, Object?> run = <String, Object?>{
+      'id': 'run-1',
+      'status': 'failed',
+      'createdAt': '2026-01-01T09:00:00Z',
+      'projects': <Object?>[
+        <String, Object?>{'id': 'iris', 'name': 'Iris'},
+        <String, Object?>{'id': 'adapt', 'name': 'Adapt'},
+      ],
+      'jobs': <Object?>[
+        for (int index = 0; index < 39; index++)
+          job('iris', 't$index', 'succeeded'),
+        job('iris', 'bad', 'failed'),
+        job('adapt', 'bukkit', 'blocked'),
+      ],
+    };
+    expect(
+      projectRunLabel(run, now),
+      'Iris, Adapt - 2 failed, 39 built; 39 not delivered - 3h ago',
+    );
+    expect(
+      projectRunLabel(<String, Object?>{
+        'status': 'running',
+        'createdAt': '2026-01-01T11:59:30Z',
+        'jobs': <Object?>[
+          job('iris', 'bukkit', 'succeeded'),
+          job('react', 'bukkit', 'running'),
+          job('gloss', 'bukkit', 'queued'),
+          job('rift', 'bukkit', 'queued'),
+        ],
+      }, now),
+      'iris, react +2 - 1/4: 1 running, 2 queued, 1 built - just now',
+    );
+    expect(
+      projectRunLabel(<String, Object?>{
+        'status': 'succeeded',
+        'createdAt': '2025-12-30T12:00:00Z',
+        'projects': <Object?>[
+          <String, Object?>{'id': 'iris', 'name': 'Iris'},
+        ],
+        'jobs': <Object?>[
+          job(
+            'iris',
+            'bukkit',
+            'succeeded',
+            extra: <String, Object?>{'deliveryWarning': 'Instance running'},
+          ),
+        ],
+      }, now),
+      'Iris - 1 built; 1 delivery failed - 2d ago',
+    );
+  });
+
+  test('the run header shows the run label instead of its ID', () {
+    ProjectDashboardFrame frame = renderProjectDashboard(
+      columns: 100,
+      lines: 24,
+      nodes: projectDashboardTree(
+        projectDashboardRows(catalog, run),
+        <String>{},
+      ),
+      checked: <String>{},
+      limits: ProjectBuildLimits(jobs: 3, memoryMiB: 12288, workers: 6),
+      selected: 0,
+      run: <String, Object?>{
+        ...run,
+        'createdAt': '2026-01-01T00:00:00Z',
+        'projects': <Object?>[
+          <String, Object?>{'id': 'iris', 'name': 'Iris'},
+        ],
+      },
+      logs: <String>[],
+      notice: '',
+      stale: false,
+      theme: MonitorTheme.plainAscii(),
+      now: DateTime.utc(2026, 1, 1, 0, 0, 30),
+    );
+    expect(frame.lines[1], startsWith('RUNNING  0/1: 1 running / Iris'));
+    expect(frame.lines[1], isNot(contains('run-1')));
+  });
+
+  test('a failure summary stays at the top of a long output', () {
+    ProjectDashboardFrame frame = renderProjectDashboard(
+      columns: 100,
+      lines: 30,
+      nodes: projectDashboardTree(
+        projectDashboardRows(catalog, run),
+        <String>{},
+      ),
+      checked: <String>{},
+      limits: ProjectBuildLimits(jobs: 3, memoryMiB: 12288, workers: 6),
+      selected: 1,
+      run: run,
+      logs: <String>[for (int index = 0; index < 200; index++) 'line $index'],
+      summary: (
+        title: 'What went wrong:',
+        lines: <String>["Execution failed for task ':compileJava'."],
+        tone: ProjectSummaryTone.failure,
+      ),
+      notice: '',
+      stale: false,
+      theme: MonitorTheme.plainAscii(),
+      now: DateTime.utc(2026),
+    );
+    String text = frame.lines.join('\n');
+    int title = text.indexOf('What went wrong:');
+    expect(title, greaterThan(0));
+    expect(
+      text.indexOf("Execution failed for task ':compileJava'."),
+      greaterThan(title),
+    );
+    expect(text.indexOf('line 199'), greaterThan(title));
+    expect(text, isNot(contains('line 0\n')));
+  });
+
+  test('output wrapping measures wide characters by columns', () {
+    ProjectDashboardFrame frame = renderProjectDashboard(
+      columns: 60,
+      lines: 30,
+      nodes: projectDashboardTree(
+        projectDashboardRows(catalog, run),
+        <String>{},
+      ),
+      checked: <String>{},
+      limits: ProjectBuildLimits(jobs: 3, memoryMiB: 12288, workers: 6),
+      selected: 1,
+      run: run,
+      logs: <String>['界' * 80],
+      notice: '',
+      stale: false,
+      theme: MonitorTheme.plainAscii(),
+      now: DateTime.utc(2026),
+      showOutput: true,
+    );
+    expect(frame.lines.map(Ansi.visibleLength), everyElement(60));
+    List<String> wide = frame.lines
+        .where((String line) => line.contains('界'))
+        .toList();
+    expect(wide.length, greaterThanOrEqualTo(3));
+    expect(
+      wide
+          .map((String line) => '界'.allMatches(line).length)
+          .reduce((int a, int b) => a + b),
+      80,
+    );
+  });
+
+  test('narrow terminal notices wrap by visible columns', () {
+    ProjectDashboardFrame frame = renderProjectDashboard(
+      columns: 30,
+      lines: 10,
+      nodes: <ProjectDashboardNode>[],
+      checked: <String>{},
+      limits: ProjectBuildLimits(jobs: 3, memoryMiB: 12288, workers: 6),
+      selected: 0,
+      run: null,
+      logs: <String>[],
+      notice: '',
+      stale: false,
+      theme: MonitorTheme.plainAscii(),
+      now: DateTime.utc(2026),
+    );
+    expect(frame.lines.map(Ansi.visibleLength), everyElement(30));
+    expect(frame.lines.join(' '), contains('q / Esc: detach'));
+  });
+
+  group('command summaries', () {
+    List<Map<String, Object?>> projects = <Map<String, Object?>>[
+      <String, Object?>{
+        'id': 'iris',
+        'name': 'Iris',
+        'targets': <Object?>[
+          for (String id in <String>['bukkit', 'fabric-26.3', 'forge-26.3'])
+            <String, Object?>{'id': id},
+        ],
+      },
+      <String, Object?>{
+        'id': 'adapt',
+        'name': 'Adapt',
+        'targets': <Object?>[
+          <String, Object?>{'id': 'bukkit'},
+        ],
+      },
+    ];
+    String summary(
+      List<String> arguments,
+      Object? result, {
+      int code = 0,
+      List<String> errors = const <String>[],
+      bool waiting = false,
+    }) => projectCommandSummary(
+      arguments,
+      code: code,
+      output: <String>[
+        if (result != null) const JsonEncoder.withIndent('  ').convert(result),
+      ],
+      errors: errors,
+      catalog: projects,
+      waiting: waiting,
+    );
+
+    test('builds name what was queued', () {
+      Map<String, Object?> queued = <String, Object?>{
+        'id': 'run-1',
+        'status': 'queued',
+      };
+      expect(
+        summary(<String>['build', 'iris', '--target', 'bukkit'], queued),
+        'Queued Iris bukkit',
+      );
+      expect(
+        summary(<String>[
+          'build',
+          '--targets',
+          'iris:bukkit,adapt:bukkit',
+          '--changed',
+        ], queued),
+        'Queued Iris bukkit, Adapt bukkit',
+      );
+      expect(
+        summary(<String>['build', 'iris', '--all-targets'], queued),
+        'Queued Iris bukkit, Iris fabric-26.3, Iris forge-26.3',
+      );
+      expect(
+        summary(
+          <String>[
+            'build',
+            '--targets',
+            'iris:bukkit,iris:fabric-26.3,iris:forge-26.3,adapt:bukkit',
+          ],
+          queued,
+          waiting: true,
+        ),
+        'Queued 4 targets in 2 projects; starts after the running build',
+      );
+    });
+
+    test('deliveries name the jar and destination', () {
+      expect(
+        summary(
+          <String>['deploy', '--to', 'dropins'],
+          <String, Object?>{
+            'destination': 'dropins',
+            'actions': <Object?>[
+              <String, Object?>{'action': 'replace', 'file': 'iris.jar'},
+            ],
+          },
+        ),
+        'Delivered iris.jar to dropins',
+      );
+      expect(
+        summary(
+          <String>['deploy', '--to', 'panel'],
+          <String, Object?>{
+            'destination': 'panel',
+            'kind': 'remote',
+            'server': 'Survival',
+            'directory': '/plugins',
+            'restarted': true,
+            'actions': <Object?>[
+              <String, Object?>{'action': 'upload', 'file': 'a.jar'},
+              <String, Object?>{'action': 'upload', 'file': 'b.jar'},
+            ],
+          },
+        ),
+        'Uploaded 2 jars to Survival /plugins and restarted it',
+      );
+    });
+
+    test('settings, scans and failures read as sentences', () {
+      expect(
+        summary(
+          <String>['destination', 'desk', '--path', '/tmp'],
+          <String, Object?>{'name': 'desk', 'kind': 'directory'},
+        ),
+        'Saved destination desk',
+      );
+      expect(
+        summary(
+          <String>['destination', 'desk', '--remove'],
+          <String, Object?>{
+            'removed': <String, Object?>{'name': 'desk'},
+          },
+        ),
+        'Removed destination desk',
+      );
+      expect(
+        summary(
+          <String>['limits', '--jobs', '2'],
+          <String, Object?>{
+            'jobs': 2,
+            'memoryMiB': 8192,
+            'workers': 4,
+            'cacheGiB': 40,
+          },
+        ),
+        'Limits saved: 2 jobs, 8192 MiB, 4 workers, 40 GiB cache',
+      );
+      expect(
+        summary(
+          <String>['scan', '/src'],
+          <String, Object?>{
+            'projects': <Object?>[<String, Object?>{}, <String, Object?>{}],
+          },
+        ),
+        'Scanned 2 projects',
+      );
+      expect(
+        summary(
+          <String>['deploy', '--to', 'dropins'],
+          null,
+          code: 1,
+          errors: <String>['Instance must be stopped and unlocked: demo'],
+        ),
+        'Delivery failed: Instance must be stopped and unlocked: demo',
+      );
+    });
+  });
+
+  test('dashboard preferences survive a JSON round trip', () {
+    ProjectBuildOptions options = ProjectBuildOptions.fromJson(
+      <String, Object?>{'reuseUnchanged': true, 'packaging': 'local'},
+    );
+    expect(options.reuse, isTrue);
+    expect(options.packaging, 'local');
+    // Reuse is opt-in, and a value saved under the old key is not carried.
+    expect(ProjectBuildOptions().reuse, isFalse);
+    expect(
+      ProjectBuildOptions.fromJson(<String, Object?>{'reuse': true}).reuse,
+      isFalse,
+    );
+    expect(
+      ProjectBuildOptions.fromJson(<String, Object?>{
+        'packaging': 'bogus',
+      }).packaging,
+      'compact',
+    );
+    expect(options.toJson(), <String, Object?>{
+      'reuseUnchanged': true,
+      'packaging': 'local',
+    });
   });
 }

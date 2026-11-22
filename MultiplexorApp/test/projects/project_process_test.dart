@@ -177,6 +177,76 @@ void main() {
       await unrelated.exitCode;
     }
   }, skip: Platform.isWindows);
+
+  test('a hung tool check is killed and reported as a timeout', () async {
+    File script = File(p.join(directory.path, 'hung'))
+      ..writeAsStringSync('#!/bin/sh\necho \$\$ > "\$0.pid"\nexec sleep 30\n');
+    expect(Process.runSync('chmod', <String>['755', script.path]).exitCode, 0);
+    Stopwatch elapsed = Stopwatch()..start();
+    ProjectToolResult? result = await runProjectTool(
+      script.path,
+      const <String>[],
+      timeout: const Duration(milliseconds: 500),
+    );
+    expect(elapsed.elapsed, lessThan(const Duration(seconds: 10)));
+    expect(result?.timedOut, isTrue);
+    int hung = int.parse(File('${script.path}.pid').readAsStringSync().trim());
+    await _expectStopped(hung);
+  }, skip: Platform.isWindows);
+
+  test('a tool check reports exit code and combined output', () async {
+    ProjectToolResult? result = await runProjectTool('/bin/sh', <String>[
+      '-c',
+      'echo out; echo err >&2; exit 3',
+    ]);
+    expect(result?.exitCode, 3);
+    expect(result?.timedOut, isFalse);
+    expect(result?.output, allOf(contains('out'), contains('err')));
+    expect(
+      await runProjectTool('multiplexor-missing-tool', <String>[]),
+      isNull,
+    );
+  }, skip: Platform.isWindows);
+
+  test('Gradle failures keep the what-went-wrong block', () {
+    List<String> lines = <String>[
+      '> Task :animus-api:apiBaselineSources FAILED',
+      'fatal: not a git repository (or any of the parent directories): .git',
+      '',
+      'FAILURE: Build failed with an exception.',
+      '',
+      '* What went wrong:',
+      "Execution failed for task ':animus-api:apiBaselineSources'.",
+      "> Process 'command 'git'' finished with non-zero exit value 128",
+      '',
+      '* Try:',
+      '> Run with --stacktrace option to get the stack trace.',
+      '',
+      'BUILD FAILED in 4s',
+      'Exit code: 1',
+    ];
+    expect(
+      projectGradleFailure(lines),
+      "Execution failed for task ':animus-api:apiBaselineSources'.\n"
+      "> Process 'command 'git'' finished with non-zero exit value 128",
+    );
+    expect(
+      projectGradleFailure(<String>['BUILD FAILED', 'Exit code: 1']),
+      isNull,
+    );
+    List<String> long = <String>[
+      '* What went wrong:',
+      for (int index = 0; index < 30; index++) 'line $index',
+      '* Try:',
+    ];
+    expect(projectGradleFailure(long)!.split('\n'), hasLength(12));
+  });
+
+  test('user-facing errors drop the Dart error prefix', () {
+    expect(projectErrorText(StateError('Gradle exited 1')), 'Gradle exited 1');
+    expect(projectErrorText(const FormatException('Bad input')), 'Bad input');
+    expect(projectErrorText('plain'), 'plain');
+  });
 }
 
 Future<void> _expectStopped(int id) async {

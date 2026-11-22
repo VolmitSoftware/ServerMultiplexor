@@ -153,6 +153,21 @@ enum PterodactylConsoleConnectionState {
   refreshing,
   disconnected,
   error,
+
+  /// The session stopped itself for a reason retrying cannot fix, such as a
+  /// revoked key or a deleted server. The event message names the reason.
+  ended,
+}
+
+/// The remote console could not start, or stopped for a reason that retrying
+/// will not fix. [message] is written for the operator.
+final class PterodactylConsoleUnavailableException implements Exception {
+  const PterodactylConsoleUnavailableException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
 }
 
 final class PterodactylConsoleConnectionEvent extends PterodactylConsoleEvent {

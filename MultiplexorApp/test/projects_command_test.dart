@@ -67,6 +67,7 @@ void main() {
       <String>['build', '--targets', 'iris:bukkit', '--packaging', 'local'],
       <String>['limits', '--json'],
       <String>['limits', '--jobs', '3', '--memory', '12288', '--workers', '6'],
+      <String>['limits', '--cache-size', '64'],
       <String>['status', 'run-1', '--json'],
       <String>['logs', 'run-1', '--target', 'iris:bukkit', '--follow'],
       <String>['cancel', 'run-1'],
@@ -75,6 +76,30 @@ void main() {
       <String>['destinations', '--json'],
       <String>['destination', 'exports', '--remove', '--json'],
       <String>['deploy', 'run-1', '--to', 'exports', '--preview', '--json'],
+      <String>[
+        'deploy',
+        '--to',
+        'exports',
+        '--targets',
+        'iris:bukkit,gloss:bukkit',
+      ],
+      <String>[
+        'destination',
+        'panel',
+        '--server',
+        'Survival',
+        '--connection',
+        'main',
+        '--dir',
+        'mods',
+        '--restart',
+        '--platform',
+        'fabric',
+        '--mc',
+        '26.3',
+        '--auto',
+        'off',
+      ],
       <String>[
         'destination',
         'exports',
@@ -109,10 +134,12 @@ void main() {
       <String>['limits', 'iris'],
       <String>['limits', '--jobs'],
       <String>['limits', '--all'],
+      <String>['limits', '--cache-size'],
       <String>['logs'],
       <String>['cancel'],
       <String>['retry'],
-      <String>['deploy'],
+      <String>['deploy', 'run-1', 'run-2'],
+      <String>['deploy', '--to', 'exports', '--restart', 'yes'],
       <String>['destination'],
       <String>['destinations', 'exports'],
       <String>['build', '--packaging'],
@@ -146,14 +173,39 @@ void main() {
     expect(help, contains('projects build --targets <project:target,...>'));
     expect(help, contains('projects limits [--jobs <count>]'));
     expect(help, contains('--workers <total-count>'));
-    expect(help, contains('projects deploy <run> --to <name>'));
+    expect(help, contains('projects deploy [run] --to <name>'));
+    expect(help, contains('--server <name|id>'));
+    expect(help, contains('--auto <on|off>'));
+    expect(help, contains('last good jars'));
     expect(help, contains('projects dashboard'));
     expect(help, contains('--packaging <local|compact>'));
     expect(help, contains('Build packaging defaults to compact'));
     expect(help, contains('Retry preserves the saved packaging mode'));
-    expect(help, contains('Unless storage keep-downloads is on'));
+    expect(help, contains('--cache-size <GiB>'));
+    expect(help, contains('Retry rebuilds the failed, blocked, interrupted'));
+    expect(help, contains('waits in a queue'));
+    expect(help, isNot(contains('keep-downloads')));
     expect(help, contains('projects destinations [--json]'));
     expect(help, contains('destination <name> --remove'));
     expect(help, isNot(contains('projects worker')));
+  });
+
+  test('storage help describes what project builds keep', () {
+    List<String> lines = <String>[];
+    expect(
+      printCliHelpForArgs(
+        <String>['help', 'storage'],
+        write: lines.add,
+        error: lines.add,
+      ),
+      0,
+    );
+    String help = lines.join('\n');
+    expect(help, isNot(contains('project builds keep only logs')));
+    expect(help, contains('last good jars per target'));
+    expect(help, contains('projects limits --cache-size'));
+    expect(help, contains('40 GiB'));
+    expect(help, contains('20 GiB'));
+    expect(help, contains('independent of keep-downloads'));
   });
 }

@@ -809,6 +809,36 @@ void main() {
       expect(hits, isNot(contains('ws:new')));
     });
 
+    test('disconnected Remote names the reason above CONNECTION', () {
+      final MonitorFrame frame = frameOf(
+        snapshot: const MonitorSnapshot(
+          instances: <String>[],
+          history: <String, List<MetricSample>>{},
+          consumerName: 'remote:not connected',
+          view: MonitorView.remote,
+          captureError: 'key rejected',
+        ),
+        columns: 132,
+        lines: 40,
+      );
+      final List<String> rows = stripAll(frame.rows);
+      final int prompt = rows.indexWhere(
+        (String row) => row.contains('REMOTE NOT CONNECTED'),
+      );
+      final MonitorHitbox connect = frame.hitboxes
+          .where(
+            (MonitorHitbox hit) => hit.id == 'ws:connect' && hit.row > prompt,
+          )
+          .reduce(
+            (MonitorHitbox first, MonitorHitbox next) =>
+                next.row < first.row ? next : first,
+          );
+
+      expect(rows[prompt + 1], contains('key rejected'));
+      expect(rows[connect.row], contains('[ CONNECTION ]'));
+      expect(connect.row, prompt + 2);
+    });
+
     test('connected empty Remote still offers server creation', () {
       final MonitorFrame frame = frameOf(
         snapshot: const MonitorSnapshot(

@@ -85,7 +85,14 @@ String renderSparkline({
   if (width <= 0) {
     return '';
   }
-  final List<double?> cellValues = _bucketize(values, width, aggregate);
+  final List<double?> cellValues = _bucketize(
+    <double?>[
+      for (final double? value in values)
+        value != null && value.isFinite ? value : null,
+    ],
+    width,
+    aggregate,
+  );
 
   double? observedLow;
   double? observedHigh;

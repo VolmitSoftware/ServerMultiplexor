@@ -99,4 +99,123 @@ void main() {
       throwsStateError,
     );
   });
+
+  group('word moves', () {
+    const TermEvent wordLeft = TermEvent(TermEventKind.arrowLeft, alt: true);
+    const TermEvent wordRight = TermEvent(TermEventKind.arrowRight, alt: true);
+    const TermEvent wordDelete = TermEvent(TermEventKind.backspace, alt: true);
+
+    test('Alt+Left jumps to the start of the previous word', () {
+      expect(
+        read(<TermEvent>[
+          ...text('play.example.net 25565'),
+          wordLeft,
+          wordLeft,
+          ...text('X'),
+          enter,
+        ]),
+        'play.example.Xnet 25565',
+      );
+    });
+
+    test('Alt+Right jumps past the end of the next word', () {
+      expect(
+        read(<TermEvent>[
+          ...text('one two'),
+          const TermEvent(TermEventKind.home),
+          wordRight,
+          ...text('!'),
+          enter,
+        ]),
+        'one! two',
+      );
+    });
+
+    test('Alt+Backspace deletes the previous word', () {
+      expect(
+        read(<TermEvent>[...text('say hello there'), wordDelete, enter]),
+        'say hello ',
+      );
+    });
+
+    test(
+      'Option+Left from the raw ESC b bytes edits instead of cancelling',
+      () {
+        final TermEventParser parser = TermEventParser();
+        final List<TermEvent> events = <TermEvent>[
+          ...text('ab cd'),
+          for (final int byte in '\x1Bb'.codeUnits) ...parser.add(byte),
+          ...text('X'),
+          enter,
+        ];
+        expect(read(events), 'ab Xcd');
+      },
+    );
+  });
+
+  test('a combining mark joins the character before it', () {
+    final List<List<String>> drawn = <List<String>>[];
+    final Queue<TermEvent> pending = Queue<TermEvent>.of(<TermEvent>[
+      ...text('Jose\u0301'),
+      const TermEvent(TermEventKind.backspace),
+      enter,
+    ]);
+    final String value = readPromptLine(
+      readEvent: pending.removeFirst,
+      redraw: (List<String> characters, int _) =>
+          drawn.add(List<String>.of(characters)),
+      onInterrupt: () => throw StateError('interrupted'),
+    );
+    expect(drawn[5], <String>['J', 'o', 's', 'e\u0301']);
+    expect(value, 'Jos');
+  });
+
+  group('promptFieldView', () {
+    test('scrolls wide text by columns and keeps the caret on screen', () {
+      final List<String> characters = <String>['玩', '家', '加', '入'];
+      final ({String text, int back}) end = promptFieldView(
+        characters,
+        cursor: 4,
+        width: 5,
+      );
+      expect(end.text, '加入');
+      expect(end.back, 0);
+      final ({String text, int back}) start = promptFieldView(
+        characters,
+        cursor: 0,
+        width: 5,
+      );
+      expect(start.text, '玩家');
+      expect(start.back, 4);
+    });
+
+    test('masks one star per character', () {
+      final ({String text, int back}) view = promptFieldView(
+        <String>['a', '玩', 'b'],
+        cursor: 1,
+        width: 10,
+        masked: true,
+      );
+      expect(view.text, '***');
+      expect(view.back, 2);
+    });
+
+    test('fits ascii exactly as before', () {
+      final List<String> characters = 'abcdefghij'.split('');
+      final ({String text, int back}) view = promptFieldView(
+        characters,
+        cursor: 10,
+        width: 4,
+      );
+      expect(view.text, 'hij');
+      expect(view.back, 0);
+      final ({String text, int back}) middle = promptFieldView(
+        characters,
+        cursor: 2,
+        width: 4,
+      );
+      expect(middle.text, 'abcd');
+      expect(middle.back, 2);
+    });
+  });
 }

@@ -142,40 +142,19 @@ final class PterodactylTransferLinkStore {
     return parsed.toUtc();
   }
 
+  /// rename() swaps the link in one step on POSIX and Windows; the old
+  /// link stays readable until the new one is complete.
   void _replaceAtomically(File temporary, File destination) {
-    final File previous = File(
-      _uniqueAdjacentPath(destination.path, 'previous'),
-    );
-    bool movedPrevious = false;
-    bool installedNew = false;
     try {
       final FileSystemEntityType destinationType = FileSystemEntity.typeSync(
         destination.path,
         followLinks: false,
       );
-      if (destinationType == FileSystemEntityType.file) {
-        destination.renameSync(previous.path);
-        movedPrevious = true;
-      } else if (destinationType != FileSystemEntityType.notFound) {
+      if (destinationType != FileSystemEntityType.file &&
+          destinationType != FileSystemEntityType.notFound) {
         throw StateError('Remote link metadata must be a real file.');
       }
       temporary.renameSync(destination.path);
-      installedNew = true;
-      if (movedPrevious) previous.deleteSync();
-    } catch (_) {
-      if (installedNew &&
-          FileSystemEntity.typeSync(destination.path, followLinks: false) ==
-              FileSystemEntityType.file) {
-        destination.deleteSync();
-      }
-      if (movedPrevious &&
-          FileSystemEntity.typeSync(previous.path, followLinks: false) ==
-              FileSystemEntityType.file &&
-          FileSystemEntity.typeSync(destination.path, followLinks: false) ==
-              FileSystemEntityType.notFound) {
-        previous.renameSync(destination.path);
-      }
-      rethrow;
     } finally {
       if (FileSystemEntity.typeSync(temporary.path, followLinks: false) ==
           FileSystemEntityType.file) {

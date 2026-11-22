@@ -245,6 +245,26 @@ void main() {
     );
   });
 
+  group('resolveChartScale — fractional ceilings', () {
+    test(
+      'a long fractional label is rounded to fit, not cut to an integer',
+      () {
+        final ChartScale scale = resolveChartScale(
+          dataLow: 0.5,
+          dataHigh: 1.5,
+          rows: 7,
+          forcedLow: 0,
+          forcedHigh: 2500 / 1024,
+        );
+        final List<String> labels = <String>[
+          for (final ChartTick tick in scale.ticks) tick.label,
+        ];
+        expect(labels.first, '2.4414');
+        expect(labels.toSet(), hasLength(labels.length));
+      },
+    );
+  });
+
   group('planTimeAxis — labels', () {
     test('adds seconds on a window of ten minutes or less', () {
       final DateTime start = DateTime(2026, 10, 30, 18, 50, 5);

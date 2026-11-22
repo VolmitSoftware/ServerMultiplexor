@@ -24,9 +24,9 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
     'auto [on|off]',
   ]),
   CommandHelpGroup('remote', <String>[
-    'connect --url <https://panel> [--id <id>] [--name <name>] [--application] [--replace]',
+    'connect --url <https://panel> [--id <id>] [--name <name>] [--ca <pem>] [--application] [--replace]',
     'account list',
-    'account add --url <https://panel> [--id <id>] [--name <name>] [--application] [--replace]',
+    'account add --url <https://panel> [--id <id>] [--name <name>] [--ca <pem>] [--application] [--replace]',
     'account use <id> | account rename <id> <name>',
     'account key [id] [--role <client|application>]',
     'account remove <id> --confirm <id>',
@@ -58,6 +58,7 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
     'command <server> <command> [--profile <id>]',
     'pull <server> --as <local> [--profile <id>] [--consumer <plugin|forge|fabric|neoforge>]',
     'push <local> [--to <server>] [--mirror] [--link] [--start|--no-restart] [--confirm <token>] [--profile <id>] [--consumer <plugin|forge|fabric|neoforge>]',
+    'upload <server> <jar...> [--dir <plugins|mods|path>] [--restart] [--profile <id>]',
     'push <local> --new <name> (--template <server>|--egg <id|name>) [--owner <id|username|email>] [--node <id|name>] [--image <label|value>] [--env <KEY=VALUE,...>] [--memory <MiB>] [--swap <MiB>] [--disk <MiB>] [--io <10-1000>] [--cpu <percent>] [--databases <count>] [--allocations <count>] [--backups <count>] [--link] [--start] [--confirm <token>] [--profile <id>] [--consumer <plugin|forge|fabric|neoforge>]',
     'create <name> (--template <server>|--egg <id|name>) [--owner <id|username|email>] [--node <id|name>] [--image <label|value>] [--env <KEY=VALUE,...>] [--memory <MiB>] [--swap <MiB>] [--disk <MiB>] [--io <10-1000>] [--cpu <percent>] [--databases <count>] [--allocations <count>] [--backups <count>] [--start] [--profile <id>]',
     'create-many (--template <server>|--egg <id|name>) (--names <a,b,c>|--prefix <name> --count <1-100>) [--owner <id|username|email>] [--node <id|name>] [--image <label|value>] [--env <KEY=VALUE,...>] [--memory <MiB>] [--swap <MiB>] [--disk <MiB>] [--io <10-1000>] [--cpu <percent>] [--databases <count>] [--allocations <count>] [--backups <count>] [--start] [--concurrency <1-8>] [--profile <id>]',
@@ -90,14 +91,16 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
     'plan --targets <project:target,...> [--json]',
     'build [project] [--all] [--target <id,...>] [--all-targets] [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
     'build --targets <project:target,...> [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
-    'limits [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--json]',
+    'limits [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--cache-size <GiB>] [--json]',
     'status [run] [--json]',
     'logs <run> [--target <id>] [--follow]',
     'cancel <run>',
+    'kill <run>',
     'retry <run> [--packaging <local|compact>] [--wait] [--json]',
-    'deploy <run> --to <name> [--target <id>] [--preview] [--json]',
+    'deploy [run] --to <name> [--target <project:target>|--targets <project:target,...>] [--preview] [--json]',
     'destinations [--json]',
-    'destination <name> (--path <path>|--instance <name>|--dropins) [--platform <plugin|fabric|forge|neoforge|velocity|bungee>] [--mc <version>] [--json]',
+    'destination <name> (--path <path>|--instance <name>|--dropins|--server <name|id>) [--platform <plugin|fabric|forge|neoforge|velocity|bungee>] [--mc <version>] [--auto <on|off>] [--json]',
+    'destination <name> --server <name|id> [--connection <id>] [--dir <plugins|mods>] [--restart] --platform <platform> --mc <version>',
     'destination <name> --remove [--json]',
     'dashboard',
   ]),
@@ -382,10 +385,35 @@ void writeCommandHelp(
       'Build packaging defaults to compact; use --packaging local for faster compression.',
     );
     write(
-      'Retry preserves the saved packaging mode unless --packaging overrides it.',
+      'Kill stops a run at once without waiting for Gradle and deletes its record, logs and scratch files.',
     );
     write(
-      'Unless storage keep-downloads is on, each build clears Gradle caches, sources and artifacts before and after it runs, keeping only logs.',
+      'Retry rebuilds the failed, blocked, interrupted and cancelled targets of a run from current sources.',
+    );
+    write(
+      'Retry preserves the saved packaging mode unless --packaging overrides it.',
+    );
+    write('A build started while another runs waits in a queue.');
+    write(
+      'Builds use ~/.gradle and keep one workspace per target, so later builds are incremental.',
+    );
+    write(
+      'Workspaces stay under limits --cache-size (default 40 GiB) and leave 20 GiB of disk free; the least recently built go first.',
+    );
+    write(
+      'The last successful jars of each target are kept for deploy and instance delivery.',
+    );
+    write(
+      'deploy without a run delivers those last good jars; with a run, that run\'s jars.',
+    );
+    write(
+      'After each successful build, its jars go to every destination they fit unless that destination has --auto off.',
+    );
+    write(
+      'A delivery that fails is a warning on the build, never a failed build.',
+    );
+    write(
+      '--server adds a Remote panel server, resolved once through the active connection unless --connection names another. Uploads go to --dir (plugins for plugin and proxy platforms, mods otherwise), replace older copies, and with --restart restart a running server.',
     );
     write('');
   }
@@ -400,10 +428,13 @@ void writeCommandHelp(
   }
   if (group.command == 'storage') {
     write(
-      'Keep downloads cached is off by default: project builds keep only logs, server builds keep the latest build of each platform plus the jars instances use, and a successful Remote Push removes its pre-Push backup.',
+      'Keep downloads cached is off by default: server builds keep the latest build of each platform plus the jars instances use, and a successful Remote Push removes its pre-Push backup.',
     );
     write(
-      'Turning it off clears what is already stored the same way. Turn it on to keep Gradle caches, project runs, superseded server builds, BuildTools and Push backups.',
+      'Turning it off clears what is already stored the same way. Turn it on to keep superseded server builds, BuildTools and Push backups.',
+    );
+    write(
+      'Project builds keep persistent workspaces and the last good jars per target, capped by projects limits --cache-size (default 40 GiB) plus a 20 GiB free-space floor, independent of keep-downloads.',
     );
     write('');
   }

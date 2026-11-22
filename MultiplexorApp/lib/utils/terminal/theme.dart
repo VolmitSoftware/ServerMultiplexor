@@ -265,6 +265,9 @@ class MonitorGlyphs {
     required this.meterTrack,
     required this.dash,
     required this.check,
+    required this.moreAbove,
+    required this.moreBelow,
+    required this.ellipsis,
     required this.spark,
     required this.meterPartial,
     required this.spinner,
@@ -293,6 +296,13 @@ class MonitorGlyphs {
   /// Marker for a settled answer — the leading glyph of every finished
   /// prompt line.
   final String check;
+
+  /// Markers for rows scrolled out of view above and below a list.
+  final String moreAbove;
+  final String moreBelow;
+
+  /// Marks text cut short at the edge of its column.
+  final String ellipsis;
 
   /// 8-step sparkline intensity ramp, low to high.
   final String spark;
@@ -329,6 +339,9 @@ class MonitorGlyphs {
     // The light check, not the heavy '✔': the heavy one is emoji-presentation
     // in several fonts and lands as two columns there.
     check: '✓',
+    moreAbove: '↑',
+    moreBelow: '↓',
+    ellipsis: '…',
     spark: '▁▂▃▄▅▆▇█',
     meterPartial: <String>['▏', '▎', '▍', '▌', '▋', '▊', '▉'],
     spinner: <String>['◴', '◷', '◶', '◵'],
@@ -356,6 +369,9 @@ class MonitorGlyphs {
     meterTrack: '.',
     dash: '-',
     check: '*',
+    moreAbove: '^',
+    moreBelow: 'v',
+    ellipsis: '>',
     // Starts at '_' rather than '.' for the same reason: '.' is the gap glyph
     // for a sample that never arrived, so it cannot also be the bottom of the
     // measured range.

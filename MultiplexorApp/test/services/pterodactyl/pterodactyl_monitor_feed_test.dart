@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:multiplexor/services/monitor/metric_sample.dart';
 import 'package:multiplexor/services/monitor/monitor_frame_util.dart';
+import 'package:multiplexor/services/pterodactyl/pterodactyl_errors.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_models.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_monitor_feed.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_service.dart';
@@ -78,6 +79,89 @@ void main() {
       expect(feed.connectionFailed, isFalse);
     },
   );
+
+  test('keeps the last fleet as stale after a transient failure', () async {
+    int attempts = 0;
+    final PterodactylMonitorFeed feed = PterodactylMonitorFeed.withCapture(
+      profileId: 'production',
+      dnsLookup: (String _) async => <InternetAddress>[],
+      captureFleet: (String _) async {
+        attempts += 1;
+        if (attempts == 2) {
+          throw const PterodactylConnectionException(
+            'Cannot reach panel.example.test:443.',
+          );
+        }
+        return <PterodactylFleetSample>[
+          PterodactylFleetSample(
+            server: server('abc12345'),
+            resources: resources('running'),
+          ),
+        ];
+      },
+    );
+
+    await feed.captureMetrics();
+    await expectLater(
+      feed.captureMetrics(),
+      throwsA(isA<PterodactylConnectionException>()),
+    );
+
+    expect(feed.connectionFailed, isFalse);
+    expect(feed.stale, isTrue);
+    expect(feed.failureReason, 'can\'t reach panel');
+    expect(feed.instances, <String>['abc12345']);
+
+    await feed.captureMetrics();
+    expect(feed.stale, isFalse);
+    expect(feed.failureReason, isNull);
+  });
+
+  test('a rejected key disconnects even after earlier success', () async {
+    int attempts = 0;
+    final PterodactylMonitorFeed feed = PterodactylMonitorFeed.withCapture(
+      profileId: 'production',
+      captureFleet: (String _) async {
+        attempts += 1;
+        if (attempts == 2) {
+          throw PterodactylApiException(
+            statusCode: 401,
+            method: 'GET',
+            uri: Uri.parse('https://panel.example.test/api/client'),
+            message: 'The panel rejected the API key (HTTP 401).',
+          );
+        }
+        return <PterodactylFleetSample>[];
+      },
+    );
+
+    await feed.captureMetrics();
+    await expectLater(
+      feed.captureMetrics(),
+      throwsA(isA<PterodactylApiException>()),
+    );
+
+    expect(feed.connectionFailed, isTrue);
+    expect(feed.keyRejected, isTrue);
+    expect(feed.failureReason, 'key rejected');
+  });
+
+  test('names a certificate failure on first connect', () async {
+    final PterodactylMonitorFeed feed = PterodactylMonitorFeed.withCapture(
+      profileId: 'production',
+      captureFleet: (String _) async =>
+          throw const PterodactylConnectionException(
+            'Certificate not trusted for panel.example.test.',
+            failure: PterodactylConnectionFailure.certificate,
+          ),
+    );
+
+    await expectLater(feed.captureMetrics(), throwsA(anything));
+
+    expect(feed.connectionFailed, isTrue);
+    expect(feed.keyRejected, isFalse);
+    expect(feed.failureReason, 'certificate not trusted');
+  });
 
   test('retains every advertised alias and bind allocation', () async {
     int dnsLookups = 0;

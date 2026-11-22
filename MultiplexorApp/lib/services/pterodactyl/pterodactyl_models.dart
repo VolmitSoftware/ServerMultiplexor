@@ -90,7 +90,11 @@ enum PterodactylServerPermission {
   settingsReinstall('settings.reinstall'),
   startupRead('startup.read'),
   startupUpdate('startup.update'),
-  startupDockerImage('startup.docker-image');
+  startupDockerImage('startup.docker-image'),
+  fileRead('file.read'),
+  fileCreate('file.create'),
+  fileDelete('file.delete'),
+  controlRestart('control.restart');
 
   const PterodactylServerPermission(this.wireValue);
 
@@ -448,6 +452,52 @@ final class PterodactylActivity {
 
 /// Minimal account identity returned by the Client API. Multiplexor only
 /// retains the username needed to address this account over SFTP.
+/// One entry of a server directory listing.
+final class PterodactylFileEntry {
+  const PterodactylFileEntry({
+    required this.name,
+    required this.isFile,
+    required this.sizeBytes,
+  });
+
+  factory PterodactylFileEntry.fromJson(JsonObject json) =>
+      PterodactylFileEntry(
+        name: _requiredString(json, 'name'),
+        isFile: _optionalBool(json, 'is_file'),
+        sizeBytes: _nullableInt(json, 'size') ?? 0,
+      );
+
+  final String name;
+  final bool isFile;
+  final int sizeBytes;
+}
+
+/// What [PterodactylService.uploadPlugins] changed on one server.
+final class PterodactylUploadResult {
+  PterodactylUploadResult({
+    required this.serverIdentifier,
+    required this.serverName,
+    required this.directory,
+    required Iterable<String> uploaded,
+    required Iterable<String> replaced,
+    required this.restarted,
+  }) : uploaded = List<String>.unmodifiable(uploaded),
+       replaced = List<String>.unmodifiable(replaced);
+
+  final String serverIdentifier;
+  final String serverName;
+  final String directory;
+
+  /// File names written to [directory].
+  final List<String> uploaded;
+
+  /// Older jars of the same plugins that were deleted after the upload.
+  final List<String> replaced;
+
+  /// False when restart was not requested or the server was not running.
+  final bool restarted;
+}
+
 final class PterodactylAccount {
   const PterodactylAccount({required this.username});
 

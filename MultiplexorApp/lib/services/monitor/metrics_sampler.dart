@@ -8,6 +8,7 @@
 /// persisted samples once at startup.
 library;
 
+import '../runtime_state.dart';
 import 'metric_sample.dart';
 import 'trend_store.dart';
 
@@ -15,7 +16,17 @@ abstract interface class MonitorMetricsSource {
   Future<void> sweep();
   List<MetricSample> history(String instance);
   MetricSample? latest(String instance);
+
+  /// Forgets every instance not in [instances]: its history, and its trend
+  /// file, so a server recreated under the same name starts a clean chart.
+  /// Callers pass a complete listing only.
+  Future<void> retain(Iterable<String> instances);
 }
+
+/// A stopped instance with nothing to chart repeats the same sample every
+/// sweep. One is recorded per bucket of this width (the trend rollup's), as
+/// well as on every change; see [MetricsSampler.sweep].
+const Duration idleSampleBucket = Duration(minutes: 5);
 
 /// Samples every managed instance on each [sweep] and keeps a bounded,
 /// oldest-first ring of [MetricSample]s per instance in memory.
@@ -39,6 +50,11 @@ class MetricsSampler implements MonitorMetricsSource {
 
   final Map<String, List<MetricSample>> _rings = <String, List<MetricSample>>{};
   final Map<String, MetricSample> _networkBaselines = <String, MetricSample>{};
+
+  /// The last sample each instance recorded for good, and the instances
+  /// whose ring ends in an unrecorded idle repeat instead.
+  final Map<String, MetricSample> _recorded = <String, MetricSample>{};
+  final Set<String> _trailing = <String>{};
   List<String> _instances = <String>[];
   bool _sweeping = false;
 
@@ -58,6 +74,13 @@ class MetricsSampler implements MonitorMetricsSource {
   /// Captures one round of metrics, parses each row, and pushes the result
   /// into each instance's ring (and, if a [TrendStore] was supplied, appends
   /// each row to it).
+  ///
+  /// A stopped instance with no readings is recorded only when something
+  /// about it changed or a new [idleSampleBucket] began; repeats in between
+  /// leave just the newest one at the end of the ring, so [latest] stays
+  /// current while the ring and the trend file stop growing. Charts are
+  /// unaffected: a reading-free sample draws nothing, and the recorded one
+  /// still ends the run before it.
   ///
   /// Guarded against overlap: if a sweep is already in flight, this returns
   /// immediately without calling `captureMetrics` again. If `captureMetrics`
@@ -89,12 +112,23 @@ class MetricsSampler implements MonitorMetricsSource {
         }
       }
 
+      final List<MetricSample> recorded = <MetricSample>[];
       for (final MetricSample sample in parsed) {
+        final String instance = sample.instance;
         final List<MetricSample> ring = _rings.putIfAbsent(
-          sample.instance,
+          instance,
           () => <MetricSample>[],
         );
+        if (_trailing.remove(instance) && ring.isNotEmpty) {
+          ring.removeLast();
+        }
         ring.add(sample);
+        if (_idleRepeat(sample, _recorded[instance])) {
+          _trailing.add(instance);
+        } else {
+          _recorded[instance] = sample;
+          recorded.add(sample);
+        }
         while (ring.length > ringCapacity) {
           ring.removeAt(0);
         }
@@ -102,7 +136,7 @@ class MetricsSampler implements MonitorMetricsSource {
 
       final TrendStore? store = _store;
       if (store != null) {
-        for (final MetricSample sample in parsed) {
+        for (final MetricSample sample in recorded) {
           await store.append(sample.instance, sample);
         }
       }
@@ -139,11 +173,14 @@ class MetricsSampler implements MonitorMetricsSource {
     }
     final DateTime now = _clock();
     for (final String instance in instances) {
-      final List<MetricSample> persisted = await store.read(
-        instance,
-        now: now,
-        window: window,
-      );
+      final List<MetricSample> persisted;
+      try {
+        persisted = await store.read(instance, now: now, window: window);
+      } catch (_) {
+        // One unreadable file costs that server its old chart, not the
+        // whole dashboard.
+        continue;
+      }
       final List<MetricSample> live = _rings[instance] ?? <MetricSample>[];
       final Set<int> liveTsMs = <int>{
         for (final MetricSample sample in live)
@@ -165,6 +202,10 @@ class MetricsSampler implements MonitorMetricsSource {
   /// Applies the [TrendStore]'s retention policy to each named instance's
   /// file. A no-op when this sampler has no store.
   ///
+  /// When the last [sweep] succeeded, [instances] is taken as the complete
+  /// listing and the files of every other instance are deleted: without
+  /// that, trend files of deleted servers pile up forever.
+  ///
   /// Nothing else calls [TrendStore.compactIfNeeded], so without this a
   /// trend file only ever grows: at the dashboard's two-second cadence one
   /// instance writes on the order of ten megabytes a day, all of which the
@@ -183,12 +224,31 @@ class MetricsSampler implements MonitorMetricsSource {
       return;
     }
     final DateTime now = _clock();
+    if (lastSuccessfulSweep != null && lastError == null) {
+      await store.deleteOrphans(instances);
+    }
     for (final String instance in instances) {
       try {
         await store.compactIfNeeded(instance, now);
       } catch (_) {
         // Trend compaction is best-effort; see the doc comment above.
       }
+    }
+  }
+
+  @override
+  Future<void> retain(Iterable<String> instances) async {
+    final Set<String> kept = instances.toSet();
+    final List<String> gone = <String>[
+      for (final String instance in _rings.keys)
+        if (!kept.contains(instance)) instance,
+    ];
+    for (final String instance in gone) {
+      _rings.remove(instance);
+      _networkBaselines.remove(instance);
+      _recorded.remove(instance);
+      _trailing.remove(instance);
+      await _store?.delete(instance);
     }
   }
 
@@ -202,6 +262,34 @@ class MetricsSampler implements MonitorMetricsSource {
     }
     return List<MetricSample>.unmodifiable(ring);
   }
+
+  /// Whether [sample] only repeats [recorded]: both stopped with nothing to
+  /// chart, identical apart from the time, and in the same idle bucket.
+  static bool _idleRepeat(MetricSample sample, MetricSample? recorded) {
+    if (recorded == null ||
+        recorded.state != RuntimeState.stopped ||
+        _bucket(sample.ts) != _bucket(recorded.ts) ||
+        _hasReadings(recorded)) {
+      return false;
+    }
+    return sample.copyWith(ts: recorded.ts).toJsonLine() ==
+        recorded.toJsonLine();
+  }
+
+  static int _bucket(DateTime ts) =>
+      ts.millisecondsSinceEpoch ~/ idleSampleBucket.inMilliseconds;
+
+  static bool _hasReadings(MetricSample sample) =>
+      sample.tps != null ||
+      sample.cpuPercent != null ||
+      sample.rssBytes != null ||
+      sample.players != null ||
+      sample.latencyMs != null ||
+      sample.uptimeSeconds != null ||
+      sample.networkRxBytesPerSecond != null ||
+      sample.networkTxBytesPerSecond != null ||
+      sample.networkRxPacketsPerSecond != null ||
+      sample.networkTxPacketsPerSecond != null;
 
   /// The most recent sample for this instance, or null if it has none.
   @override

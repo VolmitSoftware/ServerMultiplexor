@@ -1,7 +1,12 @@
 import 'dart:collection';
+import 'dart:io';
 
+import 'package:multiplexor/services/projects/project_build_limits.dart';
+import 'package:multiplexor/services/projects/project_dashboard_prompts.dart';
 import 'package:multiplexor/services/projects/project_destination_editor.dart';
+import 'package:multiplexor/services/projects/project_remote.dart';
 import 'package:multiplexor/services/projects/project_terminal.dart';
+import 'package:multiplexor/services/pterodactyl/pterodactyl_models.dart';
 import 'package:multiplexor/utils/native_directory_picker.dart';
 import 'package:multiplexor/utils/terminal/ansi.dart';
 import 'package:multiplexor/utils/terminal/term_events.dart';
@@ -25,28 +30,40 @@ void main() {
   });
 
   test('New on a blank form starts editing the name', () async {
-    _Outcome outcome = await _run(
-      <TermEvent>[
-        _char('a'),
-        ..._text('release'),
-        _enter,
-        const TermEvent(TermEventKind.ctrlC),
-      ],
-      destinations: const <Map<String, Object?>>[],
-    );
+    _Outcome outcome = await _run(<TermEvent>[
+      _char('a'),
+      ..._text('release'),
+      _enter,
+      const TermEvent(TermEventKind.ctrlC),
+    ], destinations: const <Map<String, Object?>>[]);
     expect(outcome.terminal.output, contains('release'));
   });
 
+  test('New from a saved destination starts editing the name', () async {
+    _Outcome outcome = await _run(<TermEvent>[
+      _char('a'),
+      ..._text('spare'),
+      _enter,
+      _tab,
+      _tab,
+      ..._edit('/tmp/spare'),
+      _char('s'),
+    ]);
+    expect(outcome.result!.arguments, <String>[
+      'destination',
+      'spare',
+      '--path',
+      '/tmp/spare',
+    ]);
+  });
+
   test('New on an unsaved new form offers to discard it', () async {
-    _Outcome outcome = await _run(
-      <TermEvent>[
-        ..._edit('draft'),
-        _char('a'),
-        _char('y'),
-        const TermEvent(TermEventKind.ctrlC),
-      ],
-      destinations: const <Map<String, Object?>>[],
-    );
+    _Outcome outcome = await _run(<TermEvent>[
+      ..._edit('draft'),
+      _char('a'),
+      _char('y'),
+      const TermEvent(TermEventKind.ctrlC),
+    ], destinations: const <Map<String, Object?>>[]);
     expect(outcome.terminal.output, contains('Discard unsaved changes'));
     expect(outcome.terminal.frames.last, isNot(contains('draft')));
   });
@@ -173,7 +190,11 @@ void main() {
     () async {
       for (String kind in <String>['directory', 'instance', 'dropins']) {
         _Outcome outcome = await _run(
-          <TermEvent>[const TermEvent(TermEventKind.end), _escape],
+          <TermEvent>[
+            const TermEvent(TermEventKind.end),
+            const TermEvent(TermEventKind.arrowUp),
+            _escape,
+          ],
           destinations: <Map<String, Object?>>[
             <String, Object?>{
               'name': 'target',
@@ -440,29 +461,30 @@ void main() {
   });
 
   test(
-    'preview returns the clean saved destination only when available',
+    'deliver returns the clean saved destination only when available',
     () async {
       _Outcome available = await _run(<TermEvent>[
-        _char('p'),
-      ], canPreview: true);
-      expect(available.result!.action, ProjectDestinationEditAction.preview);
+        _char('d'),
+      ], canDeliver: true);
+      expect(available.result!.action, ProjectDestinationEditAction.deliver);
       expect(available.result!.destination, _exports);
       expect(available.result!.arguments, isEmpty);
-      _Outcome unavailable = await _run(<TermEvent>[_char('p'), _char('q')]);
+      _Outcome unavailable = await _run(<TermEvent>[_char('d'), _char('q')]);
       expect(unavailable.result, isNull);
+      expect(unavailable.terminal.output, contains('Build something first'));
       _Outcome unsaved = await _run(
-        <TermEvent>[_char('p'), _char('q')],
+        <TermEvent>[_char('d'), _char('q')],
         newDestination: true,
-        canPreview: true,
+        canDeliver: true,
       );
       expect(unsaved.result, isNull);
       _Outcome dirty = await _run(<TermEvent>[
         _tab,
         _tab,
         ..._edit('/tmp/changed', previous: '/tmp/example-exports'),
-        _char('p'),
+        _char('d'),
         _char('s'),
-      ], canPreview: true);
+      ], canDeliver: true);
       expect(dirty.result!.action, ProjectDestinationEditAction.save);
       expect(dirty.result!.arguments, contains('/tmp/changed'));
     },
@@ -472,19 +494,19 @@ void main() {
     'mouse Save requires a matching left-button press and release',
     () async {
       for (List<TermEvent> gesture in <List<TermEvent>>[
-        <TermEvent>[const TermEvent(TermEventKind.mouseDown, row: 11, col: 20)],
-        <TermEvent>[const TermEvent(TermEventKind.mouseUp, row: 11, col: 20)],
+        <TermEvent>[const TermEvent(TermEventKind.mouseDown, row: 12, col: 20)],
+        <TermEvent>[const TermEvent(TermEventKind.mouseUp, row: 12, col: 20)],
         <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 11, col: 20, button: 2),
-          const TermEvent(TermEventKind.mouseUp, row: 11, col: 20, button: 2),
+          const TermEvent(TermEventKind.mouseDown, row: 12, col: 20, button: 2),
+          const TermEvent(TermEventKind.mouseUp, row: 12, col: 20, button: 2),
         ],
         <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 11, col: 20),
-          const TermEvent(TermEventKind.mouseUp, row: 11, col: 3),
+          const TermEvent(TermEventKind.mouseDown, row: 12, col: 20),
+          const TermEvent(TermEventKind.mouseUp, row: 12, col: 3),
         ],
         <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 11, col: 20),
-          const TermEvent(TermEventKind.mouseUp, row: 10, col: 20),
+          const TermEvent(TermEventKind.mouseDown, row: 12, col: 20),
+          const TermEvent(TermEventKind.mouseUp, row: 11, col: 20),
         ],
       ]) {
         _Outcome rejected = await _run(
@@ -497,8 +519,8 @@ void main() {
       }
       _Outcome saved = await _run(
         <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 11, col: 20),
-          const TermEvent(TermEventKind.mouseUp, row: 11, col: 20),
+          const TermEvent(TermEventKind.mouseDown, row: 12, col: 20),
+          const TermEvent(TermEventKind.mouseUp, row: 12, col: 20),
         ],
         columns: 48,
         lines: 14,
@@ -541,7 +563,7 @@ void main() {
       _Outcome outcome = await _run(
         <TermEvent>[_escape],
         newDestination: newDestination,
-        canPreview: true,
+        canDeliver: true,
         columns: 48,
         lines: 14,
       );
@@ -556,9 +578,10 @@ void main() {
         'Path',
         'Platform',
         'Minecraft',
+        'Auto deliver',
       ]) {
         expect(
-          lines.sublist(3, 8).any((String line) => line.contains(label)),
+          lines.sublist(3, 9).any((String line) => line.contains(label)),
           isTrue,
           reason: '$label must remain visible with the other fields',
         );
@@ -568,13 +591,208 @@ void main() {
         'NEW',
         'SAVE',
         'REMOVE',
-        'PREVIEW',
+        'DELIVER',
       ]) {
-        expect(lines[10], contains(label));
+        expect(lines[11], contains(label));
       }
       expect(outcome.result, isNull);
     }
   });
+
+  test('the auto switch saves only when it changes', () async {
+    _Outcome off = await _run(<TermEvent>[
+      const TermEvent(TermEventKind.end),
+      _enter,
+      _char('s'),
+    ]);
+    expect(off.result!.arguments, <String>[
+      ..._savedArguments,
+      '--auto',
+      'off',
+    ]);
+    expect(off.terminal.output, contains('Auto deliver'));
+    _Outcome kept = await _run(
+      <TermEvent>[_char('s')],
+      destinations: <Map<String, Object?>>[
+        <String, Object?>{..._exports, 'auto': false},
+      ],
+    );
+    expect(kept.result!.arguments, _savedArguments);
+    expect(kept.terminal.output, contains('Off'));
+  });
+
+  test(
+    'a remote destination without a connection says how to add one',
+    () async {
+      _Outcome outcome = await _run(<TermEvent>[
+        ..._edit('panel'),
+        _tab,
+        _right,
+        _right,
+        _right,
+        _char('s'),
+        _char('q'),
+        _char('y'),
+      ], newDestination: true);
+      expect(outcome.result, isNull);
+      expect(outcome.terminal.output, contains('No Remote connection'));
+      expect(outcome.terminal.output, contains('remote connect'));
+    },
+  );
+
+  test('a remote destination picks its server from the panel', () async {
+    List<String?> asked = <String?>[];
+    _Outcome outcome = await _run(
+      <TermEvent>[
+        ..._edit('panel'),
+        _tab,
+        _right,
+        _right,
+        _right,
+        _tab,
+        _enter,
+        _tab,
+        _tab,
+        ..._edit('26.3'),
+        _tab,
+        _right,
+        _tab,
+        _enter,
+        _char('s'),
+      ],
+      newDestination: true,
+      connections: const <ProjectRemoteConnection>[
+        ProjectRemoteConnection(id: 'main', name: 'Main panel'),
+      ],
+      pickServer: (String? connection) async {
+        asked.add(connection);
+        return const ProjectRemotePick(
+          connection: 'main',
+          server: ProjectRemoteServer(identifier: 'a1b2c3d4', name: 'Survival'),
+        );
+      },
+    );
+    expect(asked, <String?>['main']);
+    expect(outcome.result!.arguments, <String>[
+      'destination',
+      'panel',
+      '--server',
+      'a1b2c3d4',
+      '--connection',
+      'main',
+      '--dir',
+      'mods',
+      '--restart',
+      '--platform',
+      'plugin',
+      '--mc',
+      '26.3',
+    ]);
+    expect(outcome.terminal.output, contains('Survival (a1b2c3d4)'));
+  });
+
+  test('every remote field fits at 48 columns and 14 rows', () async {
+    _Outcome outcome = await _run(
+      <TermEvent>[_escape],
+      destinations: <Map<String, Object?>>[
+        <String, Object?>{
+          'name': 'panel',
+          'kind': 'remote',
+          'platform': 'fabric',
+          'minecraft': '26.3',
+          'connection': 'main',
+          'server': 'a1b2c3d4',
+          'serverName': 'Survival',
+          'directory': 'mods',
+          'restart': true,
+        },
+      ],
+      connections: const <ProjectRemoteConnection>[
+        ProjectRemoteConnection(id: 'main', name: 'Main panel'),
+      ],
+      columns: 48,
+      lines: 14,
+    );
+    List<String> lines = Ansi.strip(
+      outcome.terminal.frames.first,
+    ).split('\r\n');
+    expect(lines, hasLength(14));
+    for (String label in <String>[
+      'Server',
+      'Platform',
+      'Minecraft',
+      'Folder',
+      'Restart',
+      'Auto deliver',
+      'SAVE',
+    ]) {
+      expect(
+        lines.any((String line) => line.contains(label)),
+        isTrue,
+        reason: label,
+      );
+    }
+  });
+
+  test('a damaged Remote profile leaves Locations usable', () async {
+    _Terminal terminal = _Terminal(columns: 80, lines: 24)..input.add(_escape);
+    ProjectDashboardPrompts prompts = ProjectDashboardPrompts(
+      (
+        List<String> arguments, {
+        required void Function(String) output,
+        required void Function(String) error,
+      }) async => 0,
+      remote: _DamagedRemote(),
+      terminal: terminal,
+    );
+    List<String>? result = await prompts
+        .request(
+          ProjectDashboardAction.locations,
+          ProjectDashboardSelection(
+            row: null,
+            run: null,
+            runs: const <Map<String, Object?>>[],
+            catalog: const <Map<String, Object?>>[],
+            limits: ProjectBuildLimits(jobs: 1, memoryMiB: 1024, workers: 1),
+            destinations: const <Map<String, Object?>>[_exports],
+          ),
+        )
+        .timeout(const Duration(seconds: 5));
+    expect(result, isNull);
+    expect(
+      terminal.output,
+      contains('Remote connections unavailable: profile file is damaged'),
+    );
+  });
+}
+
+class _DamagedRemote implements ProjectRemote {
+  @override
+  List<ProjectRemoteConnection> connections() =>
+      throw const FormatException('profile file is damaged');
+
+  @override
+  String? activeConnection() =>
+      throw const FormatException('profile file is damaged');
+
+  @override
+  Future<List<ProjectRemoteServer>> servers(String connection) =>
+      throw UnimplementedError();
+
+  @override
+  Future<ProjectRemoteServer> resolveServer(
+    String connection,
+    String selector,
+  ) => throw UnimplementedError();
+
+  @override
+  Future<PterodactylUploadResult> upload({
+    required String connection,
+    required String server,
+    required List<File> jars,
+    required String directory,
+    required bool restart,
+  }) => throw UnimplementedError();
 }
 
 const TermEvent _tab = TermEvent(TermEventKind.tab);
@@ -623,20 +841,25 @@ Future<_Outcome> _run(
     _exports,
   ],
   bool newDestination = false,
-  bool canPreview = false,
+  bool canDeliver = false,
   int columns = 80,
   int lines = 24,
   ProjectDirectoryPicker? directoryPicker,
+  List<ProjectRemoteConnection> connections = const <ProjectRemoteConnection>[],
+  ProjectServerPicker? pickServer,
 }) async {
   _Terminal terminal = _Terminal(columns: columns, lines: lines)
     ..input.addAll(events);
   Future<ProjectDestinationEdit?> running = ProjectDestinationEditor(
     destinations: destinations,
     newDestination: newDestination,
-    canPreview: canPreview,
+    canDeliver: canDeliver,
     terminal: terminal,
     theme: MonitorTheme.plainAscii(),
     directoryPicker: directoryPicker,
+    connections: connections,
+    activeConnection: connections.firstOrNull?.id,
+    pickServer: pickServer,
   ).run();
   try {
     return _Outcome(

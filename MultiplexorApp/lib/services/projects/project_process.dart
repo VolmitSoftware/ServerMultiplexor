@@ -12,7 +12,9 @@ class ProjectProcessResult {
   final List<String> lines;
 }
 
-Future<void> stopRecordedProjectProcess(File log) async {
+/// Stops the process tree recorded beside [log]. With [force] the tree is
+/// killed outright instead of being asked to exit first.
+Future<void> stopRecordedProjectProcess(File log, {bool force = false}) async {
   File state = File('${log.path}.process.json');
   if (!state.existsSync()) {
     return;
@@ -37,7 +39,7 @@ Future<void> stopRecordedProjectProcess(File log) async {
           .entries) {
     owner.known[int.parse(entry.key)] = entry.value as String;
   }
-  await owner.stop();
+  await owner.stop(force: force);
   owner.removeState();
 }
 
@@ -233,9 +235,9 @@ class _ProjectProcessOwner {
     };
   }
 
-  Future<void> stop() => _termination ??= _stop();
+  Future<void> stop({bool force = false}) => _termination ??= _stop(force);
 
-  Future<void> _stop() async {
+  Future<void> _stop(bool immediate) async {
     Map<int, _ProjectProcessIdentity> remaining = await owned();
     if (remaining.isEmpty) {
       return;
@@ -243,7 +245,7 @@ class _ProjectProcessOwner {
     Stopwatch elapsed = Stopwatch()..start();
     Set<String> signalled = <String>{};
     while (remaining.isNotEmpty) {
-      bool force = elapsed.elapsed >= const Duration(seconds: 2);
+      bool force = immediate || elapsed.elapsed >= const Duration(seconds: 2);
       for (_ProjectProcessIdentity identity in remaining.values) {
         String key = '${identity.pid}:${identity.started}:$force';
         if (!signalled.add(key)) {
@@ -526,3 +528,85 @@ Future<ProjectProcessResult> runProjectProcess({
     }
   }
 }
+
+class ProjectToolResult {
+  const ProjectToolResult(this.exitCode, this.output, {this.timedOut = false});
+  final int exitCode;
+  final String output;
+  final bool timedOut;
+}
+
+/// Runs a short probe such as `java -version`. Returns null when the tool is
+/// missing; a tool that hangs past [timeout] is killed.
+Future<ProjectToolResult?> runProjectTool(
+  String executable,
+  List<String> arguments, {
+  Duration timeout = const Duration(seconds: 15),
+  String? workingDirectory,
+  Map<String, String>? environment,
+}) async {
+  Process process;
+  try {
+    process = await Process.start(
+      executable,
+      arguments,
+      workingDirectory: workingDirectory,
+      environment: environment,
+      includeParentEnvironment: environment == null,
+    );
+  } on ProcessException {
+    return null;
+  }
+  Future<String> output = process.stdout
+      .transform(const Utf8Decoder(allowMalformed: true))
+      .join();
+  Future<String> errors = process.stderr
+      .transform(const Utf8Decoder(allowMalformed: true))
+      .join();
+  try {
+    int code = await process.exitCode.timeout(timeout);
+    return ProjectToolResult(code, '${await output}${await errors}');
+  } on TimeoutException {
+    process.kill(ProcessSignal.sigkill);
+    await process.exitCode.timeout(
+      const Duration(seconds: 5),
+      onTimeout: () => -1,
+    );
+    return ProjectToolResult(
+      124,
+      '$executable did not answer within ${timeout.inSeconds} s',
+      timedOut: true,
+    );
+  }
+}
+
+/// The "* What went wrong:" block of a failed Gradle build, at most 12 lines.
+String? projectGradleFailure(List<String> lines) {
+  int start = lines.indexWhere(
+    (String line) => line.trim() == '* What went wrong:',
+  );
+  if (start < 0) return null;
+  List<String> block = <String>[];
+  for (String line in lines.skip(start + 1)) {
+    String trimmed = line.trimRight();
+    if (trimmed.startsWith('* ') ||
+        trimmed.startsWith('BUILD FAILED') ||
+        trimmed ==
+            '==============================================================================') {
+      break;
+    }
+    block.add(trimmed);
+  }
+  while (block.isNotEmpty && block.last.isEmpty) {
+    block.removeLast();
+  }
+  if (block.isEmpty) return null;
+  return block.take(12).join('\n');
+}
+
+/// Error text for job and run records, without Dart's exception prefixes.
+String projectErrorText(Object error) => switch (error) {
+  StateError(:String message) => message,
+  FormatException(:String message) => message,
+  _ => '$error'.replaceFirst(RegExp(r'^Bad state: '), ''),
+};

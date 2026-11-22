@@ -31,6 +31,10 @@ MonitorTheme _color() => MonitorTheme.detect(
 void main() {
   final MonitorTheme plain = MonitorTheme.plain();
 
+  test('keyGridCellWidth measures a wide label by its columns', () {
+    expect(keyGridCellWidth(const ButtonSpec(id: 'start', label: '启动服务器')), 16);
+  });
+
   group('keyGridColumnWidths', () {
     test('sizes each column to its widest cell across every group', () {
       final List<int> widths = keyGridColumnWidths(<List<ButtonSpec>>[

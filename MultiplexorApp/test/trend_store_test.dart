@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:multiplexor/services/monitor/metric_sample.dart';
@@ -541,6 +542,35 @@ void main() {
       );
       final List<MetricSample> result = await store.read('survival', now: ts);
       expect(result, hasLength(1));
+      expect(result.single.players, 7);
+    });
+
+    test('a file cut inside a multi-byte character still reads', () async {
+      final TrendStore store = TrendStore(tempDir);
+      final DateTime ts = DateTime.utc(2026, 7, 30, 12, 0, 0);
+      final File file = store.fileFor('survival');
+      await file.parent.create(recursive: true);
+      final List<int> line = utf8.encode(
+        '${sample(ts: ts, players: 7, logPath: '/srv/José/latest.log').toJsonLine()}\n',
+      );
+      final int cut = line.indexOf(0xC3) + 1;
+      await file.writeAsBytes(<int>[...line, ...line.sublist(0, cut)]);
+
+      final List<MetricSample> result = await store.read('survival', now: ts);
+      expect(result.single.logPath, '/srv/José/latest.log');
+    });
+
+    test('a line with an out-of-range timestamp is skipped', () async {
+      final TrendStore store = TrendStore(tempDir);
+      final DateTime ts = DateTime.utc(2026, 7, 30, 12, 0, 0);
+      final File file = store.fileFor('survival');
+      await file.parent.create(recursive: true);
+      await file.writeAsString(
+        '{"ts":1e300,"instance":"survival","state":"running"}\n'
+        '${sample(ts: ts, players: 7).toJsonLine()}\n',
+      );
+
+      final List<MetricSample> result = await store.read('survival', now: ts);
       expect(result.single.players, 7);
     });
 

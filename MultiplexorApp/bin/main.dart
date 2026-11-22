@@ -10,7 +10,11 @@ import 'package:multiplexor/services/self_update_release.dart';
 import 'package:multiplexor/services/self_update_service.dart';
 import 'package:multiplexor/services/self_update_settings.dart';
 
-Future<void> main(List<String> arguments) async {
+void main(List<String> arguments) {
+  runWithTerminalGuard(() => _run(arguments));
+}
+
+Future<void> _run(List<String> arguments) async {
   final int? helperCode = await runSelfUpdateHelper(arguments);
   if (helperCode != null) {
     exit(helperCode);

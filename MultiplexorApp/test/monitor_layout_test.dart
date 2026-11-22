@@ -66,6 +66,81 @@ int _rowOf(List<String> rows, String text) =>
     rows.indexWhere((String row) => row.contains(text));
 
 void main() {
+  test('wide-character names and paths never widen a row', () {
+    const String name = '玩家服务器生存模式主世界第一区域测试服务器';
+    final List<MetricSample> history = <MetricSample>[
+      for (final MetricSample sample in _running(name))
+        MetricSample(
+          ts: sample.ts,
+          instance: name,
+          state: sample.state,
+          players: sample.players,
+          maxPlayers: sample.maxPlayers,
+          tps: sample.tps,
+          cpuPercent: sample.cpuPercent,
+          rssBytes: sample.rssBytes,
+          uptimeSeconds: sample.uptimeSeconds,
+          version: 'Paper 26.3 服务器版本',
+          logPath: '/用户/服务器/玩家服务器生存模式主世界第一区域测试服务器/logs/latest.log',
+        ),
+    ];
+    for (final int columns in <int>[60, 100, 160]) {
+      final List<String> rows = buildMonitorFrame(
+        snapshot: MonitorSnapshot(
+          instances: const <String>[name],
+          history: <String, List<MetricSample>>{name: history},
+          consumerName: 'Remote',
+        ),
+        selectedIndex: 0,
+        frame: 0,
+        columns: columns,
+        lines: 40,
+        theme: MonitorTheme.plain(),
+        range: const Duration(minutes: 15),
+        now: _now,
+        clockNow: _now,
+      ).rows;
+      for (final String row in rows) {
+        expect(
+          Ansi.visibleLength(row),
+          lessThanOrEqualTo(columns),
+          reason: 'at $columns columns: $row',
+        );
+      }
+    }
+  });
+
+  test('a wide-character name keeps the table columns aligned', () {
+    const String wide = '玩家服务器';
+    const String plain = 'survival';
+    final List<String> rows = buildMonitorFrame(
+      snapshot: MonitorSnapshot(
+        instances: const <String>[plain, wide],
+        history: <String, List<MetricSample>>{
+          plain: _running(plain),
+          wide: _running(wide),
+        },
+        consumerName: 'Remote',
+      ),
+      selectedIndex: 0,
+      frame: 0,
+      columns: 160,
+      lines: 40,
+      theme: MonitorTheme.plain(),
+      range: const Duration(minutes: 15),
+      now: _now,
+      clockNow: _now,
+    ).rows.map(Ansi.strip).toList();
+    int columnOf(String name, String text) {
+      final String row = rows.firstWhere((String row) => row.contains(name));
+      return Ansi.visibleLength(
+        row.substring(0, row.indexOf(text, row.indexOf(name) + name.length)),
+      );
+    }
+
+    expect(columnOf(wide, 'running'), columnOf(plain, 'running'));
+  });
+
   test('a tall terminal gives its spare rows to the card, not the group', () {
     final List<String> rows = _frame(
       columns: 200,

@@ -575,7 +575,7 @@ Future<void> main(List<String> arguments) async {
     expect(fixture.runner.killSignals, isNot(contains(ProcessSignal.sigkill)));
   });
 
-  test('reinstall safely stops a running Drive before refreshing it', () async {
+  test('reinstall refreshes a running Drive and starts it again', () async {
     final _Fixture fixture = _Fixture();
     addTearDown(fixture.close);
     final PterodactylSmbService service = fixture.service(
@@ -596,11 +596,10 @@ Future<void> main(List<String> arguments) async {
 
     await service.installDrive(profileIds: const <String>['remote']);
 
-    expect(fixture.runner.started.single.alive, isFalse);
-    expect((await service.status()).running, isFalse);
-    expect(fixture.runtimeStore.file.existsSync(), isFalse);
-    expect((await service.startDrive()).running, isTrue);
     expect(fixture.runner.started, hasLength(2));
+    expect(fixture.runner.started.first.alive, isFalse);
+    expect(fixture.runner.started.last.alive, isTrue);
+    expect((await service.status()).running, isTrue);
     await service.stopDrive();
   });
 
@@ -2047,8 +2046,8 @@ Future<void> main(List<String> arguments) async {
     expect(failure, isA<StateError>());
     final String message = failure.toString();
     expect(message, contains('exit code 37'));
+    expect(message, contains(childDiagnostic));
     expect(message, isNot(contains(clearPassword)));
-    expect(message, isNot(contains(childDiagnostic)));
     expect(message, isNot(contains('obscured-password')));
     final _RunCommand direct = fixture.runner.directRuns.single;
     expect(direct.arguments.join(' '), isNot(contains(clearPassword)));
@@ -2186,11 +2185,12 @@ Future<void> main(List<String> arguments) async {
     },
   );
 
-  test('direct snapshot refuses Windows-reserved Remote paths', () async {
+  test('direct snapshot refuses Windows-reserved paths on Windows', () async {
     final _Fixture fixture = _Fixture();
     addTearDown(fixture.close);
     final PterodactylSmbService service = fixture.service(
       passwordProvider: _PasswordProvider('panel-secret'),
+      operatingSystem: PterodactylSmbOperatingSystem.windows,
     );
     service.configureShare(
       mountRoot: fixture.mountRoot.path,
@@ -2224,6 +2224,553 @@ Future<void> main(List<String> arguments) async {
     );
 
     expect(fixture.runner.directRuns, isEmpty);
+  });
+
+  group('direct transfer robustness', () {
+    Future<PterodactylSmbService> directService(
+      _Fixture fixture, {
+      PterodactylSmbOperatingSystem operatingSystem =
+          PterodactylSmbOperatingSystem.macos,
+      PterodactylSmbServerLoader? loadServers,
+    }) async {
+      final PterodactylSmbService service = fixture.service(
+        passwordProvider: _PasswordProvider('panel-secret'),
+        operatingSystem: operatingSystem,
+        loadServers: loadServers,
+      );
+      service.configureShare(
+        mountRoot: fixture.mountRoot.path,
+        knownHostsFile: fixture.knownHosts.path,
+      );
+      await service.configureAccount(
+        profileId: 'remote',
+        panelUsername: 'operator',
+        provisionSshKey: false,
+      );
+      return service;
+    }
+
+    Future<Object?> snapshotFailure(
+      _Fixture fixture,
+      PterodactylSmbService service,
+    ) async {
+      final Directory snapshot = Directory(
+        '${fixture.temporary.path}/failing-snapshot',
+      )..createSync();
+      final PterodactylSmbDirectSession session = await service
+          .openDirectServerFiles(
+            profileId: 'remote',
+            serverIdentifier: 'abc12345',
+          );
+      try {
+        await session.snapshotTo(snapshot.path);
+      } catch (error) {
+        return error;
+      } finally {
+        await session.close();
+      }
+      return null;
+    }
+
+    test('server names and UUIDs select a direct target', () async {
+      final _Fixture fixture = _Fixture(
+        servers: <PterodactylClientServer>[
+          _server(identifier: 'abc12345', name: 'Lobby', uuid: 'uuid-lobby'),
+          _server(identifier: 'def67890', name: 'Hub', uuid: 'uuid-hub'),
+        ],
+      );
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+
+      expect(
+        await service.isServerHostKeyTrusted(
+          profileId: 'remote',
+          serverIdentifier: 'lobby',
+        ),
+        isTrue,
+      );
+      await service.verifyDirectServerFilesReady(
+        profileId: 'remote',
+        serverIdentifier: 'Hub',
+      );
+      final String folder = await service.resolveServerFolder(
+        profileId: 'remote',
+        serverIdentifier: 'UUID-HUB',
+      );
+      expect(p.basename(folder), contains('def67890'));
+      final PterodactylSmbDirectSession session = await service
+          .openDirectServerFiles(profileId: 'remote', serverIdentifier: 'Hub');
+      await session.close();
+    });
+
+    test('ambiguous server names list every match', () async {
+      final _Fixture fixture = _Fixture(
+        servers: <PterodactylClientServer>[
+          _server(identifier: 'abc12345', name: 'Lobby', uuid: 'uuid-one'),
+          _server(identifier: 'def67890', name: 'lobby', uuid: 'uuid-two'),
+        ],
+      );
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+
+      await expectLater(
+        service.openDirectServerFiles(
+          profileId: 'remote',
+          serverIdentifier: 'LOBBY',
+        ),
+        throwsA(
+          isA<StateError>().having(
+            (StateError error) => error.message,
+            'message',
+            allOf(contains('abc12345'), contains('def67890')),
+          ),
+        ),
+      );
+      final PterodactylSmbDirectSession exact = await service
+          .openDirectServerFiles(
+            profileId: 'remote',
+            serverIdentifier: 'def67890',
+          );
+      await exact.close();
+    });
+
+    test('rejected SFTP password reads as a plain message', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      fixture.runner.directRcloneResult = PterodactylSmbCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr:
+            '${jsonEncode(<String, String>{'level': 'error', 'msg': 'Failed to create file system for "remote:": NewFs: couldn\'t connect SSH: ssh: handshake failed: ssh: unable to authenticate, attempted methods [none password], no supported methods remain'})}\n',
+      );
+
+      final Object? failure = await snapshotFailure(fixture, service);
+
+      expect(failure, isA<StateError>());
+      expect('$failure', contains('SFTP password rejected'));
+      expect('$failure', isNot(contains('exit code')));
+    });
+
+    test('changed host key names the host', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      fixture.runner.directRcloneResult = const PterodactylSmbCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr:
+            'ERROR : couldn\'t connect SSH: ssh: handshake failed: '
+            'knownhosts: key mismatch\n',
+      );
+
+      final Object? failure = await snapshotFailure(fixture, service);
+
+      expect('$failure', contains('host key changed for wings.example.test'));
+    });
+
+    test('network timeout reads as a plain message', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      fixture.runner.directRcloneResult = const PterodactylSmbCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr:
+            'ERROR : couldn\'t connect SSH: dial tcp 10.0.0.2:2022: '
+            'i/o timeout\n',
+      );
+
+      final Object? failure = await snapshotFailure(fixture, service);
+
+      expect('$failure', contains('connection timed out'));
+    });
+
+    test('unrecognized failures include the last rclone lines', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      fixture.runner.directRcloneResult = PterodactylSmbCommandResult(
+        exitCode: 5,
+        stdout: '',
+        stderr: <String>[
+          for (int index = 0; index < 20; index++)
+            jsonEncode(<String, String>{
+              'level': 'error',
+              'msg': 'older failure $index',
+            }),
+          jsonEncode(<String, String>{
+            'level': 'error',
+            'object': 'plugins/Example.jar',
+            'msg': 'Failed to copy: quota exceeded',
+          }),
+          '',
+        ].join('\n'),
+      );
+
+      final Object? failure = await snapshotFailure(fixture, service);
+
+      expect('$failure', contains('exit code 5'));
+      expect('$failure', contains('plugins/Example.jar'));
+      expect('$failure', contains('quota exceeded'));
+      expect('$failure', isNot(contains('older failure 0')));
+    });
+
+    test('a malformed JSON log line is sanitized like any other', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      final String filler = 'x' * 400;
+      fixture.runner.directRcloneResult = PterodactylSmbCommandResult(
+        exitCode: 5,
+        stdout: '',
+        stderr: '{broken obscured-password \x1b[31mred\x07 $filler\n',
+      );
+
+      final Object? failure = await snapshotFailure(fixture, service);
+
+      expect(
+        fixture.runner.directRuns.single.environment.values,
+        contains('obscured-password'),
+      );
+      expect('$failure', contains('{broken [redacted] red'));
+      expect('$failure', isNot(contains('obscured-password')));
+      expect('$failure', isNot(contains('\x1b')));
+      expect('$failure', isNot(contains('\x07')));
+      expect('$failure', isNot(contains(filler)));
+    });
+
+    test('a stalled transfer is stopped with a clear message', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      fixture.runner.directRcloneResult = const PterodactylSmbCommandResult(
+        exitCode: -15,
+        stdout: '',
+        stderr: '',
+        timedOut: true,
+      );
+
+      final Object? failure = await snapshotFailure(fixture, service);
+
+      expect('$failure', contains('no progress for 120 seconds'));
+      expect(
+        fixture.runner.watchedTimeouts,
+        everyElement(const Duration(seconds: 120)),
+      );
+    });
+
+    test('rclone stats count as progress only when they move', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      final Directory snapshot = Directory(
+        '${fixture.temporary.path}/progress-snapshot',
+      )..createSync();
+      final PterodactylSmbDirectSession session = await service
+          .openDirectServerFiles(
+            profileId: 'remote',
+            serverIdentifier: 'abc12345',
+          );
+      await session.snapshotTo(snapshot.path);
+      await session.close();
+      final PterodactylSmbProgressFilter filter =
+          fixture.runner.progressFilters.last;
+      String stats(int bytes, int checks) => jsonEncode(<String, Object?>{
+        'level': 'notice',
+        'msg': 'stats',
+        'stats': <String, Object?>{
+          'bytes': bytes,
+          'checks': checks,
+          'transfers': 0,
+          'deletes': 0,
+          'renames': 0,
+          'speed': bytes / 3,
+        },
+      });
+
+      expect(filter(stats(0, 0), stderr: true), isTrue);
+      expect(filter(stats(0, 0), stderr: true), isFalse);
+      expect(filter(stats(4096, 0), stderr: true), isTrue);
+      expect(filter(stats(4096, 3), stderr: true), isTrue);
+      expect(filter(stats(4096, 3), stderr: true), isFalse);
+      expect(
+        filter(
+          jsonEncode(<String, String>{'level': 'error', 'msg': 'retrying'}),
+          stderr: true,
+        ),
+        isFalse,
+      );
+      expect(filter('{"Path":"world/level.dat"},', stderr: false), isTrue);
+      final PterodactylSmbProgressFilter text =
+          fixture.runner.progressFilters.first;
+      expect(
+        text(
+          'Transferred:   1.000 MiB / 9 MiB, 11%, 512 KiB/s, ETA 16s',
+          stderr: true,
+        ),
+        isTrue,
+      );
+      expect(
+        text(
+          'Transferred:   1.000 MiB / 9 MiB, 11%, 301 KiB/s, ETA 27s',
+          stderr: true,
+        ),
+        isFalse,
+      );
+      expect(
+        text(
+          'Transferred:   1.500 MiB / 9 MiB, 16%, 280 KiB/s, ETA 27s',
+          stderr: true,
+        ),
+        isTrue,
+      );
+    });
+
+    test('Windows-only name rules do not block macOS transfers', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      fixture.runner.directListingJson = jsonEncode(<Map<String, String>>[
+        <String, String>{'Path': 'plugins/Backup/12:00.yml'},
+        <String, String>{'Path': 'world/CON.dat'},
+        <String, String>{'Path': 'notes/draft. '},
+        <String, String>{'Path': 'what?.txt'},
+      ]);
+
+      expect(await snapshotFailure(fixture, service), isNull);
+      expect(fixture.runner.directRuns, hasLength(1));
+    });
+
+    test('Linux keeps case-distinct Remote paths', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(
+        fixture,
+        operatingSystem: PterodactylSmbOperatingSystem.linux,
+      );
+      fixture.runner.directListingJson =
+          '[{"Path":"Foo.jar"},{"Path":"foo.jar"}]';
+
+      expect(await snapshotFailure(fixture, service), isNull);
+    });
+
+    test('update apply deletes the jars it replaces', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      final Directory source = Directory('${fixture.temporary.path}/stage')
+        ..createSync();
+      File('${source.path}/Foo-1.1.jar').writeAsStringSync('jar');
+      final PterodactylSmbDirectSession session = await service
+          .openDirectServerFiles(
+            profileId: 'remote',
+            serverIdentifier: 'abc12345',
+          );
+      await session.applyFrom(
+        sourcePath: source.path,
+        mode: PterodactylSmbDirectWriteMode.update,
+        deletePaths: const <String>['plugins/Foo 1.0.jar'],
+      );
+      await session.close();
+
+      final List<_RunCommand> rclone = fixture.runner.runs
+          .where((_RunCommand command) => command.executable == 'rclone')
+          .toList(growable: false);
+      expect(rclone.last.arguments.first, 'deletefile');
+      expect(rclone.last.arguments[1], endsWith(':plugins/Foo 1.0.jar'));
+      expect(
+        rclone.indexWhere(
+          (_RunCommand command) => command.arguments.first == 'copy',
+        ),
+        lessThan(rclone.length - 1),
+      );
+    });
+
+    Future<Object?> deleteFailure(
+      _Fixture fixture,
+      PterodactylSmbService service,
+    ) async {
+      final Directory source = Directory('${fixture.temporary.path}/stage')
+        ..createSync();
+      final PterodactylSmbDirectSession session = await service
+          .openDirectServerFiles(
+            profileId: 'remote',
+            serverIdentifier: 'abc12345',
+          );
+      try {
+        await session.applyFrom(
+          sourcePath: source.path,
+          mode: PterodactylSmbDirectWriteMode.update,
+          deletePaths: const <String>['plugins/Foo-1.0.jar'],
+        );
+      } catch (error) {
+        return error;
+      } finally {
+        await session.close();
+      }
+      return null;
+    }
+
+    test('update apply accepts a jar that is already gone', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      fixture.runner.deleteFileResult = PterodactylSmbCommandResult(
+        exitCode: 4,
+        stdout: '',
+        stderr:
+            '${jsonEncode(<String, String>{'level': 'error', 'msg': 'Failed to deletefile: object not found'})}\n',
+      );
+
+      expect(await deleteFailure(fixture, service), isNull);
+      expect(
+        fixture.runner.runs.where(
+          (_RunCommand command) =>
+              command.arguments.firstOrNull == 'deletefile',
+        ),
+        hasLength(1),
+      );
+    });
+
+    test('update apply still fails when a delete is refused', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      fixture.runner.deleteFileResult = PterodactylSmbCommandResult(
+        exitCode: 1,
+        stdout: '',
+        stderr:
+            '${jsonEncode(<String, String>{'level': 'error', 'msg': 'Failed to deletefile: permission denied'})}\n',
+      );
+
+      final Object? failure = await deleteFailure(fixture, service);
+
+      expect(failure, isA<StateError>());
+      expect('$failure', contains('permission denied'));
+    });
+
+    test('update apply refuses an unsafe delete path', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = await directService(fixture);
+      final Directory source = Directory('${fixture.temporary.path}/stage')
+        ..createSync();
+      final PterodactylSmbDirectSession session = await service
+          .openDirectServerFiles(
+            profileId: 'remote',
+            serverIdentifier: 'abc12345',
+          );
+      addTearDown(session.close);
+
+      await expectLater(
+        session.applyFrom(
+          sourcePath: source.path,
+          mode: PterodactylSmbDirectWriteMode.update,
+          deletePaths: const <String>['plugins/../server.jar'],
+        ),
+        throwsStateError,
+      );
+      expect(fixture.runner.directRuns, isEmpty);
+    });
+  });
+
+  group('Drive account install', () {
+    PterodactylSmbService installer(
+      _Fixture fixture, {
+      Future<String> Function(String profileId)? loadPanelUsername,
+    }) => fixture.service(
+      loadPanelUsername:
+          loadPanelUsername ?? (String profileId) async => 'operator',
+      ensureSshPublicKey:
+          (
+            String profileId, {
+            required String name,
+            required String publicKey,
+          }) async {},
+      loadServers: (String profileId) async => profileId == 'secondary'
+          ? <PterodactylClientServer>[
+              _server(
+                identifier: 'def67890',
+                name: 'Hub',
+                host: 'other-wings.example.test',
+              ),
+            ]
+          : <PterodactylClientServer>[_server()],
+    );
+
+    test('adding an account restarts the Drive that was running', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = installer(fixture);
+      service.configureShare(
+        mountRoot: fixture.mountRoot.path,
+        knownHostsFile: fixture.knownHosts.path,
+      );
+      await service.configureAccount(profileId: 'remote');
+      await service.startDrive();
+
+      await service.installDrive(profileIds: const <String>['secondary']);
+
+      final PterodactylSmbStatus status = await service.status();
+      expect(status.running, isTrue);
+      expect(
+        status.mounts.map((PterodactylSmbMountStatus mount) => mount.profileId),
+        <String>['remote'],
+      );
+      expect(service.settings!.accounts.keys, contains('secondary'));
+      expect(fixture.runner.started, hasLength(2));
+      expect(fixture.runner.started.first.alive, isFalse);
+      expect(fixture.runner.started.last.alive, isTrue);
+      await service.stopDrive();
+    });
+
+    test('a failed account install still restarts the Drive', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = installer(
+        fixture,
+        loadPanelUsername: (String profileId) async => profileId == 'remote'
+            ? 'operator'
+            : throw StateError('Panel account lookup failed'),
+      );
+      service.configureShare(
+        mountRoot: fixture.mountRoot.path,
+        knownHostsFile: fixture.knownHosts.path,
+      );
+      await service.configureAccount(profileId: 'remote');
+      await service.startDrive();
+
+      await expectLater(
+        service.installDrive(profileIds: const <String>['secondary']),
+        throwsA(
+          isA<StateError>().having(
+            (StateError error) => error.message,
+            'message',
+            contains('Panel account lookup failed'),
+          ),
+        ),
+      );
+
+      expect((await service.status()).running, isTrue);
+      expect(service.settings!.accounts.keys, isNot(contains('secondary')));
+      await service.stopDrive();
+    });
+
+    test('installing while the Drive is stopped leaves it stopped', () async {
+      final _Fixture fixture = _Fixture();
+      addTearDown(fixture.close);
+      final PterodactylSmbService service = installer(fixture);
+      service.configureShare(
+        mountRoot: fixture.mountRoot.path,
+        knownHostsFile: fixture.knownHosts.path,
+      );
+
+      await service.installDrive(profileIds: const <String>['remote']);
+
+      expect((await service.status()).running, isFalse);
+      expect(fixture.runner.started, isEmpty);
+    });
   });
 }
 
@@ -2299,6 +2846,9 @@ final class _Fixture {
 final class _FakeRunner implements PterodactylSmbProcessRunner {
   final List<_StartedProcess> started = <_StartedProcess>[];
   final List<_RunCommand> runs = <_RunCommand>[];
+  final List<Duration> watchedTimeouts = <Duration>[];
+  final List<PterodactylSmbProgressFilter> progressFilters =
+      <PterodactylSmbProgressFilter>[];
   final Map<int, String> externalDescriptions = <int, String>{};
   Future<String?> Function(int pid)? describeProcessOverride;
   final List<int> killedPids = <int>[];
@@ -2317,6 +2867,7 @@ final class _FakeRunner implements PterodactylSmbProcessRunner {
   int keygenRuns = 0;
   Completer<PterodactylSmbCommandResult>? directRcloneCompletion;
   PterodactylSmbCommandResult? directRcloneResult;
+  PterodactylSmbCommandResult? deleteFileResult;
   String directListingJson = '[]';
   Completer<void>? startEntered;
   Completer<void>? releaseStart;
@@ -2361,6 +2912,9 @@ final class _FakeRunner implements PterodactylSmbProcessRunner {
           directRcloneCompletion;
       if (completion != null) return completion.future;
       return directRcloneResult ?? _success;
+    }
+    if (executable == 'rclone' && arguments.firstOrNull == 'deletefile') {
+      return deleteFileResult ?? _success;
     }
     if (executable == 'ssh-keygen' && arguments.firstOrNull == '-lf') {
       return const PterodactylSmbCommandResult(
@@ -2504,6 +3058,19 @@ final class _FakeRunner implements PterodactylSmbProcessRunner {
       stdout: '',
       stderr: '',
     );
+  }
+
+  @override
+  Future<PterodactylSmbCommandResult> runWatched(
+    String executable,
+    List<String> arguments, {
+    Map<String, String>? environment,
+    required Duration inactivityTimeout,
+    required PterodactylSmbProgressFilter isProgress,
+  }) {
+    watchedTimeouts.add(inactivityTimeout);
+    progressFilters.add(isProgress);
+    return run(executable, arguments, environment: environment);
   }
 
   @override
@@ -2686,17 +3253,19 @@ PterodactylProfile _profile({String id = 'remote'}) => PterodactylProfile(
 PterodactylClientServer _server({
   String identifier = 'abc12345',
   String name = 'Lobby',
+  String uuid = '00000000-0000-0000-0000-000000000001',
+  String host = 'wings.example.test',
 }) => PterodactylClientServer(
   identifier: identifier,
   internalId: 1,
-  uuid: '00000000-0000-0000-0000-000000000001',
+  uuid: uuid,
   name: name,
   nodeName: 'node',
   description: '',
   isOwner: true,
   isNodeUnderMaintenance: false,
   status: null,
-  sftpHost: 'wings.example.test',
+  sftpHost: host,
   sftpPort: 2022,
   limits: const PterodactylServerLimits(
     memoryMiB: 1024,

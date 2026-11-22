@@ -124,7 +124,8 @@ class MonitorSnapshot {
   /// leaving read-only navigation available.
   final Map<String, String> operationBlockReasons;
 
-  String displayNameFor(String instance) => displayNames[instance] ?? instance;
+  String displayNameFor(String instance) =>
+      monitorPlainText(displayNames[instance] ?? instance);
 
   String? advertisedEndpointFor(String instance) =>
       advertisedEndpoints[instance];
@@ -154,6 +155,35 @@ class MonitorSnapshot {
     final List<MetricSample> samples = historyFor(instance);
     return samples.isEmpty ? null : samples.last;
   }
+
+  /// True when the provider could not be reached, so [instances] is empty
+  /// for lack of an answer rather than because the fleet is.
+  bool get unavailable =>
+      view == MonitorView.remote && consumerName == 'remote:not connected';
+
+  /// This snapshot with every history cut to [monitorHistorySince] `start`.
+  MonitorSnapshot windowed(DateTime start) => MonitorSnapshot(
+    instances: instances,
+    history: <String, List<MetricSample>>{
+      for (final MapEntry<String, List<MetricSample>> entry in history.entries)
+        entry.key: monitorHistorySince(entry.value, start),
+    },
+    consumerName: consumerName,
+    flags: flags,
+    activeInstance: activeInstance,
+    view: view,
+    displayNames: displayNames,
+    advertisedEndpoints: advertisedEndpoints,
+    bindEndpoints: bindEndpoints,
+    operationBlockReasons: operationBlockReasons,
+    captureError: captureError,
+    lastSuccessfulCapture: lastSuccessfulCapture,
+    networkRows: networkRows,
+    networkTopologyStale: networkTopologyStale,
+    groupedLocal: groupedLocal,
+    instanceConsumers: instanceConsumers,
+    primaryInstances: primaryInstances,
+  );
 }
 
 List<String> _endpointList(String? encoded) {
@@ -165,8 +195,28 @@ List<String> _endpointList(String? encoded) {
   );
 }
 
-/// The short label for a chart/window [range]: the cycled ranges get
-/// their canonical names, anything else falls back to a compact duration.
+/// [history] from the last sample before [start] onward, found by binary
+/// search on the time-ordered history. Frames read only `[start, now]`; the
+/// one earlier sample lets [chartWindowStart] see the same run edge it sees
+/// in the full history. Returns [history] itself when nothing is cut.
+List<MetricSample> monitorHistorySince(
+  List<MetricSample> history,
+  DateTime start,
+) {
+  int low = 0;
+  int high = history.length;
+  while (low < high) {
+    final int mid = (low + high) >> 1;
+    if (history[mid].ts.isBefore(start)) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  final int from = low == 0 ? 0 : low - 1;
+  return from == 0 ? history : history.sublist(from);
+}
+
 /// The narrowest window a chart is ever fitted to.
 const Duration _minChartWindow = Duration(minutes: 1);
 
@@ -212,6 +262,8 @@ DateTime chartWindowStart({
   return fitted.isBefore(windowStart) ? windowStart : fitted;
 }
 
+/// The short label for a chart/window [range]: the cycled ranges get
+/// their canonical names, anything else falls back to a compact duration.
 String rangeLabel(Duration range) => switch (range.inMinutes) {
   15 => '15m',
   60 => '1h',
@@ -287,6 +339,17 @@ MonitorFrame padFrame(
     hitboxes: clipped.toList(growable: false),
   );
 }
+
+final RegExp _controlCharacters = RegExp(r'[\x00-\x1f\x7f-\x9f]');
+
+/// [text] from outside the dashboard (errors, notices, log lines, provider
+/// names) made safe for one frame row: escape sequences are dropped and
+/// every other control character becomes a space. A newline in a row adds
+/// a screen line the frame never budgeted for, and a tab or a stray escape
+/// moves the cursor past what clipping counted.
+String monitorPlainText(String text) => _controlCharacters.hasMatch(text)
+    ? Ansi.strip(text).replaceAll(_controlCharacters, ' ')
+    : text;
 
 /// The state name for [sample], or `no data` when nothing has been sampled
 /// yet — an unsampled instance is not a stopped one.

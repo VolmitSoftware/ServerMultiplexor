@@ -155,7 +155,7 @@ ButtonRowRender layoutButtonRow({
 
   for (final ButtonSpec button in buttons) {
     final String label = button.labelFor(showShortcut: showShortcuts);
-    final int chipWidth = label.length + 4;
+    final int chipWidth = Ansi.visibleLength(label) + 4;
     final int gapBefore = first ? 0 : safeGap;
     final int start = cursor + gapBefore;
     final int end = start + chipWidth;

@@ -483,4 +483,28 @@ void main() {
       });
     }
   });
+
+  test('a NaN or infinite value renders as a gap instead of throwing', () {
+    final MonitorTheme theme = MonitorTheme.plain();
+    expect(
+      Ansi.strip(
+        renderSparkline(
+          values: <double?>[1, double.nan, double.infinity],
+          width: 3,
+          theme: theme,
+          min: 0,
+          max: 20,
+        ),
+      ),
+      '${theme.glyphs.spark[0]}${theme.glyphs.sparkGap}${theme.glyphs.sparkGap}',
+    );
+    expect(
+      () => renderSparkline(
+        values: <double?>[1, double.infinity],
+        width: 2,
+        theme: theme,
+      ),
+      returnsNormally,
+    );
+  });
 }

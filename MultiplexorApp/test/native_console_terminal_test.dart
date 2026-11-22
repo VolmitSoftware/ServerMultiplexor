@@ -219,6 +219,88 @@ void main() {
     },
   );
 
+  test('repaints the whole screen every 30 seconds while idle', () async {
+    final _FakeTerminal io = _FakeTerminal();
+    DateTime now = DateTime(2026, 11, 11, 12);
+    final Future<void> running = NativeConsoleTerminal(
+      targets: const <NativeConsoleTarget>[_first, _second],
+      sendCommand: (_, _) async => null,
+      terminal: io,
+      theme: MonitorTheme.plainAscii(),
+      logReader: (_, _) async => <String>['Server ready'],
+      yieldInterval: const Duration(milliseconds: 1),
+      clock: () => now,
+    ).run();
+    await _until(() => io.output.contains('Server ready'));
+    final int fullFrames = '\x1B[2J'.allMatches(io.output).length;
+    now = now.add(const Duration(seconds: 29));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect('\x1B[2J'.allMatches(io.output).length, fullFrames);
+    now = now.add(const Duration(seconds: 2));
+    await _until(() => '\x1B[2J'.allMatches(io.output).length > fullFrames);
+    io.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('marks log lines cut at the pane edge', () async {
+    final _FakeTerminal io = _FakeTerminal();
+    final Future<void> running = NativeConsoleTerminal(
+      targets: const <NativeConsoleTarget>[_first],
+      sendCommand: (_, _) async => null,
+      terminal: io,
+      theme: MonitorTheme.plainAscii(),
+      logReader: (_, _) async => <String>['short line', '${'A' * 200}END'],
+      yieldInterval: const Duration(milliseconds: 1),
+    ).run();
+    await _until(() => io.output.contains('AAAA'));
+    expect(io.output, contains('A> |'));
+    expect(io.output, isNot(contains('END')));
+    expect(io.output, contains('short line  '));
+    io.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('stops scrolling up once the oldest line is on screen', () async {
+    final _FakeTerminal io = _FakeTerminal();
+    final Future<void> running = NativeConsoleTerminal(
+      targets: const <NativeConsoleTarget>[_first, _second],
+      sendCommand: (_, _) async => null,
+      terminal: io,
+      theme: MonitorTheme.plainAscii(),
+      logReader: (_, _) async => <String>[
+        for (int i = 0; i < 50; i++) 'line $i.',
+      ],
+      yieldInterval: const Duration(milliseconds: 1),
+    ).run();
+    await _until(() => io.output.contains('line 49.'));
+    final int fullFrames = '\x1B[2J'.allMatches(io.output).length;
+    io.input
+      ..addAll(List<TermEvent>.filled(6, const TermEvent(TermEventKind.pageUp)))
+      ..add(const TermEvent(TermEventKind.char, char: 'R'));
+    await _until(() => '\x1B[2J'.allMatches(io.output).length > fullFrames);
+    final String frame = io.output.split('\x1B[2J').last;
+    expect(frame, contains('line 0.'));
+    expect(frame, contains('line 17.'));
+    io.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('keeps the caret on screen when typing wide characters', () async {
+    final _FakeTerminal io = _FakeTerminal();
+    final Future<void> running = _console(io).run();
+    io.input.addAll(_type('玩' * 60));
+    await _until(() => io.input.isEmpty);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final List<RegExpMatch> rows = RegExp(
+      r'\x1B\[\d+;1H(paper> .*?)\x1B\[K',
+    ).allMatches(io.output).toList();
+    final String prompt = rows.last.group(1)!;
+    expect(prompt, contains(Ansi.inverse));
+    expect(Ansi.visibleLength(prompt), lessThanOrEqualTo(io.columns - 1));
+    io.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
   test('rejects a noninteractive terminal without entering raw mode', () async {
     final _FakeTerminal io = _FakeTerminal()..hasTerminal = false;
     await expectLater(_console(io).run(), throwsStateError);

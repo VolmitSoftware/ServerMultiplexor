@@ -30,12 +30,16 @@ void main() {
       consumerService: consumers,
       javaInspector: (String _) async => 25,
       processExecutor: (String executable, List<String> arguments) async =>
-          ProcessResult(
-            0,
-            executable == 'tmux' && arguments.first == '-V' ? 0 : 1,
-            '',
-            '',
-          ),
+          executable == 'tmux' && arguments.first == '-V'
+          ? ProcessResult(0, 0, '', '')
+          : ProcessResult(
+              0,
+              1,
+              '',
+              executable == 'tmux'
+                  ? 'no server running on /tmp/tmux-0/default\n'
+                  : '',
+            ),
     );
     final CapturedResult created = await service.execute(<String>[
       'instance',
@@ -122,6 +126,53 @@ void main() {
       },
     );
   }
+
+  test(
+    'port edits replace server.properties instead of rewriting it',
+    () async {
+      final String properties = p.join(instanceDirectory, 'server.properties');
+      // A hard link shares the inode: an in-place write would change it too.
+      final String previous = p.join(root.path, 'previous.properties');
+      final ProcessResult linked = await Process.run('ln', <String>[
+        '-f',
+        properties,
+        previous,
+      ]);
+      expect(linked.exitCode, 0, reason: '${linked.stderr}');
+      final String before = File(previous).readAsStringSync();
+
+      final CapturedResult result = await service.execute(<String>[
+        'instance',
+        'port',
+        'port-test',
+        '30123',
+      ], stream: false);
+      expect(result.exitCode, 0, reason: result.stderr);
+      expect(
+        File(properties).readAsStringSync(),
+        contains('server-port=30123'),
+      );
+      expect(File(previous).readAsStringSync(), before);
+    },
+    skip: Platform.isWindows ? 'Uses ln for a hard link' : false,
+  );
+
+  test('a shared spigot.yml link survives the restart-script update', () async {
+    final File shared = File(p.join(root.path, 'shared-spigot.yml'))
+      ..writeAsStringSync('settings:\n  restart-script: ./start.sh\n');
+    final String spigot = p.join(instanceDirectory, 'spigot.yml');
+    if (File(spigot).existsSync()) File(spigot).deleteSync();
+    Link(spigot).createSync(shared.path);
+
+    await service.execute(<String>[
+      'runtime',
+      'start',
+      'port-test',
+    ], stream: false);
+
+    expect(FileSystemEntity.isLinkSync(spigot), isTrue);
+    expect(shared.readAsStringSync(), contains('multiplexor-restart'));
+  }, skip: Platform.isWindows ? 'Symlinks need privileges' : false);
 
   for (final int errorCode in <int>[47, 49, 10047, 10049]) {
     test('runtime keeps IPv4 usable after IPv6 error $errorCode', () async {

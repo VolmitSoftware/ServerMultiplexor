@@ -116,6 +116,15 @@ final class _KeygenRunner implements PterodactylSmbProcessRunner {
   bool killPid(int pid, [ProcessSignal signal = ProcessSignal.sigterm]) => true;
 
   @override
+  Future<PterodactylSmbCommandResult> runWatched(
+    String executable,
+    List<String> arguments, {
+    Map<String, String>? environment,
+    required Duration inactivityTimeout,
+    required PterodactylSmbProgressFilter isProgress,
+  }) => throw UnimplementedError();
+
+  @override
   Future<PterodactylSmbProcessHandle> start(
     String executable,
     List<String> arguments, {

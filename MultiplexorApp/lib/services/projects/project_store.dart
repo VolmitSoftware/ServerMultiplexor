@@ -15,17 +15,10 @@ const Set<String> projectActiveStates = <String>{
   'preparing',
   'running',
 };
-const int projectRetainedRuns = 10;
-const Set<String> _runRecords = <String>{
-  'artifacts',
-  'declarations',
-  'input-snapshot',
-  'logs',
-  'snapshot',
-  'worker.log',
-};
+const int projectRetainedRuns = 30;
 const Set<String> _runLogs = <String>{'declarations', 'logs', 'worker.log'};
-const List<String> _sharedCaches = <String>['gradle-home', 'task-cache'];
+const List<String> _legacyCaches = <String>['gradle-home', 'task-cache'];
+const String _artifactRecord = '.retained.json';
 
 class ProjectStore {
   static final Map<String, AsyncGate> _gates = <String, AsyncGate>{};
@@ -40,86 +33,330 @@ class ProjectStore {
   final Directory directory;
   final Directory workDirectory;
   int _discards = 0;
+  // Parsed state keyed by file stamp, so polling readers such as the
+  // dashboard re-parse only files that changed.
+  (String, List<BuildProject>)? _catalogCache;
+  final Map<String, (String, Map<String, Object?>)> _runCache =
+      <String, (String, Map<String, Object?>)>{};
+  List<Map<String, Object?>>? _runsCache;
   File get catalogFile => File(p.join(directory.path, 'catalog.json'));
+  File get dashboardFile => File(p.join(directory.path, 'dashboard.json'));
   File get limitsFile => File(p.join(directory.path, 'limits.json'));
   File get destinationsFile =>
       File(p.join(directory.path, 'destinations.json'));
+  File get workerFile => File(p.join(directory.path, 'worker.json'));
+  File get warningsFile => File(p.join(directory.path, 'warnings.log'));
+  Directory get quarantineDirectory =>
+      Directory(p.join(directory.path, 'quarantine'));
   File runFile(String id) =>
       File(p.join(directory.path, 'runs', projectIdentifier(id), 'run.json'));
   Directory runWork(String id) =>
       Directory(p.join(workDirectory.path, 'runs', projectIdentifier(id)));
+
+  /// Content-addressed copies of the sources a run captured.
+  Directory runSnapshots(String id) =>
+      Directory(p.join(runWork(id).path, 'snapshot'));
   File cancelFile(String id) => File(p.join(runFile(id).parent.path, 'cancel'));
   Directory get trashDirectory =>
       Directory(p.join(workDirectory.path, 'trash'));
+  Directory get workspacesDirectory =>
+      Directory(p.join(workDirectory.path, 'workspaces'));
 
-  List<BuildProject> projects() {
-    if (!catalogFile.existsSync()) return <BuildProject>[];
-    Map<String, Object?> saved = projectReadJson(catalogFile);
-    return (saved['projects'] as List<Object?>)
-        .map((Object? item) => BuildProject.fromJson(projectObject(item)))
-        .toList();
+  /// Where the last successful outputs of a target are kept between runs.
+  Directory artifactDirectory(String project, String target) => Directory(
+    p.join(
+      workDirectory.path,
+      'artifacts',
+      projectIdentifier(project),
+      projectIdentifier(target),
+    ),
+  );
+
+  File sourceIndex(String source) => File(
+    p.join(
+      workDirectory.path,
+      'source-index',
+      '${projectDigest(p.normalize(source)).substring(0, 24)}.json',
+    ),
+  );
+
+  /// Size and timestamps of [file], or null when it is missing.
+  static String? _stamp(File file) {
+    FileStat stat = file.statSync();
+    return stat.type == FileSystemEntityType.notFound
+        ? null
+        : '${stat.modified.microsecondsSinceEpoch}:'
+              '${stat.changed.microsecondsSinceEpoch}:${stat.size}';
   }
 
+  /// The registered projects; the same list until the catalog changes.
+  List<BuildProject> projects() {
+    String? stamp = _stamp(catalogFile);
+    if (stamp == null) return <BuildProject>[];
+    if (_catalogCache case (
+      String cached,
+      List<BuildProject> projects,
+    ) when cached == stamp) {
+      return projects;
+    }
+    try {
+      Map<String, Object?> saved = projectReadJson(catalogFile);
+      List<BuildProject> projects = List<BuildProject>.unmodifiable(
+        (saved['projects'] as List<Object?>).map(
+          (Object? item) => BuildProject.fromJson(projectObject(item)),
+        ),
+      );
+      _catalogCache = (stamp, projects);
+      return projects;
+    } on FormatException catch (error) {
+      _quarantine(catalogFile, 'catalog', error);
+    } on TypeError catch (error) {
+      _quarantine(catalogFile, 'catalog', error);
+    } on FileSystemException catch (error) {
+      if (catalogFile.existsSync()) _quarantine(catalogFile, 'catalog', error);
+    }
+    return <BuildProject>[];
+  }
+
+  /// Every run record, newest first. Unchanged records are the same maps as
+  /// the last call, and the list itself is the same while nothing changed.
   List<Map<String, Object?>> runs() {
     Directory root = Directory(p.join(directory.path, 'runs'));
-    if (!root.existsSync()) return <Map<String, Object?>>[];
+    if (!root.existsSync()) {
+      _runCache.clear();
+      return _runsCache = const <Map<String, Object?>>[];
+    }
     List<Map<String, Object?>> result = <Map<String, Object?>>[];
+    Set<String> present = <String>{};
     for (Directory entry in root.listSync().whereType<Directory>()) {
       File file = File(p.join(entry.path, 'run.json'));
-      if (file.existsSync()) result.add(projectReadJson(file));
+      String? stamp = _stamp(file);
+      if (stamp == null) continue;
+      present.add(file.path);
+      if (_runCache[file.path] case (
+        String cached,
+        Map<String, Object?> run,
+      ) when cached == stamp) {
+        result.add(run);
+        continue;
+      }
+      try {
+        Map<String, Object?> run = projectReadJson(file);
+        if (run['id'] is! String ||
+            run['status'] is! String ||
+            run['createdAt'] is! String) {
+          throw const FormatException('Run record lacks id, status or time');
+        }
+        _runCache[file.path] = (stamp, run);
+        result.add(run);
+      } on FormatException catch (error) {
+        _quarantine(entry, 'run-${p.basename(entry.path)}', error);
+      } on FileSystemException catch (error) {
+        if (file.existsSync()) {
+          _quarantine(entry, 'run-${p.basename(entry.path)}', error);
+        }
+      }
     }
+    _runCache.removeWhere((String path, _) => !present.contains(path));
     result.sort(
       (Map<String, Object?> a, Map<String, Object?> b) =>
           (b['createdAt'] as String).compareTo(a['createdAt'] as String),
     );
-    return result;
+    List<Map<String, Object?>>? previous = _runsCache;
+    if (previous != null &&
+        previous.length == result.length &&
+        Iterable<int>.generate(
+          result.length,
+        ).every((int index) => identical(previous[index], result[index]))) {
+      return previous;
+    }
+    return _runsCache = List<Map<String, Object?>>.unmodifiable(result);
   }
 
-  void clearCache() {
-    for (String name in _sharedCaches) {
-      _discard(Directory(p.join(workDirectory.path, name)));
+  /// The Projects dashboard's remembered checks, cursor, tree and build
+  /// switches; empty when none were saved or the file is damaged.
+  Map<String, Object?> dashboardState() {
+    try {
+      return projectReadJson(dashboardFile);
+    } on FormatException {
+      return <String, Object?>{};
+    } on FileSystemException {
+      return <String, Object?>{};
     }
-    if (workDirectory.existsSync()) {
-      for (FileSystemEntity entry in workDirectory.listSync(
-        followLinks: false,
-      )) {
-        if (p.basename(entry.path).startsWith('discovery-')) _discard(entry);
+  }
+
+  void saveDashboardState(Map<String, Object?> state) =>
+      projectAtomicJson(dashboardFile, state);
+
+  void _quarantine(FileSystemEntity entry, String name, Object error) {
+    quarantineDirectory.createSync(recursive: true);
+    String destination = p.join(quarantineDirectory.path, name);
+    if (FileSystemEntity.typeSync(destination, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      destination = '$destination-${DateTime.now().microsecondsSinceEpoch}';
+    }
+    try {
+      entry.renameSync(destination);
+    } on FileSystemException {
+      return;
+    }
+    warningsFile.writeAsStringSync(
+      '${DateTime.now().toUtc().toIso8601String()} Moved unreadable ${entry.path} to $destination: ${'$error'.split('\n').first}\n',
+      mode: FileMode.append,
+    );
+  }
+
+  /// The record of a target's retained artifacts, or null before its first
+  /// successful build.
+  Map<String, Object?>? retainedRecord(String project, String target) {
+    File record = File(
+      p.join(artifactDirectory(project, target).path, _artifactRecord),
+    );
+    if (!record.existsSync()) return null;
+    try {
+      Map<String, Object?> saved = projectReadJson(record);
+      return saved['schema'] == 1 && saved['artifacts'] is List<Object?>
+          ? saved
+          : null;
+    } on FormatException {
+      return null;
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  /// Catalog targets with kept build outputs, as `project:target`. Checks
+  /// only that the record exists, so the dashboard can poll it.
+  Set<String> retainedTargets() => <String>{
+    for (BuildProject project in projects())
+      for (ProjectTarget target in project.targets)
+        if (File(
+          p.join(
+            artifactDirectory(project.id, target.id).path,
+            _artifactRecord,
+          ),
+        ).existsSync())
+          '${project.id}:${target.id}',
+  };
+
+  /// The output files kept from the last successful build of a target.
+  List<File> retainedArtifacts(String project, String target) => <File>[
+    for (Object? item
+        in retainedRecord(project, target)?['artifacts'] as List<Object?>? ??
+            const <Object?>[])
+      if (item is Map<String, Object?> && item['file'] is String)
+        if (File(item['file'] as String) case File file when file.existsSync())
+          file,
+  ];
+
+  /// Replaces the retained outputs of a target with [artifacts], each naming
+  /// its built file as `source`. Returns the records pointing at the copies.
+  Future<List<Map<String, Object?>>> retainArtifacts(
+    String project,
+    String target, {
+    required String runId,
+    required String fingerprint,
+    required List<Map<String, Object?>> artifacts,
+  }) async {
+    Directory retained = artifactDirectory(project, target);
+    Directory staging = Directory(
+      '${retained.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.tmp',
+    )..createSync(recursive: true);
+    try {
+      List<Map<String, Object?>> records = <Map<String, Object?>>[];
+      for (Map<String, Object?> artifact in artifacts) {
+        File source = File(artifact['source'] as String);
+        String name = p.basename(source.path);
+        File staged = File(p.join(staging.path, name));
+        if (name == _artifactRecord || staged.existsSync()) {
+          throw StateError('Artifact filename collision: $name');
+        }
+        await source.copy(staged.path);
+        records.add(<String, Object?>{
+          for (MapEntry<String, Object?> entry in artifact.entries)
+            if (entry.key != 'source') entry.key: entry.value,
+          'file': p.join(retained.path, name),
+          'sha256': await projectFileHash(staged),
+          'size': staged.lengthSync(),
+        });
       }
+      projectAtomicJson(
+        File(p.join(staging.path, _artifactRecord)),
+        <String, Object?>{
+          'schema': 1,
+          'project': project,
+          'target': target,
+          'runId': runId,
+          'fingerprint': fingerprint,
+          'retainedAt': DateTime.now().toUtc().toIso8601String(),
+          'artifacts': records,
+        },
+      );
+      discard(retained);
+      staging.renameSync(retained.path);
+      return records;
+    } finally {
+      if (staging.existsSync()) staging.deleteSync(recursive: true);
     }
-    retainRuns(cache: false);
   }
 
-  void retainRuns({required bool cache}) {
+  /// True while a worker is alive, even between runs of its queue.
+  bool workerAlive() {
+    try {
+      Object? beat = projectReadJson(workerFile)['heartbeatAt'];
+      return beat is String &&
+          DateTime.now().difference(DateTime.parse(beat)) <=
+              const Duration(seconds: 45);
+    } on FormatException {
+      return false;
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  /// Removes downloads and scratch from older Multiplexor versions and
+  /// unfinished scans. Workspaces and retained artifacts stay.
+  void clearCache() {
+    discardLegacyCaches();
+    _discardDiscoveries();
+    pruneRuns();
+  }
+
+  void discardLegacyCaches() {
+    for (String name in _legacyCaches) {
+      discard(Directory(p.join(workDirectory.path, name)));
+    }
+  }
+
+  void _discardDiscoveries() {
+    if (!workDirectory.existsSync()) return;
+    for (FileSystemEntity entry in workDirectory.listSync(followLinks: false)) {
+      if (p.basename(entry.path).startsWith('discovery-')) discard(entry);
+    }
+  }
+
+  /// Keeps the newest [projectRetainedRuns] runs plus active ones; finished
+  /// runs keep only their logs.
+  void pruneRuns() {
     List<Map<String, Object?>> history = runs();
-    String root = p.join(workDirectory.path, 'runs');
     Set<String> kept = <String>{};
     for (int index = 0; index < history.length; index++) {
       Map<String, Object?> run = history[index];
-      bool active = projectActiveStates.contains(run['status']);
-      if (index >= projectRetainedRuns && !active) continue;
-      kept.add(run['id'] as String);
-      if (run['retryOf'] case String retryOf when active) {
-        kept.add(retryOf);
-      }
-      for (Object? job in run['jobs'] as List<Object?>? ?? <Object?>[]) {
-        for (Object? artifact
-            in projectObject(job)['artifacts'] as List<Object?>? ??
-                <Object?>[]) {
-          Object? file = projectObject(artifact)['file'];
-          if (file is String && p.isWithin(root, file)) {
-            kept.add(p.split(p.relative(file, from: root)).first);
-          }
-        }
-      }
-    }
-    for (Map<String, Object?> run in history) {
       String id = run['id'] as String;
-      if (!kept.contains(id)) {
-        _discard(runWork(id));
+      bool active = projectActiveStates.contains(run['status']);
+      if (index >= projectRetainedRuns && !active) {
+        discard(runWork(id));
         runFile(id).parent.deleteSync(recursive: true);
-      } else if (!projectActiveStates.contains(run['status'])) {
-        _discardLeftovers(runWork(id), cache ? _runRecords : _runLogs);
+        continue;
       }
+      kept.add(id);
+      if (!active) _discardLeftovers(runWork(id));
+    }
+    Directory work = Directory(p.join(workDirectory.path, 'runs'));
+    if (!work.existsSync()) return;
+    for (FileSystemEntity entry in work.listSync(followLinks: false)) {
+      String id = p.basename(entry.path);
+      if (!kept.contains(id) && !runFile(id).existsSync()) discard(entry);
     }
   }
 
@@ -135,21 +372,22 @@ class ProjectStore {
     }
   }
 
-  void _discardLeftovers(Directory work, Set<String> records) {
+  void _discardLeftovers(Directory work) {
     if (!work.existsSync()) return;
     for (FileSystemEntity entry in work.listSync(followLinks: false)) {
       String name = p.basename(entry.path);
       if (name == 'declarations' && entry is Directory) {
         for (FileSystemEntity item in entry.listSync(followLinks: false)) {
-          if (!item.path.endsWith('.log')) _discard(item);
+          if (!item.path.endsWith('.log')) discard(item);
         }
-      } else if (!records.contains(name)) {
-        _discard(entry);
+      } else if (!_runLogs.contains(name)) {
+        discard(entry);
       }
     }
   }
 
-  void _discard(FileSystemEntity entry) {
+  /// Moves [entry] into the trash; [emptyTrash] deletes it later.
+  void discard(FileSystemEntity entry) {
     if (FileSystemEntity.typeSync(entry.path, followLinks: false) ==
         FileSystemEntityType.notFound) {
       return;
@@ -200,10 +438,13 @@ class ProjectStore {
     }
   }
 
+  /// Registers every project under [path]. Projects whose build files match
+  /// the catalog keep their entry; the rest are read in parallel.
   Future<List<BuildProject>> scan(
     String path,
-    void Function(String) report,
-  ) async {
+    void Function(String) report, {
+    int concurrency = 1,
+  }) async {
     Directory requested = Directory(path);
     if (!requested.existsSync()) {
       throw FileSystemException('Source directory does not exist', path);
@@ -234,33 +475,56 @@ class ProjectStore {
         'No Gradle projects declare gradle/multiplexor.gradle',
       );
     }
-    workDirectory.createSync(recursive: true);
-    Directory scan = workDirectory.createTempSync('discovery-');
-    List<BuildProject> discovered = <BuildProject>[];
-    try {
-      File init = File(p.join(scan.path, 'metadata.init.gradle'))
-        ..writeAsStringSync(projectMetadataInit);
-      Map<String, String> sourceHashes = <String, String>{};
-      for (String candidate in candidates) {
-        report('Capturing $candidate');
-        sourceHashes[candidate] = await copyProjectSources(
-          Directory(p.join(root, candidate)),
-          Directory(p.join(scan.path, 'sources', candidate)),
-          boundary: root,
-        );
-      }
-      String sourceRoot = p.join(scan.path, 'sources');
-      Map<String, String> copiedHashes = <String, String>{
-        for (String source in candidates)
-          Directory(p.join(sourceRoot, source)).resolveSymbolicLinksSync():
-              sourceHashes[source]!,
-      };
-      Map<String, String> javaEnvironment =
-          (await ProjectJavaHomes.discover()).gradleEnvironment;
-      for (String candidate in candidates) {
-        report('Reading $candidate targets');
-        discovered.add(
-          await readProjectDeclaration(
+    List<BuildProject> saved = projects();
+    Map<String, BuildProject> known = <String, BuildProject>{
+      for (BuildProject project in saved)
+        if (project.sourceRoot == root) project.relativePath: project,
+    };
+    Map<String, ProjectSourceTree> trees = <String, ProjectSourceTree>{};
+    for (String candidate in candidates) {
+      report('Capturing $candidate');
+      String source = p.join(root, candidate);
+      trees[candidate] = await indexProjectSources(
+        source,
+        boundary: root,
+        cache: sourceIndex(source),
+      );
+    }
+    List<String> changed = candidates
+        .where(
+          (String candidate) =>
+              known[candidate]?.definitionHash !=
+              trees[candidate]!.definitionHash,
+        )
+        .toList();
+    for (String candidate in candidates) {
+      if (!changed.contains(candidate)) report('Unchanged $candidate');
+    }
+    _discardDiscoveries();
+    Map<String, BuildProject> declared = <String, BuildProject>{};
+    if (changed.isNotEmpty) {
+      workDirectory.createSync(recursive: true);
+      Directory scan = workDirectory.createTempSync('discovery-');
+      try {
+        File init = File(p.join(scan.path, 'metadata.init.gradle'))
+          ..writeAsStringSync(projectMetadataInit);
+        String sourceRoot = p.join(scan.path, 'sources');
+        for (String candidate in candidates) {
+          await syncProjectTree(
+            trees[candidate]!,
+            p.join(sourceRoot, candidate),
+          );
+        }
+        Map<String, String> copiedHashes = <String, String>{
+          for (String source in candidates)
+            Directory(p.join(sourceRoot, source)).resolveSymbolicLinksSync():
+                trees[source]!.hash,
+        };
+        Map<String, String> javaEnvironment =
+            (await ProjectJavaHomes.discover()).gradleEnvironment;
+        List<BuildProject> read = await boundedMap(changed, (String candidate) {
+          report('Reading $candidate targets');
+          return readProjectDeclaration(
             sources: sourceRoot,
             relativePath: candidate,
             sourceRoot: root,
@@ -273,52 +537,59 @@ class ProjectStore {
             ),
             sourceHashes: copiedHashes,
             javaEnvironment: javaEnvironment,
-          ),
-        );
-      }
-      List<BuildProject> combined = <BuildProject>[
-        ...projects().where((BuildProject item) => item.sourceRoot != root),
-        ...discovered,
-      ];
-      Map<String, BuildProject> byId = <String, BuildProject>{};
-      for (BuildProject project in combined) {
-        if (byId.containsKey(project.id)) {
-          throw FormatException('Duplicate project: ${project.id}');
+          );
+        }, concurrency: concurrency);
+        for (int index = 0; index < changed.length; index++) {
+          declared[changed[index]] = read[index];
         }
-        byId[project.id] = project;
+        await scan.delete(recursive: true);
+      } catch (_) {
+        report('Discovery files retained at ${scan.path}');
+        rethrow;
       }
-      ProjectPlan plan = ProjectPlan(byId, <String>[
-        for (BuildProject project in combined)
-          for (ProjectTarget target in project.targets)
-            '${project.id}:${target.id}',
-      ]);
-      for (BuildProject project in discovered) {
-        for (ProjectSourceInput input in plan.inputsFor(project.id)) {
-          String resolved = File(input.key).resolveSymbolicLinksSync();
-          String boundary = Directory(
-            input.sourceRoot,
-          ).resolveSymbolicLinksSync();
-          if (!p.isWithin(boundary, resolved)) {
-            throw FileSystemException(
-              'Source input leaves the registered source root',
-              input.key,
-            );
-          }
-        }
-      }
-      projectAtomicJson(catalogFile, <String, Object?>{
-        'schema': 1,
-        'scannedAt': DateTime.now().toUtc().toIso8601String(),
-        'projects': combined
-            .map((BuildProject project) => project.toJson())
-            .toList(),
-      });
-      await scan.delete(recursive: true);
-      return discovered;
-    } catch (_) {
-      report('Discovery files retained at ${scan.path}');
-      rethrow;
     }
+    List<BuildProject> discovered = <BuildProject>[
+      for (String candidate in candidates)
+        declared[candidate] ?? known[candidate]!,
+    ];
+    List<BuildProject> combined = <BuildProject>[
+      ...saved.where((BuildProject item) => item.sourceRoot != root),
+      ...discovered,
+    ];
+    Map<String, BuildProject> byId = <String, BuildProject>{};
+    for (BuildProject project in combined) {
+      if (byId.containsKey(project.id)) {
+        throw FormatException('Duplicate project: ${project.id}');
+      }
+      byId[project.id] = project;
+    }
+    ProjectPlan plan = ProjectPlan(byId, <String>[
+      for (BuildProject project in combined)
+        for (ProjectTarget target in project.targets)
+          '${project.id}:${target.id}',
+    ]);
+    for (BuildProject project in discovered) {
+      for (ProjectSourceInput input in plan.inputsFor(project.id)) {
+        String resolved = File(input.key).resolveSymbolicLinksSync();
+        String boundary = Directory(
+          input.sourceRoot,
+        ).resolveSymbolicLinksSync();
+        if (!p.isWithin(boundary, resolved)) {
+          throw FileSystemException(
+            'Source input leaves the registered source root',
+            input.key,
+          );
+        }
+      }
+    }
+    projectAtomicJson(catalogFile, <String, Object?>{
+      'schema': 1,
+      'scannedAt': DateTime.now().toUtc().toIso8601String(),
+      'projects': combined
+          .map((BuildProject project) => project.toJson())
+          .toList(),
+    });
+    return discovered;
   }
 
   Future<void> registerDeclarations(
@@ -385,7 +656,7 @@ Future<BuildProject> readProjectDeclaration({
       .lastOrNull;
   if (result.exitCode != 0 || line == null) {
     throw StateError(
-      'Cannot read $relativePath targets (${result.exitCode}). ${result.lines.take(20).join('\n')}\nLogs: ${log.path}',
+      'Cannot read $relativePath targets (${result.exitCode}). ${projectGradleFailure(result.lines) ?? result.lines.take(20).join('\n')}\nLogs: ${log.path}',
     );
   }
   Map<String, Object?> metadata = projectObject(

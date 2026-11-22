@@ -14,7 +14,8 @@ import 'theme.dart';
 const int _cellChrome = 6;
 
 /// The visible columns [button]'s cell needs.
-int keyGridCellWidth(ButtonSpec button) => button.label.length + _cellChrome;
+int keyGridCellWidth(ButtonSpec button) =>
+    Ansi.visibleLength(button.label) + _cellChrome;
 
 /// The widths of a grid that lays each of [groups] out row by row, at most
 /// [columns] cells per row, with every group sharing one set of columns so

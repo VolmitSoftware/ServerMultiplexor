@@ -58,8 +58,15 @@ void main() {
       recoveryRuntime: runtime,
       javaInspector: (String _) async => 25,
       portInUse: (int port) async => occupiedPorts.contains(port),
-      processExecutor: (String _, List<String> _) async =>
-          ProcessResult(0, 1, '', ''),
+      processExecutor: (String executable, List<String> _) async =>
+          ProcessResult(
+            0,
+            1,
+            '',
+            executable == 'tmux'
+                ? 'no server running on /tmp/tmux-0/default\n'
+                : '',
+          ),
     );
     jar = File(p.join(root.path, 'velocity.jar'))
       ..writeAsStringSync('fixture jar');

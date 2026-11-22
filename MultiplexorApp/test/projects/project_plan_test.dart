@@ -211,6 +211,20 @@ void main() {
     );
     expect(errors.single, contains('Choose --target or --all-targets'));
   });
+
+  test('the catalog keeps its maps until the catalog file changes', () {
+    List<Map<String, Object?>> first = service.catalog();
+    expect(service.catalog(), same(first));
+    projectAtomicJson(service.store.catalogFile, <String, Object?>{
+      'projects': <Object?>[
+        _project('gloss', <Map<String, Object?>>[
+          _target('bukkit'),
+        ], workspace.path),
+      ],
+    });
+    expect(service.catalog(), isNot(same(first)));
+    expect(service.catalog().single['id'], 'gloss');
+  });
 }
 
 Map<String, Object?> _project(

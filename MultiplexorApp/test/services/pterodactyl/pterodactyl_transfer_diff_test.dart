@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_transfer_baseline_store.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_transfer_files.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_transfer_models.dart';
@@ -60,7 +61,6 @@ void main() {
         source: selected,
         targetRootPath: remote.path,
         changes: changes,
-        mode: PterodactylTransferMode.update,
         operationId: 'selective',
       );
       expect(
@@ -77,6 +77,149 @@ void main() {
       );
     },
   );
+
+  group('replaced plugin and mod jars', () {
+    File jar(Directory tree, String name, Map<String, String> entries) {
+      final Archive archive = Archive();
+      for (final MapEntry<String, String> entry in entries.entries) {
+        archive.addFile(ArchiveFile.string(entry.key, entry.value));
+      }
+      archive.addFile(ArchiveFile.string('Main.class', name));
+      final File file = File(p.join(tree.path, name))
+        ..createSync(recursive: true);
+      file.writeAsBytesSync(ZipEncoder().encodeBytes(archive));
+      return file;
+    }
+
+    Future<List<PterodactylTransferChange>> updateDiff({
+      PterodactylTransferFileManifest? since,
+    }) async => engine.diff(
+      source: await scan(local),
+      target: await scan(remote),
+      mode: PterodactylTransferMode.update,
+      baseline: since,
+    );
+
+    List<String> deletions(List<PterodactylTransferChange> changes) => changes
+        .where(
+          (PterodactylTransferChange change) =>
+              change.kind == PterodactylTransferChangeKind.delete,
+        )
+        .map((PterodactylTransferChange change) => change.path)
+        .toList(growable: false);
+
+    test('a newer plugin version deletes the older Remote jar', () async {
+      jar(remote, 'plugins/Foo-1.0.jar', <String, String>{
+        'plugin.yml': 'name: Foo\nversion: 1.0\nmain: a.Main\n',
+      });
+      jar(local, 'plugins/Foo-1.1.jar', <String, String>{
+        'plugin.yml': 'name: Foo\nversion: 1.1\nmain: a.Main\n',
+      });
+
+      final List<PterodactylTransferChange> changes = await updateDiff();
+
+      expect(deletions(changes), <String>['plugins/Foo-1.0.jar']);
+      final PterodactylTransferChange deletion = changes.singleWhere(
+        (PterodactylTransferChange change) =>
+            change.kind == PterodactylTransferChangeKind.delete,
+      );
+      expect(deletion.replacedBy, 'plugins/Foo-1.1.jar');
+      expect(deletion.targetSize, greaterThan(0));
+    });
+
+    test('plugin identity comes from metadata, not file names', () async {
+      jar(remote, 'plugins/legacy-foo.jar', <String, String>{
+        'paper-plugin.yml': 'name: Foo\nversion: 1\n',
+      });
+      jar(remote, 'plugins/Foo-2.0.jar', <String, String>{
+        'plugin.yml': 'name: FooAddon\n',
+      });
+      jar(local, 'plugins/FooReloaded-3.jar', <String, String>{
+        'plugin.yml': "name: 'Foo'\n",
+      });
+
+      expect(deletions(await updateDiff()), <String>['plugins/legacy-foo.jar']);
+    });
+
+    test('Fabric and NeoForge mods match by mod id', () async {
+      jar(remote, 'mods/sodium-0.5.jar', <String, String>{
+        'fabric.mod.json': '{"id":"sodium","version":"0.5"}',
+      });
+      jar(local, 'mods/sodium-fabric-0.6.jar', <String, String>{
+        'fabric.mod.json': '{"id":"sodium","version":"0.6"}',
+      });
+      jar(remote, 'mods/create-6.0.jar', <String, String>{
+        'META-INF/neoforge.mods.toml':
+            'modLoader="javafml"\n[[mods]]\nmodId="create"\n',
+      });
+      jar(local, 'mods/Create 6.1.jar', <String, String>{
+        'META-INF/mods.toml': '[[mods]]\n  modId = "create"\n',
+      });
+
+      expect(deletions(await updateDiff()), <String>[
+        'mods/create-6.0.jar',
+        'mods/sodium-0.5.jar',
+      ]);
+    });
+
+    test('jars without metadata match by name before the version', () async {
+      put(remote, 'plugins/Bar-1.0.jar', 'old');
+      put(remote, 'plugins/BarExtra-1.0.jar', 'extra');
+      put(local, 'plugins/Bar_v2.0.jar', 'new');
+
+      expect(deletions(await updateDiff()), <String>['plugins/Bar-1.0.jar']);
+    });
+
+    test('jars kept locally or outside plugins and mods stay', () async {
+      put(remote, 'plugins/Baz-1.0.jar', 'old');
+      put(local, 'plugins/Baz-1.0.jar', 'old');
+      put(local, 'plugins/Baz-1.1.jar', 'new');
+      put(remote, 'libraries/Qux-1.0.jar', 'old');
+      put(local, 'libraries/Qux-1.1.jar', 'new');
+      put(remote, 'plugins/Nested/Zed-1.0.jar', 'old');
+      put(local, 'plugins/Nested/Zed-1.1.jar', 'new');
+
+      expect(deletions(await updateDiff()), isEmpty);
+    });
+
+    test('a baseline push also deletes the replaced jar', () async {
+      jar(local, 'plugins/Foo-1.0.jar', <String, String>{
+        'plugin.yml': 'name: Foo\n',
+      });
+      Directory(p.join(remote.path, 'plugins')).createSync();
+      File(
+        p.join(local.path, 'plugins/Foo-1.0.jar'),
+      ).copySync(p.join(remote.path, 'plugins/Foo-1.0.jar'));
+      final PterodactylTransferFileManifest common = await scan(local);
+      File(p.join(local.path, 'plugins/Foo-1.0.jar')).deleteSync();
+      jar(local, 'plugins/Foo-1.1.jar', <String, String>{
+        'plugin.yml': 'name: Foo\n',
+      });
+
+      final List<PterodactylTransferChange> changes = await updateDiff(
+        since: common,
+      );
+
+      expect(deletions(changes), <String>['plugins/Foo-1.0.jar']);
+      await engine.apply(
+        source: engine.selectSource(
+          source: await scan(local),
+          changes: changes,
+        ),
+        targetRootPath: remote.path,
+        changes: changes,
+        operationId: 'jar-replace',
+      );
+      expect(
+        File(p.join(remote.path, 'plugins/Foo-1.0.jar')).existsSync(),
+        isFalse,
+      );
+      expect(
+        File(p.join(remote.path, 'plugins/Foo-1.1.jar')).existsSync(),
+        isTrue,
+      );
+    });
+  });
 
   test('independent conflicting edits report paths before transfer', () async {
     put(local, 'config.yml', 'local edit');
@@ -171,7 +314,6 @@ void main() {
         source: source,
         targetRootPath: remote.path,
         changes: changes,
-        mode: PterodactylTransferMode.update,
         operationId: 'advance',
       );
       baseline = engine.advanceBaseline(
@@ -294,7 +436,6 @@ void main() {
           target: empty,
           mode: PterodactylTransferMode.update,
         ),
-        mode: PterodactylTransferMode.update,
         operationId: 'excluded',
       );
       expect((await scan(stage)).fingerprint, source.fingerprint);
@@ -332,7 +473,6 @@ void main() {
               kind: PterodactylTransferChangeKind.update,
             ),
           ],
-          mode: PterodactylTransferMode.update,
           operationId: 'collision',
         ),
         throwsStateError,
@@ -359,7 +499,6 @@ void main() {
               kind: PterodactylTransferChangeKind.delete,
             ),
           ],
-          mode: PterodactylTransferMode.mirror,
           operationId: 'delete',
         ),
         throwsStateError,

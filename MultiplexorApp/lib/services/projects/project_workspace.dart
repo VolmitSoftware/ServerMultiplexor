@@ -1,0 +1,294 @@
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
+import '../../utils/delete_path.dart';
+import 'project_files.dart';
+import 'project_process.dart';
+import 'project_store.dart';
+
+/// A persistent build directory for one target. Sources are synced into
+/// [tree] before each build; Gradle's output and state stay between builds.
+class ProjectWorkspace {
+  ProjectWorkspace(this.store, this.project, this.target);
+
+  final ProjectStore store;
+  final String project;
+  final String target;
+
+  Directory get root =>
+      Directory(p.join(store.workspacesDirectory.path, project, target));
+  String get tree => p.join(root.path, 'tree');
+  File get _stateFile => File(p.join(root.path, 'state.json'));
+
+  /// Mirrors each source tree to its path under [tree]. Trees from earlier
+  /// builds that are no longer listed are removed with their build output.
+  Future<void> sync(Map<String, ProjectSourceTree> trees) async {
+    Map<String, Map<String, String>> previous = installedTrees();
+    for (String key in previous.keys) {
+      if (!trees.containsKey(key)) await deletePath(p.join(tree, key));
+    }
+    Map<String, Map<String, String>> installed = <String, Map<String, String>>{
+      for (String key in trees.keys) key: previous[key] ?? <String, String>{},
+    };
+    try {
+      for (MapEntry<String, ProjectSourceTree> entry in trees.entries) {
+        await syncProjectTree(
+          entry.value,
+          p.join(tree, entry.key),
+          installed: installed[entry.key],
+        );
+      }
+    } finally {
+      writeState(trees: installed);
+    }
+  }
+
+  /// What the last sync installed, per source path under [tree].
+  Map<String, Map<String, String>> installedTrees() {
+    Object? trees = readState()['trees'];
+    return <String, Map<String, String>>{
+      if (trees is Map<String, Object?>)
+        for (MapEntry<String, Object?> entry in trees.entries)
+          if (entry.value case Map<String, Object?> files)
+            entry.key: files.map(
+              (String key, Object? value) => MapEntry(key, '$value'),
+            ),
+    };
+  }
+
+  /// Gives the synced source at [relativePath] a Git directory at [head] that
+  /// shares the source's objects. Returns a note when Git is unavailable.
+  Future<String?> attachGit(
+    String source,
+    String relativePath,
+    String head,
+  ) async {
+    String directory = p.join(tree, relativePath);
+    String git = p.join(directory, '.git');
+    String failure = '';
+    for (int attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (FileSystemEntity.typeSync(git, followLinks: false) ==
+            FileSystemEntityType.notFound) {
+          await _clone(source, git);
+        }
+        await _git(<String>[
+          'fetch',
+          '-q',
+          '--prune',
+          '--tags',
+          '--force',
+          'origin',
+        ], directory);
+        await _git(<String>['reset', '-q', '--mixed', head], directory);
+        return null;
+      } on ProcessException catch (error) {
+        failure = error.message;
+        await deletePath(git);
+      }
+    }
+    return 'Git history is unavailable in the build workspace: $failure';
+  }
+
+  Future<void> _clone(String source, String git) async {
+    String staging = p.join(root.path, 'git-clone');
+    await deletePath(staging);
+    try {
+      await _git(<String>[
+        'clone',
+        '-q',
+        '--shared',
+        '--no-checkout',
+        source,
+        staging,
+      ], root.path);
+      Directory(p.join(staging, '.git')).renameSync(git);
+    } finally {
+      await deletePath(staging);
+    }
+  }
+
+  Future<void> recordBuild() async {
+    writeState(
+      builtAt: DateTime.now().toUtc(),
+      sizeBytes: await projectDiskUsage(root.path),
+    );
+  }
+
+  void writeState({
+    DateTime? builtAt,
+    int? sizeBytes,
+    Map<String, Object?>? trees,
+  }) {
+    Map<String, Object?> state = readState();
+    projectAtomicJson(_stateFile, <String, Object?>{
+      'schema': 1,
+      'project': project,
+      'target': target,
+      'builtAt': builtAt?.toIso8601String() ?? state['builtAt'],
+      'sizeBytes': sizeBytes ?? state['sizeBytes'],
+      'trees': trees ?? state['trees'] ?? <String, Object?>{},
+    });
+  }
+
+  Map<String, Object?> readState() {
+    if (!_stateFile.existsSync()) return <String, Object?>{};
+    try {
+      Map<String, Object?> state = projectReadJson(_stateFile);
+      return state['schema'] == 1 ? state : <String, Object?>{};
+    } on FormatException {
+      return <String, Object?>{};
+    } on FileSystemException {
+      return <String, Object?>{};
+    }
+  }
+}
+
+/// The commit checked out in [source] when it is the top of a Git
+/// repository; null otherwise. Only reads the repository.
+Future<String?> projectGitHead(String source) async {
+  ProjectToolResult? result = await runProjectTool(
+    'git',
+    <String>['rev-parse', '--show-toplevel', 'HEAD'],
+    workingDirectory: source,
+    environment: _gitEnvironment(),
+    timeout: const Duration(seconds: 30),
+  );
+  if (result == null || result.exitCode != 0) return null;
+  List<String> lines = result.output.trim().split('\n');
+  if (lines.length != 2) return null;
+  try {
+    if (Directory(lines.first.trim()).resolveSymbolicLinksSync() !=
+        Directory(source).resolveSymbolicLinksSync()) {
+      return null;
+    }
+  } on FileSystemException {
+    return null;
+  }
+  String head = lines.last.trim();
+  return RegExp(r'^[0-9a-f]{40,64}$').hasMatch(head) ? head : null;
+}
+
+Future<void> _git(List<String> arguments, String directory) async {
+  ProjectToolResult? result = await runProjectTool(
+    'git',
+    arguments,
+    workingDirectory: directory,
+    environment: _gitEnvironment(),
+    timeout: const Duration(minutes: 5),
+  );
+  if (result == null || result.exitCode != 0) {
+    throw ProcessException(
+      'git',
+      arguments,
+      result?.output.trim() ?? 'git is not installed',
+      result?.exitCode ?? -1,
+    );
+  }
+}
+
+/// Inherited Git variables could point commands at another repository.
+Map<String, String> _gitEnvironment() =>
+    <String, String>{...Platform.environment}..removeWhere(
+      (String key, String _) => <String>{
+        'GIT_CONFIG_COUNT',
+        'GIT_DIR',
+        'GIT_WORK_TREE',
+        'GIT_INDEX_FILE',
+        'GIT_OBJECT_DIRECTORY',
+        'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+      }.contains(key),
+    );
+
+class _WorkspaceUsage {
+  _WorkspaceUsage(this.key, this.directory, this.builtAt, this.size);
+  final String key;
+  final Directory directory;
+  final DateTime builtAt;
+  final int size;
+}
+
+/// Evicts least recently built workspaces outside [inUse] until they fit in
+/// [capBytes] and the disk keeps [floorBytes] free. Returns evicted keys.
+Future<List<String>> evictProjectWorkspaces(
+  ProjectStore store, {
+  required int capBytes,
+  required int floorBytes,
+  Set<String> inUse = const <String>{},
+  Future<int?> Function(String path) freeBytes = projectFreeBytes,
+}) async {
+  Directory root = store.workspacesDirectory;
+  if (!root.existsSync()) return <String>[];
+  List<_WorkspaceUsage> usage = <_WorkspaceUsage>[];
+  for (Directory project in root.listSync().whereType<Directory>()) {
+    for (Directory target in project.listSync().whereType<Directory>()) {
+      ProjectWorkspace workspace = ProjectWorkspace(
+        store,
+        p.basename(project.path),
+        p.basename(target.path),
+      );
+      Map<String, Object?> state = workspace.readState();
+      Object? built = state['builtAt'];
+      Object? size = state['sizeBytes'];
+      usage.add(
+        _WorkspaceUsage(
+          '${workspace.project}/${workspace.target}',
+          target,
+          (built is String ? DateTime.tryParse(built) : null) ??
+              DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+          size is int ? size : await projectDiskUsage(target.path),
+        ),
+      );
+    }
+  }
+  usage.sort(
+    (_WorkspaceUsage a, _WorkspaceUsage b) => a.builtAt.compareTo(b.builtAt),
+  );
+  int total = usage.fold(0, (int sum, _WorkspaceUsage item) => sum + item.size);
+  int? free = await freeBytes(root.path);
+  List<String> evicted = <String>[];
+  for (_WorkspaceUsage item in usage) {
+    if (total <= capBytes && (free == null || free >= floorBytes)) break;
+    if (inUse.contains(item.key)) continue;
+    store.discard(item.directory);
+    total -= item.size;
+    if (free != null) free += item.size;
+    evicted.add(item.key);
+  }
+  return evicted;
+}
+
+/// Bytes used under [path]; `du` keeps large build trees off the event loop.
+Future<int> projectDiskUsage(String path) async {
+  if (!Platform.isWindows) {
+    ProjectToolResult? result = await runProjectTool('du', <String>[
+      '-sk',
+      path,
+    ], timeout: const Duration(minutes: 2));
+    int? kib = result == null || result.exitCode != 0
+        ? null
+        : int.tryParse(result.output.trim().split(RegExp(r'\s+')).first);
+    if (kib != null) return kib * 1024;
+  }
+  int total = 0;
+  if (!Directory(path).existsSync()) return 0;
+  await for (FileSystemEntity entry in Directory(
+    path,
+  ).list(recursive: true, followLinks: false)) {
+    if (entry is File) total += entry.lengthSync();
+  }
+  return total;
+}
+
+/// Free bytes on the volume holding [path], or null where `df` is missing.
+Future<int?> projectFreeBytes(String path) async {
+  if (Platform.isWindows) return null;
+  ProjectToolResult? result = await runProjectTool('df', <String>['-Pk', path]);
+  if (result == null || result.exitCode != 0) return null;
+  List<String> lines = result.output.trim().split('\n');
+  if (lines.length < 2) return null;
+  List<String> columns = lines.last.trim().split(RegExp(r'\s+'));
+  int? kib = columns.length >= 4 ? int.tryParse(columns[3]) : null;
+  return kib == null ? null : kib * 1024;
+}

@@ -215,14 +215,15 @@ MonitorFrame buildMonitorFrame({
     );
   }
 
+  // A seven-day history is tens of thousands of samples per server, and
+  // every panel below reads only the window: cut it once, up front.
+  snapshot = snapshot.windowed(now.subtract(range));
   final int total = snapshot.instances.length;
   final bool hasInstances = total > 0;
   final Set<String> checked = snapshot.instances
       .where(checkedInstances.contains)
       .toSet();
-  final bool remoteDisconnected =
-      snapshot.view == MonitorView.remote &&
-      snapshot.consumerName == 'remote:not connected';
+  final bool remoteDisconnected = snapshot.unavailable;
   final int selected = selectedIndex < 0
       ? 0
       : (selectedIndex >= total ? total - 1 : selectedIndex);
@@ -455,6 +456,7 @@ MonitorFrame buildMonitorFrame({
       topRow: bodyTop,
       theme: theme,
       remoteDisconnected: remoteDisconnected,
+      disconnectReason: snapshot.captureError,
       hoveredId: hoveredId,
       pressedId: pressedId,
     );
@@ -500,7 +502,7 @@ MonitorFrame buildMonitorFrame({
           theme.faint,
         )
       : theme.paint(
-          Ansi.clipVisible('✔ $notice', hintsWidth),
+          Ansi.clipVisible('✔ ${monitorPlainText(notice)}', hintsWidth),
           '${theme.bold}${theme.ok}',
         );
   if (buttonLabel != null) {
@@ -714,7 +716,7 @@ List<String> _headerPanel({
       '${local.minute.toString().padLeft(2, '0')}';
 
   final String facts = snapshot.captureError != null
-      ? 'METRICS ${snapshot.lastSuccessfulCapture == null ? 'UNAVAILABLE' : 'STALE'} · retrying automatically · ${snapshot.captureError}'
+      ? 'METRICS ${snapshot.lastSuccessfulCapture == null ? 'UNAVAILABLE' : 'STALE'} · retrying automatically · ${monitorPlainText(snapshot.captureError!)}'
       : 'VIEW ${snapshot.view.name.toUpperCase()} · '
             '${snapshot.groupedLocal ? 'ALL PROFILES' : 'ACTIVE ${snapshot.activeInstance == null ? 'none' : snapshot.displayNameFor(snapshot.activeInstance!)}'} · '
             'RANGE ${rangeLabel(range)} · '
@@ -740,7 +742,7 @@ List<String> _headerPanel({
   );
   final int providerBudget = badgeBudget - fixedBadgeWidth;
   final String provider = Ansi.clipVisible(
-    snapshot.groupedLocal ? 'Local' : snapshot.consumerName,
+    snapshot.groupedLocal ? 'Local' : monitorPlainText(snapshot.consumerName),
     providerBudget < 0 ? 0 : providerBudget,
   );
   final String badgePrefix =

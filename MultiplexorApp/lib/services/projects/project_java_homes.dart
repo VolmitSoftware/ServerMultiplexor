@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import 'project_files.dart';
+import 'project_process.dart';
 
 const int _gradleMinimumJava = 17;
 
@@ -22,6 +23,18 @@ class ProjectJavaHomes {
     ...environment,
     if (_launcher != null) 'JAVA_HOME': _launcher,
   };
+
+  bool hasJava(int major) => environment.containsKey('JAVA_HOME_$major');
+
+  /// [gradleEnvironment] with the launcher set to the Java a target declares,
+  /// when it is installed and new enough to run Gradle.
+  Map<String, String> gradleEnvironmentFor(int major) {
+    String? home = environment['JAVA_HOME_$major'];
+    return <String, String>{
+      ...gradleEnvironment,
+      if (home != null && major >= _gradleMinimumJava) 'JAVA_HOME': home,
+    };
+  }
 
   /// Gradle ignores JAVA_HOME_* variables unless they are named explicitly.
   List<String> get gradleArguments => environment.isEmpty
@@ -57,19 +70,12 @@ class ProjectJavaHomes {
   }
 
   static Future<bool> _pathJavaWorks() async {
-    try {
-      ProcessResult result = await Process.run('java', <String>[
-        '-version',
-      ]).timeout(const Duration(seconds: 15));
-      int? major = projectJavaVersionMajor('${result.stderr}${result.stdout}');
-      return result.exitCode == 0 &&
-          major != null &&
-          major >= _gradleMinimumJava;
-    } on ProcessException {
-      return false;
-    } on TimeoutException {
-      return false;
-    }
+    ProjectToolResult? result = await runProjectTool('java', <String>[
+      '-version',
+    ]);
+    if (result == null || result.exitCode != 0) return false;
+    int? major = projectJavaVersionMajor(result.output);
+    return major != null && major >= _gradleMinimumJava;
   }
 
   static Future<ProjectJavaHomes> capture({

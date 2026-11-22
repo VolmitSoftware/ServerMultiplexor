@@ -38,6 +38,7 @@ class TermEvent {
     this.row = 0,
     this.col = 0,
     this.button = 0,
+    this.alt = false,
   });
 
   final TermEventKind kind;
@@ -54,14 +55,27 @@ class TermEvent {
   /// Raw button code for mouse events (0 left, 1 middle, 2 right).
   final int button;
 
+  /// Alt (Option, Meta) was held. Alt+Left and Alt+Right are word moves.
+  final bool alt;
+
+  TermEvent _withAlt() => TermEvent(
+    kind,
+    char: char,
+    row: row,
+    col: col,
+    button: button,
+    alt: true,
+  );
+
   @override
   String toString() =>
       'TermEvent(${kind.name}'
+      '${alt ? ', alt' : ''}'
       '${char.isEmpty ? '' : ', char=$char'}'
       '${row == 0 && col == 0 ? '' : ', row=$row, col=$col'})';
 }
 
-enum _ParseState { ground, escape, csi, ss3, utf8, x10Mouse }
+enum _ParseState { ground, escape, escapeEscape, csi, ss3, utf8, x10Mouse }
 
 class TermEventParser {
   _ParseState _state = _ParseState.ground;
@@ -69,6 +83,9 @@ class TermEventParser {
   final List<int> _utf8Bytes = <int>[];
   final List<int> _x10Bytes = <int>[];
   int _utf8Expected = 0;
+
+  /// An ESC prefix marked the sequence in progress as an Alt chord.
+  bool _alt = false;
 
   bool get hasPartial => _state != _ParseState.ground;
 
@@ -79,11 +96,13 @@ class TermEventParser {
         return _ground(byte);
       case _ParseState.escape:
         return _afterEscape(byte);
+      case _ParseState.escapeEscape:
+        return _afterEscapeEscape(byte);
       case _ParseState.csi:
         return _inCsi(byte);
       case _ParseState.ss3:
         _state = _ParseState.ground;
-        return <TermEvent>[_ss3Key(byte)];
+        return <TermEvent>[_finish(_ss3Key(byte))];
       case _ParseState.utf8:
         return _inUtf8(byte);
       case _ParseState.x10Mouse:
@@ -99,7 +118,8 @@ class TermEventParser {
     _utf8Bytes.clear();
     _x10Bytes.clear();
     _utf8Expected = 0;
-    if (state == _ParseState.escape) {
+    _alt = false;
+    if (state == _ParseState.escape || state == _ParseState.escapeEscape) {
       return const TermEvent(TermEventKind.escape);
     }
     if (state == _ParseState.ground) {
@@ -156,12 +176,55 @@ class TermEventParser {
       return const <TermEvent>[];
     }
     if (byte == 0x1B) {
-      // ESC ESC: report one escape, stay armed for the second.
+      // iTerm2 "Esc+" prefixes Alt chords on keys that already start with
+      // ESC, so the second ESC may open a sequence of its own.
+      _state = _ParseState.escapeEscape;
+      return const <TermEvent>[];
+    }
+    _state = _ParseState.ground;
+    final TermEvent? chord = _altChord(byte);
+    if (chord != null) {
+      return <TermEvent>[chord];
+    }
+    return <TermEvent>[const TermEvent(TermEventKind.escape), ..._ground(byte)];
+  }
+
+  List<TermEvent> _afterEscapeEscape(int byte) {
+    if (byte == 0x5B || byte == 0x4F) {
+      _alt = true;
+      return _afterEscape(byte);
+    }
+    if (byte == 0x1B) {
       return const <TermEvent>[TermEvent(TermEventKind.escape)];
     }
-    // Alt+key chords are not used; treat as a bare escape followed by the key.
-    _state = _ParseState.ground;
-    return <TermEvent>[const TermEvent(TermEventKind.escape), ..._ground(byte)];
+    // A real Escape press; the second ESC pairs with [byte] on its own.
+    _state = _ParseState.escape;
+    return <TermEvent>[
+      const TermEvent(TermEventKind.escape),
+      ..._afterEscape(byte),
+    ];
+  }
+
+  /// The Alt (Option as Meta) word keys terminals send as ESC then [byte],
+  /// or null. Any other byte after ESC is an Escape press typed ahead of that
+  /// key, so both must reach the screen.
+  static TermEvent? _altChord(int byte) {
+    switch (byte) {
+      case 0x62: // b
+        return const TermEvent(TermEventKind.arrowLeft, alt: true);
+      case 0x66: // f
+        return const TermEvent(TermEventKind.arrowRight, alt: true);
+      case 0x7F:
+      case 0x08:
+        return const TermEvent(TermEventKind.backspace, alt: true);
+    }
+    return null;
+  }
+
+  TermEvent _finish(TermEvent event) {
+    final bool alt = _alt;
+    _alt = false;
+    return alt ? event._withAlt() : event;
   }
 
   List<TermEvent> _inCsi(int byte) {
@@ -170,18 +233,20 @@ class TermEventParser {
       // offset-encoded payload bytes (button, column, row) follow.
       _state = _ParseState.x10Mouse;
       _x10Bytes.clear();
+      _alt = false;
       return const <TermEvent>[];
     }
     if (byte >= 0x40 && byte <= 0x7E) {
       _state = _ParseState.ground;
       final String params = String.fromCharCodes(_csiBytes);
       _csiBytes.clear();
-      return <TermEvent>[_csiEvent(params, byte)];
+      return <TermEvent>[_finish(_csiEvent(params, byte))];
     }
     _csiBytes.add(byte);
     if (_csiBytes.length > 32) {
       _state = _ParseState.ground;
       _csiBytes.clear();
+      _alt = false;
       return const <TermEvent>[TermEvent(TermEventKind.unknown)];
     }
     return const <TermEvent>[];
@@ -261,6 +326,21 @@ class TermEventParser {
       return const TermEvent(TermEventKind.unknown);
     }
 
+    final TermEvent key = _csiKey(params, terminator);
+    return _hasAltModifier(params) ? key._withAlt() : key;
+  }
+
+  /// xterm reports modifiers as a second parameter, `1 + bits` with Alt as
+  /// bit 2 and Meta as bit 8: `ESC [1;3D` is Alt+Left.
+  bool _hasAltModifier(String params) {
+    if (!params.contains(';')) {
+      return false;
+    }
+    final List<int> values = _intParams(params);
+    return values.length >= 2 && values[1] > 1 && ((values[1] - 1) & 0x0A) != 0;
+  }
+
+  TermEvent _csiKey(String params, String terminator) {
     switch (terminator) {
       case 'A':
         return const TermEvent(TermEventKind.arrowUp);
@@ -309,13 +389,13 @@ class TermEventParser {
     return <TermEvent>[_x10Event(cb, col, row)];
   }
 
-  TermEvent _x10Event(int cb, int col, int row) {
-    if (cb >= 64 && cb < 96) {
-      return TermEvent(
-        cb == 64 ? TermEventKind.wheelUp : TermEventKind.wheelDown,
-        row: row,
-        col: col,
-      );
+  TermEvent _x10Event(int raw, int col, int row) {
+    final int cb = raw & ~_mouseModifierBits;
+    if (cb < 0 || cb >= 128) {
+      return const TermEvent(TermEventKind.unknown);
+    }
+    if ((cb & 64) != 0) {
+      return _wheel(cb, row, col);
     }
     if ((cb & 32) != 0) {
       // Motion/drag tracking; menus do not use it.
@@ -338,19 +418,19 @@ class TermEventParser {
     if (values.length < 3) {
       return const TermEvent(TermEventKind.unknown);
     }
-    final int code = values[0];
+    final int code = values[0] & ~_mouseModifierBits;
     final int col = values[1];
     final int row = values[2];
 
-    if (code >= 64 && code < 96) {
+    if (code < 0 || code >= 128) {
+      // Buttons 8 and up: back, forward, and other extras.
+      return const TermEvent(TermEventKind.unknown);
+    }
+    if ((code & 64) != 0) {
       if (!pressed) {
         return const TermEvent(TermEventKind.unknown);
       }
-      return TermEvent(
-        code == 64 ? TermEventKind.wheelUp : TermEventKind.wheelDown,
-        row: row,
-        col: col,
-      );
+      return _wheel(code, row, col);
     }
     if ((code & 32) != 0) {
       // Any-motion tracking (?1003): plain motion or a drag (button held).
@@ -364,6 +444,20 @@ class TermEventParser {
       col: col,
       button: code & 0x03,
     );
+  }
+
+  /// Shift, Meta, and Ctrl bits of a mouse button code.
+  static const int _mouseModifierBits = 0x1C;
+
+  /// Vertical wheel only: codes 66 and 67 are horizontal scrolling.
+  TermEvent _wheel(int code, int row, int col) {
+    switch (code & 0x03) {
+      case 0:
+        return TermEvent(TermEventKind.wheelUp, row: row, col: col);
+      case 1:
+        return TermEvent(TermEventKind.wheelDown, row: row, col: col);
+    }
+    return const TermEvent(TermEventKind.unknown);
   }
 
   List<int> _intParams(String params) {

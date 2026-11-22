@@ -356,19 +356,19 @@ extension _NativeSwarmCommands on NativeCommandService {
     if (Platform.isWindows) {
       return _instanceSendRconCommand(profile, instance, command);
     }
-    final String session = _tmuxSessionName(profile, instance);
+    final String target = _tmuxTarget(_tmuxSessionName(profile, instance));
     if ((await _runProcess('tmux', <String>[
           'send-keys',
           '-l',
           '-t',
-          session,
+          target,
           command,
         ])).exitCode ==
         0) {
       return (await _runProcess('tmux', <String>[
             'send-keys',
             '-t',
-            session,
+            target,
             'Enter',
           ])).exitCode ==
           0;

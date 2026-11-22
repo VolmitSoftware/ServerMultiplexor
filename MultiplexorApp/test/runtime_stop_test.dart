@@ -8,6 +8,12 @@ void main() {
     expect(runtimeStopTimeout, const Duration(seconds: 5));
   });
 
+  test('local stops wait a minute, or ten minutes without forcing', () {
+    expect(localRuntimeStopTimeout, const Duration(seconds: 60));
+    expect(localRuntimeGracefulStopTimeout, const Duration(minutes: 10));
+    expect(localRuntimeStopNotice, const Duration(seconds: 5));
+  });
+
   test('clean shutdown returns without forcing', () async {
     final List<String> calls = <String>[];
     final bool graceful = await stopRuntime(
@@ -74,5 +80,42 @@ void main() {
       ),
       throwsStateError,
     );
+  });
+
+  test('a forced stop asks with SIGTERM before it kills', () async {
+    final List<String> calls = <String>[];
+    bool alive = true;
+    final bool saved = await terminateBeforeKill(
+      terminate: () {
+        calls.add('term');
+        alive = false;
+      },
+      exited: () async => !alive,
+      kill: () async => calls.add('kill'),
+      pollInterval: const Duration(milliseconds: 5),
+    );
+
+    expect(saved, isTrue);
+    expect(calls, <String>['term']);
+  });
+
+  test('a server ignoring SIGTERM is killed after the grace period', () async {
+    final List<String> calls = <String>[];
+    final Stopwatch elapsed = Stopwatch()..start();
+    final bool saved = await terminateBeforeKill(
+      terminate: () => calls.add('term'),
+      exited: () async => false,
+      kill: () async => calls.add('kill'),
+      grace: const Duration(milliseconds: 30),
+      pollInterval: const Duration(milliseconds: 5),
+    );
+
+    expect(saved, isFalse);
+    expect(calls, <String>['term', 'kill']);
+    expect(elapsed.elapsedMilliseconds, greaterThanOrEqualTo(30));
+  });
+
+  test('servers get fifteen seconds to save after SIGTERM', () {
+    expect(localRuntimeTermGrace, const Duration(seconds: 15));
   });
 }

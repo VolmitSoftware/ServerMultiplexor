@@ -6,8 +6,12 @@ import 'package:multiplexor/services/projects/project_deployment.dart';
 import 'package:multiplexor/services/projects/project_model.dart';
 import 'package:multiplexor/services/projects/project_store.dart';
 import 'package:multiplexor/services/projects/project_worker.dart';
+import 'package:multiplexor/services/projects/project_workspace.dart';
+import 'package:multiplexor/services/pterodactyl/pterodactyl_errors.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
+
+import '../support/fake_project_remote.dart';
 
 void main() {
   late Directory fixture;
@@ -185,12 +189,17 @@ printf '> Task :assemble\\n'
         File(p.join(app.directory, 'build/result.jar')).existsSync(),
         isFalse,
       );
-      expect(
-        File(
-          p.join(store.runWork('parallel').path, 'snapshot/app/untracked.txt'),
-        ).readAsStringSync(),
-        'new source',
-      );
+      for (String target in <String>['one', 'two']) {
+        expect(
+          File(
+            p.join(
+              ProjectWorkspace(store, 'app', target).tree,
+              'app/untracked.txt',
+            ),
+          ).readAsStringSync(),
+          'new source',
+        );
+      }
       List<String> paths = jobs
           .map(
             (Map<String, Object?> job) =>
@@ -243,12 +252,9 @@ printf '> Task :assemble\\n'
       ]);
       expect(await ProjectWorker(store, first).execute(), 0);
       Map<String, Object?> stamps(String runId, BuildProject project) {
-        String sandbox = p.join(
-          store.runWork(runId).resolveSymbolicLinksSync(),
-          'sandboxes',
-          project.id,
-          'one',
-        );
+        String sandbox = Directory(
+          ProjectWorkspace(store, project.id, 'one').tree,
+        ).resolveSymbolicLinksSync();
         String line =
             File(
               p.join(store.runWork(runId).path, 'logs', project.id, 'one.log'),
@@ -369,7 +375,7 @@ printf '> Task :assemble\\n'
     );
     expect(
       p.isWithin(
-        store.runWork('second').path,
+        store.artifactDirectory('app', 'one').path,
         secondArtifact['file'] as String,
       ),
       isTrue,
@@ -406,7 +412,7 @@ printf '> Task :assemble\\n'
   }, skip: Platform.isWindows);
 
   test(
-    'fresh and reused builds deliver to exports and dropins while instances stay manual',
+    'fresh and reused builds deliver to exports, dropins and stopped instances',
     () async {
       BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
       ProjectDeployment deployment = ProjectDeployment(store);
@@ -432,6 +438,7 @@ printf '> Task :assemble\\n'
       Map<Directory, String> outputs = <Directory, String>{
         export: 'result.jar',
         Directory(dropins['path'] as String): 'app.jar',
+        Directory(p.join(instance.path, 'plugins')): 'result.jar',
       };
       for (String id in <String>['delivery-first', 'delivery-reused']) {
         Map<String, Object?> state = run(
@@ -452,7 +459,7 @@ printf '> Task :assemble\\n'
             (job['deliveries'] as List<Object?>).map(projectObject).toList();
         expect(
           deliveries.map((Map<String, Object?> item) => item['destination']),
-          unorderedEquals(<String>['export', 'shared']),
+          unorderedEquals(<String>['export', 'server', 'shared']),
         );
         expect(
           deliveries.map((Map<String, Object?> item) => item['status']),
@@ -474,10 +481,6 @@ printf '> Task :assemble\\n'
           );
           jar.deleteSync();
         }
-        expect(
-          Directory(p.join(instance.path, 'plugins')).existsSync(),
-          isFalse,
-        );
       }
     },
     skip: Platform.isWindows,
@@ -530,7 +533,7 @@ printf '> Task :assemble\\n'
   );
 
   test(
-    'delivery failure preserves built artifacts and continues destinations and dependencies',
+    'delivery failure warns, keeps the run successful and continues destinations',
     () async {
       BuildProject app = project('app', <Map<String, Object?>>[
         target('one', artifactPath: 'build/one.jar'),
@@ -557,8 +560,10 @@ printf '> Task :assemble\\n'
         <BuildProject>[app],
         <String>['app:two'],
       );
-      expect(await ProjectWorker(store, state).execute(), 1);
-      expect(state['status'], 'failed');
+      expect(await ProjectWorker(store, state).execute(), 0);
+      expect(state['status'], 'succeeded');
+      expect(state['error'], isNull);
+      expect(state['warning'], contains('Delivery failed for app:one'));
       List<Map<String, Object?>> jobs = (state['jobs'] as List<Object?>)
           .map(projectObject)
           .toList();
@@ -582,6 +587,8 @@ printf '> Task :assemble\\n'
       );
       expect(failed['status'], 'failed');
       expect(failed['error'], contains('unmanaged'));
+      expect(jobs.first['deliveryWarning'], contains('a-blocked'));
+      expect(jobs.first['deliveryStatus'], 'failed');
       expect(
         deliveries.singleWhere(
           (Map<String, Object?> item) => item['destination'] == 'z-export',
@@ -597,6 +604,88 @@ printf '> Task :assemble\\n'
           'captured input',
         );
       }
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
+    'destinations with auto delivery off wait for a manual delivery',
+    () async {
+      BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
+      Directory manual = Directory(p.join(fixture.path, 'manual'));
+      Directory export = Directory(p.join(fixture.path, 'export'));
+      ProjectDeployment deployment = ProjectDeployment(store);
+      await deployment.configure('manual', path: manual.path, auto: false);
+      await deployment.configure('export', path: export.path);
+      Map<String, Object?> state = run(
+        'delivery-auto',
+        <BuildProject>[app],
+        <String>['app:one'],
+      );
+      expect(await ProjectWorker(store, state).execute(), 0);
+      Map<String, Object?> job = projectObject(
+        (state['jobs'] as List<Object?>).single,
+      );
+      expect(
+        (job['deliveries'] as List<Object?>).map(
+          (Object? item) => projectObject(item)['destination'],
+        ),
+        <String>['export'],
+      );
+      expect(manual.existsSync(), isFalse);
+      expect(
+        File(p.join(export.path, 'result.jar')).readAsStringSync(),
+        'captured input',
+      );
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
+    'remote destinations upload after builds and failures only warn',
+    () async {
+      BuildProject app = project('app', <Map<String, Object?>>[
+        target('one', minecraftVersions: <String>['26.1-26.3']),
+      ]);
+      FakeProjectRemote remote = FakeProjectRemote();
+      await ProjectDeployment(store, remote: remote).configure(
+        'panel',
+        remoteServer: 'Survival',
+        platform: 'plugin',
+        minecraft: '26.3',
+      );
+      Map<String, Object?> state = run(
+        'delivery-remote',
+        <BuildProject>[app],
+        <String>['app:one'],
+      );
+      expect(await ProjectWorker(store, state, remote: remote).execute(), 0);
+      FakeUpload upload = remote.uploads.single;
+      expect(upload.server, 'a1b2c3d4');
+      expect(upload.directory, '/plugins');
+      expect(upload.jars.single.readAsStringSync(), 'captured input');
+      Map<String, Object?> job = projectObject(
+        (state['jobs'] as List<Object?>).single,
+      );
+      expect(
+        projectObject((job['deliveries'] as List<Object?>).single)['status'],
+        'succeeded',
+      );
+      remote.failure = const PterodactylNotConnectedException('No key.');
+      Map<String, Object?> again = run(
+        'delivery-remote-failed',
+        <BuildProject>[app],
+        <String>['app:one'],
+        changed: true,
+      );
+      expect(await ProjectWorker(store, again, remote: remote).execute(), 0);
+      expect(again['status'], 'succeeded');
+      expect(
+        projectObject(
+          (again['jobs'] as List<Object?>).single,
+        )['deliveryWarning'],
+        'Delivery to panel failed: Upload to Survival failed: no API key saved',
+      );
     },
     skip: Platform.isWindows,
   );
@@ -674,7 +763,8 @@ printf '> Task :assemble\\n'
         <BuildProject>[app],
         <String>['app:one', 'app:two'],
       );
-      expect(await ProjectWorker(store, ambiguous).execute(), 1);
+      expect(await ProjectWorker(store, ambiguous).execute(), 0);
+      expect(ambiguous['status'], 'succeeded');
       expect(shared.listSync(), isEmpty);
       for (Map<String, Object?> job in (ambiguous['jobs'] as List<Object?>).map(
         projectObject,
@@ -719,99 +809,107 @@ printf '> Task :assemble\\n'
     skip: Platform.isWindows,
   );
 
-  test(
-    'auxiliary inputs are isolated, invalidate reuse, and remain frozen on retry',
-    () async {
-      BuildProject app = project(
-        'app',
-        <Map<String, Object?>>[target('one')],
-        inputs: <String>['docs/app'],
-      );
-      File docs = File(p.join(fixture.path, 'sources/docs/app/reference.txt'));
-      docs.parent.createSync(recursive: true);
-      docs.writeAsStringSync('first documentation');
-      File unrelated = File(
-        p.join(fixture.path, 'sources/docs/other/reference.txt'),
-      );
-      unrelated.parent.createSync(recursive: true);
-      unrelated.writeAsStringSync('not an input');
-      File wrapper = File(p.join(app.directory, 'gradlew'));
-      wrapper.writeAsStringSync(
-        '\ncat ../docs/app/reference.txt > build/result.jar\nprintf \'docs=%s\\n\' "\$(ls ../docs)"\n',
-        mode: FileMode.append,
-      );
-      Map<String, Object?> first = run(
-        'inputs-first',
-        <BuildProject>[app],
-        <String>['app:one'],
-      );
-      expect(await ProjectWorker(store, first).execute(), 0);
-      Map<String, Object?> captured = projectObject(
-        (first['jobs'] as List<Object?>).single,
-      );
-      expect(
-        File(
-          projectObject((captured['artifacts'] as List<Object?>).single)['file']
-              as String,
-        ).readAsStringSync(),
-        'first documentation',
-      );
-      expect(
-        File(captured['logPath'] as String).readAsStringSync(),
-        contains('docs=app\n'),
-      );
-      docs.writeAsStringSync('edited documentation');
-      Map<String, Object?> second = run(
-        'inputs-second',
-        <BuildProject>[app],
-        <String>['app:one'],
-        changed: true,
-      );
-      expect(await ProjectWorker(store, second).execute(), 0);
-      Map<String, Object?> secondJob = projectObject(
-        (second['jobs'] as List<Object?>).single,
-      );
-      expect(secondJob['reusedFrom'], isNull);
-      expect(
-        File(
-          projectObject(
-                (secondJob['artifacts'] as List<Object?>).single,
-              )['file']
-              as String,
-        ).readAsStringSync(),
-        'edited documentation',
-      );
-      Map<String, Object?> firstJob = projectObject(
-        (first['jobs'] as List<Object?>).single,
-      );
+  test('later targets build the sources captured when the run began', () async {
+    BuildProject app = project(
+      'app',
+      <Map<String, Object?>>[
+        target('edit', command: 'mutate'),
+        target('later', dependencies: <String>['app:edit']),
+      ],
+      inputs: <String>['docs/app'],
+    );
+    File input = File(p.join(app.directory, 'input.txt'));
+    File docs = File(p.join(fixture.path, 'sources/docs/app/reference.txt'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync(' and docs');
+    File(p.join(app.directory, 'gradlew')).writeAsStringSync(
+      '\ncat ../docs/app/reference.txt >> build/result.jar\n'
+      'if [ "\$1" = "mutate" ]; then\n'
+      '  printf edited > "${input.path}"\n'
+      '  printf edited > "${docs.path}"\n'
+      'fi\n',
+      mode: FileMode.append,
+    );
+    Map<String, Object?> state = run(
+      'snapshot-run',
+      <BuildProject>[app],
+      <String>['app:later'],
+    );
+    expect(await ProjectWorker(store, state).execute(), 0);
+    expect(input.readAsStringSync(), 'edited');
+    Map<String, Object?> later = (state['jobs'] as List<Object?>)
+        .map(projectObject)
+        .singleWhere((Map<String, Object?> job) => job['key'] == 'app:later');
+    expect(
       File(
-        projectObject((firstJob['artifacts'] as List<Object?>).single)['file']
+        projectObject((later['artifacts'] as List<Object?>).single)['file']
             as String,
-      ).writeAsStringSync('invalid artifact');
-      Map<String, Object?> retry = run(
-        'inputs-retry',
-        <BuildProject>[app],
-        <String>['app:one'],
-      );
-      retry['retryOf'] = 'inputs-first';
-      retry['sourceHashes'] = first['sourceHashes'];
-      retry['inputHashes'] = first['inputHashes'];
-      expect(await ProjectWorker(store, retry).execute(), 0);
-      Map<String, Object?> retryJob = projectObject(
-        (retry['jobs'] as List<Object?>).single,
-      );
-      expect(retryJob['reusedFrom'], isNull);
-      expect(
-        File(
-          projectObject((retryJob['artifacts'] as List<Object?>).single)['file']
-              as String,
-        ).readAsStringSync(),
-        'first documentation',
-      );
-      expect(retry['inputHashes'], first['inputHashes']);
-    },
-    skip: Platform.isWindows,
-  );
+      ).readAsStringSync(),
+      'captured input and docs',
+    );
+    expect(store.runSnapshots('snapshot-run').existsSync(), isFalse);
+  }, skip: Platform.isWindows);
+
+  test('auxiliary inputs are isolated and invalidate reuse', () async {
+    BuildProject app = project(
+      'app',
+      <Map<String, Object?>>[target('one')],
+      inputs: <String>['docs/app'],
+    );
+    File docs = File(p.join(fixture.path, 'sources/docs/app/reference.txt'));
+    docs.parent.createSync(recursive: true);
+    docs.writeAsStringSync('first documentation');
+    File unrelated = File(
+      p.join(fixture.path, 'sources/docs/other/reference.txt'),
+    );
+    unrelated.parent.createSync(recursive: true);
+    unrelated.writeAsStringSync('not an input');
+    File wrapper = File(p.join(app.directory, 'gradlew'));
+    wrapper.writeAsStringSync(
+      '\ncat ../docs/app/reference.txt > build/result.jar\nprintf \'docs=%s\\n\' "\$(ls ../docs)"\n',
+      mode: FileMode.append,
+    );
+    Map<String, Object?> first = run(
+      'inputs-first',
+      <BuildProject>[app],
+      <String>['app:one'],
+    );
+    expect(await ProjectWorker(store, first).execute(), 0);
+    Map<String, Object?> captured = projectObject(
+      (first['jobs'] as List<Object?>).single,
+    );
+    expect(
+      File(
+        projectObject((captured['artifacts'] as List<Object?>).single)['file']
+            as String,
+      ).readAsStringSync(),
+      'first documentation',
+    );
+    expect(
+      File(captured['logPath'] as String).readAsStringSync(),
+      contains('docs=app\n'),
+    );
+    docs.writeAsStringSync('edited documentation');
+    Map<String, Object?> second = run(
+      'inputs-second',
+      <BuildProject>[app],
+      <String>['app:one'],
+      changed: true,
+    );
+    expect(await ProjectWorker(store, second).execute(), 0);
+    Map<String, Object?> secondJob = projectObject(
+      (second['jobs'] as List<Object?>).single,
+    );
+    expect(secondJob['reusedFrom'], isNull);
+    expect(
+      File(
+        projectObject((secondJob['artifacts'] as List<Object?>).single)['file']
+            as String,
+      ).readAsStringSync(),
+      'edited documentation',
+    );
+    expect(second['inputHashes'], isNot(first['inputHashes']));
+  }, skip: Platform.isWindows);
 
   test(
     'file inputs preserve exact content outside project source filters',
@@ -963,7 +1061,7 @@ printf 'property-arguments=%s\n' "$property_arguments"
   );
 
   test(
-    'packaging participates in reuse and cache settings reach the shared Gradle home',
+    'packaging participates in reuse and builds inherit the user Gradle home',
     () async {
       BuildProject app = project('app', <Map<String, Object?>>[
         target('one'),
@@ -986,32 +1084,22 @@ done
       List<Map<String, Object?>> jobs = (first['jobs'] as List<Object?>)
           .map(projectObject)
           .toList();
-      List<String> environments = <String>[];
       for (Map<String, Object?> job in jobs) {
         String log = File(job['logPath'] as String).readAsStringSync();
         expect(log, contains('--build-cache'));
         expect(log, contains('-PcompactRelease=true'));
-        expect(log, contains('settings.buildCache'));
-        environments.add(
-          log
-              .split('\n')
-              .singleWhere((String line) => line.startsWith('cache=')),
+        expect(log, contains('maxParallelForks'));
+        expect(log, isNot(contains('settings.buildCache')));
+        expect(
+          log,
+          contains(
+            'cache= home=${Platform.environment['GRADLE_USER_HOME'] ?? ''}\n',
+          ),
         );
       }
       expect(
-        environments.map((String line) => line.split(' home=').first).toSet(),
-        hasLength(1),
-      );
-      String home = p.join(store.workDirectory.path, 'gradle-home');
-      expect(
-        environments.map((String line) => line.split(' home=').last).toSet(),
-        <String>{home},
-      );
-      expect(
-        File(
-          p.join(home, 'init.d', 'multiplexor-cache-retention.gradle'),
-        ).existsSync(),
-        isTrue,
+        Directory(p.join(store.workDirectory.path, 'gradle-home')).existsSync(),
+        isFalse,
       );
       Map<String, Object?> local = run(
         'pack-local',
@@ -1033,37 +1121,203 @@ done
     skip: Platform.isWindows,
   );
 
-  test('without the build cache a finished run keeps only its logs', () async {
-    BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
-    File(p.join(app.directory, 'gradlew')).writeAsStringSync(r'''
-printf 'cache=%s home=%s\n' "$MULTIPLEXOR_TASK_CACHE" "$GRADLE_USER_HOME"
+  test(
+    'finished runs keep only logs while workspaces and artifacts persist',
+    () async {
+      BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
+      Map<String, Object?> state = run(
+        'persisted',
+        <BuildProject>[app],
+        <String>['app:one'],
+      );
+      expect(await ProjectWorker(store, state).execute(), 0);
+      expect(
+        store
+            .runWork('persisted')
+            .listSync()
+            .map((FileSystemEntity entry) => p.basename(entry.path)),
+        <String>['logs'],
+      );
+      String tree = ProjectWorkspace(store, 'app', 'one').tree;
+      expect(
+        File(p.join(tree, 'app', 'build', 'result.jar')).readAsStringSync(),
+        'captured input',
+      );
+      expect(
+        store.retainedArtifacts('app', 'one').single.readAsStringSync(),
+        'captured input',
+      );
+      expect(store.workerFile.existsSync(), isFalse);
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
+    'later builds resync the same workspace and keep incremental state',
+    () async {
+      BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
+      File(p.join(app.directory, 'gradlew')).writeAsStringSync(r'''
+count=$(cat build/count 2>/dev/null || echo 0)
+echo $((count + 1)) > build/count
+printf 'builds=%s\n' "$(cat build/count)"
+if [ -f stale.txt ]; then printf 'stale=present\n'; fi
 ''', mode: FileMode.append);
+      File stale = File(p.join(app.directory, 'stale.txt'))
+        ..writeAsStringSync('old');
+      Map<String, Object?> first = run(
+        'incremental-first',
+        <BuildProject>[app],
+        <String>['app:one'],
+      );
+      expect(await ProjectWorker(store, first).execute(), 0);
+      stale.deleteSync();
+      File(p.join(app.directory, 'input.txt')).writeAsStringSync('edited');
+      Map<String, Object?> second = run(
+        'incremental-second',
+        <BuildProject>[app],
+        <String>['app:one'],
+      );
+      expect(await ProjectWorker(store, second).execute(), 0);
+      String log(Map<String, Object?> state) => File(
+        projectObject((state['jobs'] as List<Object?>).single)['logPath']
+            as String,
+      ).readAsStringSync();
+      expect(
+        log(first),
+        allOf(contains('builds=1'), contains('stale=present')),
+      );
+      expect(log(second), contains('builds=2'));
+      expect(log(second), isNot(contains('stale=present')));
+      expect(
+        store.retainedArtifacts('app', 'one').single.readAsStringSync(),
+        'edited',
+      );
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
+    'Gradle failures report what went wrong without Dart stack traces',
+    () async {
+      BuildProject app = project('app', <Map<String, Object?>>[
+        target('one', command: 'gradle-failure'),
+      ]);
+      File wrapper = File(p.join(app.directory, 'gradlew'));
+      wrapper.writeAsStringSync('''#!/bin/sh
+if [ "\$1" = "gradle-failure" ]; then
+  printf 'FAILURE: Build failed with an exception.\\n\\n* What went wrong:\\n'
+  printf "Execution failed for task ':api:apiBaselineSources'.\\n"
+  printf '> fatal: not a git repository\\n\\n* Try:\\n> Run with --stacktrace.\\n'
+  exit 1
+fi
+''');
+      Map<String, Object?> state = run(
+        'gradle-failure',
+        <BuildProject>[app],
+        <String>['app:one'],
+      );
+      expect(await ProjectWorker(store, state).execute(), 1);
+      Map<String, Object?> job = projectObject(
+        (state['jobs'] as List<Object?>).single,
+      );
+      expect(
+        job['error'],
+        "Execution failed for task ':api:apiBaselineSources'.\n> fatal: not a git repository",
+      );
+      String log = File(job['logPath'] as String).readAsStringSync();
+      expect(log, isNot(contains('Bad state')));
+      expect(log, isNot(contains('#0 ')));
+    },
+    skip: Platform.isWindows,
+  );
+
+  test('targets without an installed Java say which one is used', () async {
+    Map<String, Object?> declared = target('one');
+    declared['java'] = 99;
+    BuildProject app = project('app', <Map<String, Object?>>[declared]);
     Map<String, Object?> state = run(
-      'uncached',
+      'java-note',
       <BuildProject>[app],
       <String>['app:one'],
-      cache: false,
     );
     expect(await ProjectWorker(store, state).execute(), 0);
-    String work = store.runWork('uncached').path;
-    Map<String, Object?> job = projectObject(
-      (state['jobs'] as List<Object?>).single,
-    );
     expect(
-      File(job['logPath'] as String).readAsStringSync(),
-      contains(
-        'cache=${p.join(work, 'task-cache')} home=${p.join(work, 'gradle-home')}',
-      ),
+      File(
+        projectObject((state['jobs'] as List<Object?>).single)['logPath']
+            as String,
+      ).readAsStringSync(),
+      contains('Java 99 was not found; using the default Java'),
     );
-    List<String> files = <String>[
-      for (FileSystemEntity entry in store.workDirectory.listSync(
-        recursive: true,
-        followLinks: false,
-      ))
-        if (entry is! Directory)
-          p.relative(entry.path, from: store.workDirectory.path),
-    ];
-    expect(files, <String>['runs/uncached/logs/app/one.log']);
+  }, skip: Platform.isWindows);
+
+  test('a worker builds the runs queued behind its own', () async {
+    BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
+    Map<String, Object?> queued = run(
+      'queued-next',
+      <BuildProject>[app],
+      <String>['app:one'],
+    );
+    projectAtomicJson(store.runFile('queued-next'), queued);
+    Map<String, Object?> first = run(
+      'queued-first',
+      <BuildProject>[app],
+      <String>['app:one'],
+    );
+    expect(await ProjectWorker(store, first).execute(), 0);
+    Map<String, Object?> next = projectReadJson(store.runFile('queued-next'));
+    expect(next['status'], 'succeeded');
+    expect(
+      DateTime.parse(
+        next['startedAt'] as String,
+      ).isBefore(DateTime.parse(first['finishedAt'] as String)),
+      isFalse,
+    );
+  }, skip: Platform.isWindows);
+
+  test('Git sources build with their history and tags', () async {
+    BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
+    Map<String, String> environment = <String, String>{...Platform.environment}
+      ..remove('GIT_CONFIG_COUNT');
+    for (List<String> arguments in <List<String>>[
+      <String>['init', '-q'],
+      <String>['add', '.'],
+      <String>['commit', '-q', '-m', 'first'],
+      <String>['tag', 'api-1.0.0'],
+    ]) {
+      ProcessResult result = Process.runSync(
+        'git',
+        <String>[
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.invalid',
+          '-c',
+          'commit.gpgsign=false',
+          ...arguments,
+        ],
+        workingDirectory: app.directory,
+        environment: environment,
+        includeParentEnvironment: false,
+      );
+      expect(result.exitCode, 0, reason: '${result.stderr}');
+    }
+    File(p.join(app.directory, 'gradlew')).writeAsStringSync(
+      "printf 'describe=%s\\n' \"\$(git describe --tags)\"\n",
+      mode: FileMode.append,
+    );
+    Map<String, Object?> state = run(
+      'git-history',
+      <BuildProject>[app],
+      <String>['app:one'],
+    );
+    expect(await ProjectWorker(store, state).execute(), 0);
+    expect(
+      File(
+        projectObject((state['jobs'] as List<Object?>).single)['logPath']
+            as String,
+      ).readAsStringSync(),
+      contains('describe=api-1.0.0'),
+    );
   }, skip: Platform.isWindows);
 
   test('source inputs reject traversal and overlapping materializations', () {
@@ -1239,7 +1493,10 @@ printf 'cache=%s home=%s\n' "$MULTIPLEXOR_TASK_CACHE" "$GRADLE_USER_HOME"
       ).writeAsStringSync('new source');
       Link(p.join(source.path, 'run/runtime')).createSync(fixture.parent.path);
       Directory output = Directory(p.join(fixture.path, 'git-copy'));
-      await copyProjectSources(source, output);
+      await syncProjectTree(
+        await indexProjectSources(source.path),
+        output.path,
+      );
       expect(
         File(p.join(output.path, 'run/kept.txt')).readAsStringSync(),
         'tracked source',
@@ -1265,250 +1522,53 @@ printf 'cache=%s home=%s\n' "$MULTIPLEXOR_TASK_CACHE" "$GRADLE_USER_HOME"
       ..writeAsStringSync('outside');
     Link(p.join(source.path, 'link')).createSync(outside.path);
     await expectLater(
-      copyProjectSources(source, Directory(p.join(fixture.path, 'copy'))),
+      indexProjectSources(source.path),
       throwsA(isA<FileSystemException>()),
     );
   }, skip: Platform.isWindows);
 
-  test('retry uses the captured source after the checkout changes', () async {
-    BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
-    Map<String, Object?> first = run(
-      'original',
-      <BuildProject>[app],
-      <String>['app:one'],
-    );
-    expect(await ProjectWorker(store, first).execute(), 0);
-    File(p.join(app.directory, 'input.txt')).writeAsStringSync('edited later');
-    Map<String, Object?> retry = run(
-      'retry',
-      <BuildProject>[app],
-      <String>['app:one'],
-    );
-    retry['retryOf'] = 'original';
-    retry['sourceHashes'] = first['sourceHashes'];
-    expect(await ProjectWorker(store, retry).execute(), 0);
-    Map<String, Object?> artifact = projectObject(
-      (projectObject((retry['jobs'] as List<Object?>).single)['artifacts']
-              as List<Object?>)
-          .single,
-    );
-    expect(
-      File(artifact['file'] as String).readAsStringSync(),
-      'captured input',
-    );
-    expect(
-      projectObject((retry['jobs'] as List<Object?>).single)['reusedFrom'],
-      'original',
-    );
-  }, skip: Platform.isWindows);
-
-  void recordRun(
-    String id,
-    String createdAt, {
-    String status = 'succeeded',
-    String? retryOf,
-    List<Object?> jobs = const <Object?>[],
-  }) {
-    projectAtomicJson(store.runFile(id), <String, Object?>{
-      'schema': 1,
-      'id': id,
-      'status': status,
-      'createdAt': createdAt,
-      'retryOf': ?retryOf,
-      'jobs': jobs,
-    });
-    for (String entry in <String>['snapshot', 'artifacts', 'sandboxes']) {
-      Directory(
-        p.join(store.runWork(id).path, entry),
-      ).createSync(recursive: true);
-    }
-  }
-
-  test('finished runs keep only retry inputs, logs, and artifacts', () async {
-    for (int index = 0; index < 10; index++) {
-      recordRun('older-$index', '2026-01-01T00:00:0$index.000Z');
-    }
-    File(p.join(store.runWork('older-9').path, 'leftover', 'output.bin'))
-      ..createSync(recursive: true)
-      ..writeAsStringSync('stale output');
-    BuildProject app = project(
-      'app',
-      <Map<String, Object?>>[
-        target('built'),
-        target('broken', command: 'fail'),
-      ],
-      inputs: <String>['docs/app'],
-    );
-    File docs = File(p.join(fixture.path, 'sources/docs/app/reference.txt'));
-    docs.parent.createSync(recursive: true);
-    docs.writeAsStringSync('documentation');
-    Map<String, Object?> state = run(
-      'finished',
-      <BuildProject>[app],
-      <String>['app:built', 'app:broken'],
-    );
-    expect(await ProjectWorker(store, state).execute(), 1);
-    expect(state['status'], 'failed');
-    expect(
-      store
-          .runWork('finished')
-          .listSync()
-          .map((FileSystemEntity entry) => p.basename(entry.path))
-          .toSet(),
-      <String>{'artifacts', 'input-snapshot', 'logs', 'snapshot'},
-    );
-    expect(
-      store
-          .runWork('older-9')
-          .listSync()
-          .map((FileSystemEntity entry) => p.basename(entry.path))
-          .toSet(),
-      <String>{'artifacts', 'snapshot'},
-    );
-    expect(store.runFile('older-0').existsSync(), isFalse);
-    expect(store.runWork('older-0').existsSync(), isFalse);
-    expect(store.runs(), hasLength(10));
-    expect(
-      Directory(p.join(store.workDirectory.path, 'trash')).listSync(),
-      isEmpty,
-    );
-    Map<String, Object?> retry = run(
-      'finished-retry',
-      <BuildProject>[app],
-      <String>['app:built'],
-    );
-    retry['retryOf'] = 'finished';
-    retry['sourceHashes'] = state['sourceHashes'];
-    retry['inputHashes'] = state['inputHashes'];
-    expect(await ProjectWorker(store, retry).execute(), 0);
-    expect(
-      projectObject((retry['jobs'] as List<Object?>).single)['reusedFrom'],
-      'finished',
-    );
-  }, skip: Platform.isWindows);
-
-  test('clearing the build cache leaves only run logs', () async {
-    recordRun('kept', '2026-01-01T00:00:00.000Z');
-    recordRun('active', '2026-01-01T00:00:01.000Z', status: 'running');
-    for (String path in <String>[
-      'runs/kept/logs/app/one.log',
-      'runs/kept/declarations/abc.log',
-      'runs/kept/declarations/sources/app/build.gradle',
-      'runs/kept/snapshot/app/build.gradle',
-      'runs/active/snapshot/app/build.gradle',
-      'gradle-home/caches/module.jar',
-      'task-cache/entry.bin',
-      'discovery-abc/sources/app/build.gradle',
-    ]) {
-      File(p.join(store.workDirectory.path, path))
-        ..createSync(recursive: true)
-        ..writeAsStringSync(path);
-    }
-    store.clearCache();
-    await store.emptyTrash();
-    List<String> files = <String>[
-      for (FileSystemEntity entry in store.workDirectory.listSync(
-        recursive: true,
-        followLinks: false,
-      ))
-        if (entry is! Directory)
-          p.relative(entry.path, from: store.workDirectory.path),
-    ]..sort();
-    expect(files, <String>[
-      'runs/active/snapshot/app/build.gradle',
-      'runs/kept/declarations/abc.log',
-      'runs/kept/logs/app/one.log',
-    ]);
-    expect(
-      Directory(p.join(store.runWork('active').path, 'sandboxes')).existsSync(),
-      isTrue,
-    );
-    expect(
-      store.runs().map((Map<String, Object?> run) => run['id']).toSet(),
-      <String>{'kept', 'active'},
-    );
-  }, skip: Platform.isWindows);
-
   test(
-    'run retention keeps the newest runs and every run still in use',
+    'clearing the build cache leaves workspaces, artifacts and logs',
     () async {
-      String at(int index) =>
-          '2026-01-01T00:00:${index.toString().padLeft(2, '0')}.000Z';
-      for (int index = 5; index < 15; index++) {
-        recordRun('run-$index', at(index));
+      projectAtomicJson(store.runFile('kept'), <String, Object?>{
+        'schema': 1,
+        'id': 'kept',
+        'status': 'succeeded',
+        'createdAt': '2026-01-01T00:00:00.000Z',
+        'jobs': <Object?>[],
+      });
+      for (String path in <String>[
+        'runs/kept/logs/app/one.log',
+        'runs/kept/declarations/abc.log',
+        'runs/kept/declarations/sources/app/build.gradle',
+        'runs/kept/snapshot/app/build.gradle',
+        'runs/orphan/snapshot/app/build.gradle',
+        'gradle-home/caches/module.jar',
+        'task-cache/entry.bin',
+        'discovery-abc/sources/app/build.gradle',
+        'workspaces/app/one/tree/app/build.gradle',
+        'artifacts/app/one/app.jar',
+      ]) {
+        File(p.join(store.workDirectory.path, path))
+          ..createSync(recursive: true)
+          ..writeAsStringSync(path);
       }
-      recordRun('run-0', at(0));
-      recordRun('run-1', at(1), status: 'running', retryOf: 'run-4');
-      recordRun('run-2', at(2));
-      recordRun('run-3', at(3));
-      recordRun('run-4', at(4));
-      String referenced = p.join(
-        store.runWork('run-2').path,
-        'artifacts',
-        'app',
-        'one',
-        'app.jar',
-      );
-      recordRun(
-        'run-12',
-        at(12),
-        jobs: <Object?>[
-          <String, Object?>{
-            'key': 'app:one',
-            'status': 'succeeded',
-            'artifacts': <Object?>[
-              <String, Object?>{'file': referenced},
-            ],
-          },
-        ],
-      );
-      recordRun(
-        'run-11',
-        at(11),
-        jobs: <Object?>[
-          <String, Object?>{
-            'key': 'app:one',
-            'status': 'succeeded',
-            'reusedFrom': 'run-3',
-            'artifacts': <Object?>[],
-          },
-        ],
-      );
-      store.retainRuns(cache: true);
-      expect(
-        store.runs().map((Map<String, Object?> run) => run['id']).toSet(),
-        <String>{
-          for (int index = 5; index < 15; index++) 'run-$index',
-          'run-1',
-          'run-2',
-          'run-4',
-        },
-      );
-      for (String removed in <String>['run-0', 'run-3']) {
-        expect(store.runFile(removed).parent.existsSync(), isFalse);
-        expect(store.runWork(removed).existsSync(), isFalse);
-      }
-      expect(
-        Directory(
-          p.join(store.runWork('run-1').path, 'sandboxes'),
-        ).existsSync(),
-        isTrue,
-      );
-      expect(
-        Directory(
-          p.join(store.runWork('run-2').path, 'sandboxes'),
-        ).existsSync(),
-        isFalse,
-      );
-      expect(
-        Directory(p.join(store.workDirectory.path, 'trash')).listSync(),
-        isNotEmpty,
-      );
+      store.clearCache();
       await store.emptyTrash();
-      expect(
-        Directory(p.join(store.workDirectory.path, 'trash')).listSync(),
-        isEmpty,
-      );
+      List<String> files = <String>[
+        for (FileSystemEntity entry in store.workDirectory.listSync(
+          recursive: true,
+          followLinks: false,
+        ))
+          if (entry is! Directory)
+            p.relative(entry.path, from: store.workDirectory.path),
+      ]..sort();
+      expect(files, <String>[
+        'artifacts/app/one/app.jar',
+        'runs/kept/declarations/abc.log',
+        'runs/kept/logs/app/one.log',
+        'workspaces/app/one/tree/app/build.gradle',
+      ]);
     },
     skip: Platform.isWindows,
   );
@@ -1619,9 +1679,9 @@ done
         (jobsByKey(state)['app:one']!['artifacts'] as List<Object?>).single,
       );
       expect(p.basename(artifact['file'] as String), 'app-2.jar');
-      String snapshotHash = await projectDefinitionHash(
-        Directory(p.join(store.runWork('declared').path, 'snapshot', 'app')),
-      );
+      String snapshotHash = (await indexProjectSources(
+        app.directory,
+      )).definitionHash;
       BuildProject saved = store.projects().single;
       expect(saved.targets.single.artifacts.single.path, 'build/app-2.jar');
       expect(saved.definitionHash, snapshotHash);
@@ -1687,15 +1747,28 @@ done
       "if [ -d ../shared ]; then printf 'shared=present\\n'; fi\n",
       mode: FileMode.append,
     );
+    projectAtomicJson(store.catalogFile, <String, Object?>{
+      'schema': 1,
+      'projects': <Object?>[lib.toJson(), shared.toJson(), app.toJson()],
+    });
     Map<String, Object?> state = run(
       'reshaped',
       <BuildProject>[lib, shared, app],
       <String>['app:one', 'app:two'],
     );
-    expect(await ProjectWorker(store, state).execute(), 1);
+    expect(await ProjectWorker(store, state).execute(), 0);
+    expect(state['status'], 'succeeded');
     Map<String, Map<String, Object?>> jobs = jobsByKey(state);
-    expect(jobs['app:two']!['status'], 'failed');
-    expect(jobs['app:two']!['error'], 'app no longer declares target two');
+    expect(jobs['app:two']!['status'], 'skipped');
+    expect(jobs['app:two']!['note'], 'app no longer declares target two');
+    expect(
+      store
+          .projects()
+          .singleWhere((BuildProject project) => project.id == 'app')
+          .targets
+          .map((ProjectTarget target) => target.id),
+      <String>['one'],
+    );
     expect(jobs['lib:api']!['status'], 'succeeded');
     expect(jobs['app:one']!['status'], 'succeeded');
     expect(state['targets'], <String>['lib:api', 'app:one']);

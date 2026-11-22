@@ -3,10 +3,11 @@
 /// Everything that can be pure lives elsewhere — key bindings in
 /// `monitor_keymap.dart`, frame layout in `monitor_model.dart`,
 /// `monitor_detail_model.dart` and their shared `monitor_frame_util.dart`,
-/// sampling in `metrics_sampler.dart`. What is
-/// left here is the part that cannot be: owning the terminal (alternate
-/// screen, raw mode, mouse reporting), driving a 250 ms heartbeat, and
-/// handing the terminal back to legacy flows and reclaiming it afterwards.
+/// sampling in `metrics_sampler.dart`, loop cadence in `monitor_cadence.dart`.
+/// What is left here is the part that cannot be: owning the terminal
+/// (alternate screen, raw mode, mouse reporting), driving a 250 ms
+/// heartbeat, and handing the terminal back to legacy flows and reclaiming
+/// it afterwards.
 library;
 
 import 'dart:async';
@@ -21,6 +22,7 @@ import '../../utils/terminal/theme.dart';
 import '../instance_bulk.dart';
 import 'metric_sample.dart';
 import 'metrics_sampler.dart';
+import 'monitor_cadence.dart';
 import 'monitor_detail_model.dart';
 import 'monitor_frame_util.dart';
 import 'monitor_groups.dart';
@@ -28,21 +30,19 @@ import 'monitor_hitbox.dart';
 import 'monitor_keymap.dart';
 import 'monitor_modal.dart';
 import 'monitor_model.dart';
-import 'monitor_network_tree.dart';
 import 'monitor_selection.dart';
 import 'monitor_update.dart';
 
-/// How long each iteration waits for input. Together with [_yieldWindow] this
-/// is the heartbeat: no [Timer] drives this screen, the blocking read's own
-/// deadline does.
+/// How long each iteration waits for input: the heartbeat that notices
+/// resizes, the clock and the sweep cadence. Input arriving, or a sweep or
+/// log read finishing, ends the wait early.
 const Duration _readTimeout = Duration(milliseconds: 240);
 
-/// The slice of each iteration handed back to the VM's event loop. It has to
-/// be non-zero: a zero-duration delay resumes this loop at the head of the
-/// event queue, which advances a pending async chain by only one step per
-/// tick, so a sweep of N instances would need N-plus ticks to finish. A 10 ms
-/// window lets those chains run to completion while keeping the tick at the
-/// intended ~250 ms.
+/// Where input cannot be read off-isolate (see [TermIo.startInputPump]),
+/// each iteration blocks in a synchronous read and then hands this slice
+/// back to the VM's event loop. It has to be non-zero: a zero-duration
+/// delay resumes this loop at the head of the event queue, which advances a
+/// pending async chain by only one step per tick.
 const Duration _yieldWindow = Duration(milliseconds: 10);
 
 /// How often metrics are swept, measured on the wall clock rather than in
@@ -134,6 +134,9 @@ const Duration _noticeLifetime = Duration(seconds: 8);
 /// The detail view re-reads its log tail no more than once per second,
 /// however fast frames are drawn.
 const Duration _logTailInterval = Duration(seconds: 1);
+
+/// The longest leaving the dashboard waits on a sweep still in flight.
+const Duration _settleLimit = Duration(seconds: 2);
 
 /// How many trailing log lines are read for the detail view and the
 /// selected card. Both show only the tail that fits, so this is sized for a
@@ -236,7 +239,9 @@ class MonitorScreen {
     this.refreshImmediately = true,
     this.sessionInvalidated,
     this.update,
-  }) : _sweepInterval = sweepInterval;
+    String? initialInstance,
+  }) : _sweepInterval = sweepInterval,
+       _initialInstance = initialInstance;
 
   final MonitorMetricsSource sampler;
   final MonitorUpdate? update;
@@ -279,6 +284,9 @@ class MonitorScreen {
   /// Reports that a suspended flow changed the backing provider session and
   /// this screen must be rebuilt with a new sampler/store.
   final bool Function()? sessionInvalidated;
+
+  /// Selected on the first frame when present, then forgotten.
+  String? _initialInstance;
 
   MonitorSnapshot _snapshot = const MonitorSnapshot(
     instances: <String>[],
@@ -329,6 +337,20 @@ class MonitorScreen {
   /// buckets stable between real data updates.
   DateTime _dataTime = DateTime.now().toUtc();
 
+  /// The instance list [_selectedIndex] was last placed against; a provider
+  /// outage leaves it alone so focus can find its server again.
+  List<String> _focusBasis = const <String>[];
+
+  final MonitorRedrawGate _redraw = MonitorRedrawGate();
+
+  /// Completed to end the loop's input wait early once something on screen
+  /// changed; null while the loop is not waiting.
+  Completer<void>? _wake;
+
+  /// True while input comes from [TermIo.startInputPump] rather than a
+  /// blocking read.
+  bool _pumped = false;
+
   /// When a sweep was last asked for — the wall clock the sweep cadence is
   /// paced against.
   DateTime _lastSweepKick = DateTime.fromMillisecondsSinceEpoch(0);
@@ -347,10 +369,9 @@ class MonitorScreen {
   DateTime? _logReadAt;
   bool _readingLog = false;
 
-  /// True while a sweep-and-reload is in flight, so overlapping refreshes
-  /// cannot interleave and publish an older snapshot over a newer one.
-  bool _refreshing = false;
-  Future<void>? _refreshTask;
+  /// One sweep-and-reload at a time, so overlapping refreshes cannot
+  /// interleave and publish an older snapshot over a newer one.
+  late final MonitorRefresher _refresher = MonitorRefresher(_sweepAndReload);
 
   /// Takes over the terminal, runs the dashboard, and gives the terminal
   /// back — on every path out, including a thrown flow.
@@ -368,30 +389,37 @@ class MonitorScreen {
 
     // Loaded before the alternate screen opens: the first frame the user
     // sees is a real one, not an empty dashboard that fills in a tick later.
-    _snapshot = await loadSnapshot();
+    _applySnapshot(await loadSnapshot());
+    final String? initial = _initialInstance;
+    _initialInstance = null;
+    if (initial != null && _snapshot.instances.contains(initial)) {
+      _selectedIndex = _snapshot.instances.indexOf(initial);
+    }
     _resetViewState();
 
     try {
       // Inside the try: taking the terminal is itself a sequence of writes
       // and mode changes, and one of them throwing must still leave the
       // restore path to run.
-      _enterScreen(io);
+      await _takeTerminal(io);
       return await _loop(io);
     } finally {
       // restoreTerminal() is the backstop for the whole session (echo, line
       // mode, SGR, the signal watch), so a failure while stepping off the
-      // alternate screen must not be allowed to skip it.
+      // alternate screen must not be allowed to skip it. A sweep still in
+      // flight is not waited for: leaving must not take as long as a slow
+      // capture. The owner calls [settle] before disposing what it uses.
       try {
-        try {
-          _leaveScreen(io);
-        } finally {
-          io.restoreTerminal();
-        }
+        await _releaseTerminal(io);
       } finally {
-        await _refreshTask;
+        io.restoreTerminal();
       }
     }
   }
+
+  /// Waits, briefly, for a sweep still in flight. Its RCON queries ride the
+  /// owner's connection pools, so the owner calls this before disposing them.
+  Future<void> settle() => _refresher.whenIdle(_settleLimit);
 
   /// Clears per-run view state so a screen re-entered after a suspended
   /// flow (new instance, build menu, consumer switch) comes back on the
@@ -414,6 +442,7 @@ class MonitorScreen {
     _clearPointer();
     _dataTime = _latestDataTime(_dataTime);
     _clampSelection();
+    _redraw.markDirty();
   }
 
   /// Forgets where the pointer was. Called whenever what is on screen stops
@@ -447,6 +476,20 @@ class MonitorScreen {
     io.setRawMode(false);
   }
 
+  /// [_enterScreen], then input off the event loop's critical path.
+  Future<void> _takeTerminal(TermIo io) async {
+    _enterScreen(io);
+    _pumped = await io.startInputPump();
+  }
+
+  /// The input reader stops before raw mode ends; see
+  /// [TermIo.startInputPump].
+  Future<void> _releaseTerminal(TermIo io) async {
+    _pumped = false;
+    await io.stopInputPump();
+    _leaveScreen(io);
+  }
+
   Future<MonitorResult> _loop(TermIo io) async {
     if (refreshImmediately) {
       _kickRefresh();
@@ -458,7 +501,7 @@ class MonitorScreen {
     while (true) {
       TermEvent? event;
       try {
-        event = io.readEventTimeout(_readTimeout);
+        event = await _nextEvent(io);
       } on TermInputUnavailable {
         // stdin died under us (terminal closed, session detached): there is
         // no dashboard left to drive.
@@ -470,6 +513,7 @@ class MonitorScreen {
       }
 
       if (event != null) {
+        _redraw.markDirty();
         final MonitorResult? result = await _handleEvent(event);
         if (result != null) {
           return result;
@@ -479,12 +523,36 @@ class MonitorScreen {
       _refreshLogTail();
       _render(io);
 
-      // The read and the render are both synchronous, so an idle dashboard
-      // would spin here without ever handing control back to the VM: no
-      // sweep would ever complete, no snapshot would ever land, and the
-      // SIGINT watcher would never fire. This window is what lets all of
-      // them run — see [_yieldWindow] for why it is not zero.
-      await Future<void>.delayed(_yieldWindow);
+      if (!_pumped) {
+        // The read and the render are both synchronous, so an idle
+        // dashboard would spin here without ever handing control back to
+        // the VM: no sweep would ever complete and the SIGINT watcher would
+        // never fire. This window is what lets them run.
+        await Future<void>.delayed(_yieldWindow);
+      }
+    }
+  }
+
+  /// The next input event, or null once the heartbeat passes or [_wake]
+  /// fires. With the input pump the wait leaves the event loop free, so
+  /// captures and log reads run at full speed instead of in 10 ms slices.
+  Future<TermEvent?> _nextEvent(TermIo io) async {
+    final Completer<void> wake = Completer<void>();
+    _wake = wake;
+    try {
+      return await io.readEventAsync(_readTimeout, wake: wake.future);
+    } finally {
+      _wake = null;
+    }
+  }
+
+  /// Something on screen changed outside the input path: rebuild the frame,
+  /// and stop waiting for input to do it.
+  void _markDirty() {
+    _redraw.markDirty();
+    final Completer<void>? wake = _wake;
+    if (wake != null && !wake.isCompleted) {
+      wake.complete();
     }
   }
 
@@ -512,6 +580,23 @@ class MonitorScreen {
       _forceFull = true;
       _clearPointer();
     }
+
+    // Frames are built only when something on them changed. The clock-only
+    // inputs are compared here: the header minute, the notice expiring and
+    // the update chip, whose check finishes on its own.
+    final Object redrawKey = (
+      minute:
+          wallClock.millisecondsSinceEpoch ~/ Duration.millisecondsPerMinute,
+      notice: wallClock.isBefore(_noticeUntil),
+      updateLabel: update?.label,
+      updateState: update?.state,
+    );
+    if (!_forceFull &&
+        _last != null &&
+        !_redraw.due(now: wallClock, key: redrawKey)) {
+      return;
+    }
+    _redraw.built(now: wallClock, key: redrawKey);
 
     _clampSelection();
     // The monitor deliberately has no heartbeat animation. Telemetry changes
@@ -705,7 +790,8 @@ class MonitorScreen {
     _selection.reconcile(_snapshot);
     final int count = _snapshot.instances.length;
     if (count == 0) {
-      _selectedIndex = 0;
+      // An unreachable provider lists nothing; the focus waits for it.
+      if (!_snapshot.unavailable) _selectedIndex = 0;
       if (_groupedLocal) {
         _focusedGroup ??= ConsumerProfile.plugin.shortName;
       }
@@ -768,40 +854,56 @@ class MonitorScreen {
   );
 
   /// Fires a sweep and a snapshot reload without waiting for either: a slow
-  /// capture must not stall the heartbeat. Both are dropped if a refresh is
-  /// already running.
+  /// capture must not stall the heartbeat. A cadence kick is dropped while a
+  /// refresh runs; a [queue]d one (after an action, or `refresh`) runs as
+  /// soon as it finishes, since the running one may predate the action.
   ///
   /// The cadence timestamp moves even on a dropped kick, so a capture that
   /// runs longer than [sweepInterval] is followed by a gap rather than
   /// being re-fired on the very next tick.
-  void _kickRefresh() {
-    final DateTime now = DateTime.now();
-    _lastSweepKick = now;
-    if (_refreshing) {
-      return;
-    }
-    _refreshing = true;
-    _refreshTask = _sweepAndReload();
+  void _kickRefresh({bool queue = false}) {
+    _lastSweepKick = DateTime.now();
+    _refresher.kick(queue: queue);
   }
 
   Future<void> _sweepAndReload() async {
     try {
       await sampler.sweep();
       final MonitorSnapshot next = await loadSnapshot();
-      _selectedIndex = reconcileMonitorFocus(
-        previous: _snapshot.instances,
-        next: next.instances,
-        selectedIndex: _selectedIndex,
-      );
-      _snapshot = next;
+      _applySnapshot(next);
       _dataTime = _latestDataTime(_dataTime);
       _clampSelection();
-    } catch (_) {
-      // A failed refresh leaves the last good snapshot on screen; the next
-      // sweep tries again. A broken reload must never end the session.
+      if (!next.unavailable) {
+        // A complete listing: a server it lacks was deleted, and a new one
+        // under the same name must not inherit its chart.
+        await sampler.retain(next.instances);
+      }
     } finally {
-      _refreshing = false;
+      _markDirty();
     }
+  }
+
+  /// Puts [next] on screen, carrying focus over by identity and closing a
+  /// detail view or card whose server it no longer lists.
+  void _applySnapshot(MonitorSnapshot next) {
+    final MonitorModalState? modal = _modal;
+    final MonitorReload reload = applyMonitorReload(
+      next: next,
+      focusBasis: _focusBasis,
+      selectedIndex: _selectedIndex,
+      detailInstance: _detailMode ? _detailInstance : null,
+      modalInstance: modal is InstanceModal ? modal.instance : null,
+    );
+    _selectedIndex = reload.selectedIndex;
+    _focusBasis = reload.focusBasis;
+    if (reload.closeDetail) {
+      _detailMode = false;
+      _detailInstance = '';
+    }
+    if (reload.closeModal) {
+      _closeModal();
+    }
+    _snapshot = next;
   }
 
   /// The instance whose log tail is on screen: the detailed one, or the
@@ -831,6 +933,7 @@ class MonitorScreen {
 
     final String? logPath = _latestFor(instance)?.logPath;
     if (logPath == null || logPath.isEmpty) {
+      if (_logInstance != instance) _markDirty();
       _logInstance = instance;
       _logLines = const <String>['no log yet'];
       return;
@@ -847,14 +950,25 @@ class MonitorScreen {
         // would put one server's log under another server's header.
         return;
       }
-      _logInstance = instance;
-      _logLines = lines;
+      if (_logInstance != instance || !_sameLines(_logLines, lines)) {
+        _logInstance = instance;
+        _logLines = lines;
+        _markDirty();
+      }
     } catch (_) {
       // Unreadable right now (rotated, permissions): keep showing the last
       // tail we got rather than blanking the panel.
     } finally {
       _readingLog = false;
     }
+  }
+
+  static bool _sameLines(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (int index = 0; index < a.length; index++) {
+      if (a[index] != b[index]) return false;
+    }
+    return true;
   }
 
   // --- input --------------------------------------------------------------
@@ -1414,7 +1528,7 @@ class MonitorScreen {
         _range = nextRange(_range);
         return null;
       case MonitorAction.refresh:
-        _kickRefresh();
+        _kickRefresh(queue: true);
         return null;
       case MonitorAction.repaint:
         // Handled before modal hotkeys in _handleEvent.
@@ -1506,13 +1620,13 @@ class MonitorScreen {
   Future<bool> _suspended(Future<void> Function() flow) async {
     final TermIo io = TermIo.instance;
     bool invalidated = false;
-    _leaveScreen(io);
+    await _releaseTerminal(io);
     try {
       await suspend(flow);
     } finally {
       _detailMode = false;
       _detailInstance = '';
-      _enterScreen(io);
+      await _takeTerminal(io);
       // Whatever the flow drew is gone with the alternate screen swap, and
       // anything typed at it must not reach the dashboard as commands. The
       // pointer went with it too: mouse reporting was off for the whole
@@ -1526,10 +1640,11 @@ class MonitorScreen {
           ? DateTime.fromMillisecondsSinceEpoch(0)
           : DateTime.now().add(_noticeLifetime);
       // Picks up whatever the flow changed — state, ports, lock and
-      // isolation flags — on the next sweep's capture.
+      // isolation flags — on the next sweep's capture. Queued: a sweep
+      // already in flight may have read the state from before the flow.
       invalidated = sessionInvalidated?.call() ?? false;
       if (!invalidated) {
-        _kickRefresh();
+        _kickRefresh(queue: true);
       }
     }
     return invalidated;

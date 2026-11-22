@@ -246,6 +246,21 @@ void main() {
       },
     );
 
+    test('sizes the hitbox of a wide label by its columns', () {
+      final ButtonRowRender rendered = layoutButtonRow(
+        buttons: const <ButtonSpec>[
+          ButtonSpec(id: 'start', label: '启动'),
+          ButtonSpec(id: 'stop', label: 'Stop'),
+        ],
+        width: 30,
+        theme: MonitorTheme.plain(),
+        indent: 0,
+      );
+      expect(rendered.row, startsWith('[ 启动 ] [ Stop ]'));
+      expect(rendered.spans.first.colEnd, 8);
+      expect(rendered.spans.last.colStart, 9);
+    });
+
     test('row is exactly `width` visible columns', () {
       final MonitorTheme theme = _truecolor();
       final ButtonRowRender rendered = layoutButtonRow(

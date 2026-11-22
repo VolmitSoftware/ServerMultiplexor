@@ -624,6 +624,15 @@ final class _Runner implements PterodactylSmbProcessRunner {
   @override
   bool killPid(int pid, [ProcessSignal signal = ProcessSignal.sigterm]) =>
       false;
+
+  @override
+  Future<PterodactylSmbCommandResult> runWatched(
+    String executable,
+    List<String> arguments, {
+    Map<String, String>? environment,
+    required Duration inactivityTimeout,
+    required PterodactylSmbProgressFilter isProgress,
+  }) => throw UnimplementedError();
 }
 
 final class _Handle implements PterodactylSmbProcessHandle {

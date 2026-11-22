@@ -1,5 +1,7 @@
+import 'dart:async';
+import 'dart:io';
+
 import '../../utils/async_work_pool.dart';
-import '../runtime_stop.dart';
 import 'pterodactyl_client.dart';
 import 'pterodactyl_console_protocol.dart';
 import 'pterodactyl_console_session.dart';
@@ -7,6 +9,7 @@ import 'pterodactyl_credential.dart';
 import 'pterodactyl_credential_store.dart';
 import 'pterodactyl_errors.dart';
 import 'pterodactyl_models.dart';
+import 'pterodactyl_plugin_jar.dart';
 import 'pterodactyl_profile.dart';
 import 'pterodactyl_profile_store.dart';
 
@@ -24,7 +27,7 @@ final class PterodactylVerification {
     required this.profile,
     required this.serverCount,
     required this.capabilities,
-    required this.warnings,
+    required this.creationWarnings,
     this.nodeCount,
   });
 
@@ -32,8 +35,14 @@ final class PterodactylVerification {
   final int serverCount;
   final int? nodeCount;
   final Set<PterodactylCapability> capabilities;
-  final List<String> warnings;
+
+  /// Gaps that only matter when creating servers; shown in that flow.
+  final List<String> creationWarnings;
 }
+
+/// How long a remote STOP may take before Multiplexor gives up waiting.
+/// It never escalates to kill; only an explicit Kill does that.
+const Duration remoteStopTimeout = Duration(seconds: 120);
 
 final class PterodactylFleetSample {
   const PterodactylFleetSample({required this.server, this.resources});
@@ -77,6 +86,8 @@ final class PterodactylService {
     required PterodactylProfileStore profileStore,
     required PterodactylCredentialStore credentialStore,
     PterodactylClientFactory? clientFactory,
+    this.stopTimeout = remoteStopTimeout,
+    this.stopPollInterval = const Duration(seconds: 2),
   }) : _profileStore = profileStore,
        _credentialStore = credentialStore,
        _clientFactory = clientFactory ?? _createClient;
@@ -84,6 +95,8 @@ final class PterodactylService {
   final PterodactylProfileStore _profileStore;
   final PterodactylCredentialStore _credentialStore;
   final PterodactylClientFactory _clientFactory;
+  final Duration stopTimeout;
+  final Duration stopPollInterval;
   final Map<String, PterodactylClientServerScope> _serverScopes =
       <String, PterodactylClientServerScope>{};
 
@@ -109,14 +122,6 @@ final class PterodactylService {
 
   Future<bool> hasApplicationCredential(PterodactylProfile profile) =>
       _credentialStore.contains(profile, PterodactylCredentialRole.application);
-
-  Future<void> enrollCredential(
-    PterodactylProfile profile,
-    PterodactylCredentialRole role,
-  ) async {
-    await _credentialStore.enroll(profile, role);
-    _forgetScope(profile.id);
-  }
 
   Future<void> saveCredential(
     PterodactylProfile profile,
@@ -147,6 +152,44 @@ final class PterodactylService {
   ) async {
     await _credentialStore.restore(profile, role, credential);
     _forgetScope(profile.id);
+  }
+
+  /// Verifies keys typed for [profile] from memory, then stores them and the
+  /// profile. A failed attempt leaves Keychain and saved profiles untouched,
+  /// so retrying a typo never costs the key that already worked.
+  Future<PterodactylVerification> connectProfile(
+    PterodactylProfile profile, {
+    required PterodactylCredential clientCredential,
+    PterodactylCredential? applicationCredential,
+  }) async {
+    final Map<PterodactylCredentialRole, PterodactylCredential> entered =
+        <PterodactylCredentialRole, PterodactylCredential>{
+          PterodactylCredentialRole.client: clientCredential,
+          PterodactylCredentialRole.application: ?applicationCredential,
+        };
+    entered.forEach(
+      (PterodactylCredentialRole role, PterodactylCredential credential) =>
+          _credentialStore.putForSession(profile, role, credential),
+    );
+    _forgetScope(profile.id);
+    final PterodactylVerification verification;
+    try {
+      if (applicationCredential != null) {
+        await verifyCredential(profile, PterodactylCredentialRole.application);
+      }
+      verification = await verifyProfile(profile);
+      // Both keys land together or Keychain keeps what it had.
+      await _credentialStore.saveAll(profile, entered);
+    } catch (_) {
+      for (final PterodactylCredentialRole role in entered.keys) {
+        _credentialStore.forgetForSession(profile, role);
+      }
+      _forgetScope(profile.id);
+      rethrow;
+    }
+    saveProfile(profile);
+    selectProfile(profile.id);
+    return verification;
   }
 
   Future<void> removeProfile(String id) async {
@@ -548,7 +591,7 @@ final class PterodactylService {
         serverCount: servers.length,
         nodeCount: nodeCount,
         capabilities: Set<PterodactylCapability>.unmodifiable(capabilities),
-        warnings: List<String>.unmodifiable(warnings),
+        creationWarnings: List<String>.unmodifiable(warnings),
       );
     } finally {
       applicationHandle?.client.close();
@@ -564,6 +607,181 @@ final class PterodactylService {
     } finally {
       handle.client.close();
     }
+  }
+
+  /// Resolves a server by short identifier, UUID, or unique name.
+  Future<PterodactylClientServer> resolveServer(
+    String profileId,
+    String selector,
+  ) async {
+    final PterodactylProfile profile = _requireProfile(profileId);
+    final _ClientHandle handle = await _clientFor(profile);
+    try {
+      return _resolveServer(
+        await _listServers(handle.client, profile),
+        selector,
+      );
+    } finally {
+      handle.client.close();
+    }
+  }
+
+  /// Uploads plugin or mod [jars] into [directory] on one server, deleting
+  /// each plugin's older versions as soon as its new jar lands. Each jar is
+  /// identified by its descriptor name or mod ID, falling back to its file
+  /// name before the version; remote jars are matched by file name. With
+  /// [restart], a running server is restarted afterwards; a stopped one is
+  /// left stopped. A failure after the first jar landed names what landed.
+  Future<PterodactylUploadResult> uploadPlugins({
+    required String profileId,
+    required String server,
+    required List<File> jars,
+    String directory = '/plugins',
+    bool restart = false,
+  }) async {
+    final String root = normalizeUploadDirectory(directory);
+    if (jars.isEmpty) {
+      throw ArgumentError('Select at least one jar to upload.');
+    }
+    final List<PterodactylPluginJar> plugins = <PterodactylPluginJar>[];
+    for (final File jar in jars) {
+      final PterodactylPluginJar plugin = await PterodactylPluginJar.read(jar);
+      PterodactylUploadFile.requirePlainName(plugin.fileName);
+      for (final PterodactylPluginJar earlier in plugins) {
+        if (earlier.fileName == plugin.fileName ||
+            earlier.identityKeys.intersection(plugin.identityKeys).isNotEmpty) {
+          throw ArgumentError(
+            '${earlier.fileName} and ${plugin.fileName} are the same plugin; '
+            'upload one of them.',
+          );
+        }
+      }
+      plugins.add(plugin);
+    }
+
+    final PterodactylProfile profile = _requireProfile(profileId);
+    final _ClientHandle handle = await _clientFor(profile);
+    try {
+      final PterodactylClient client = handle.client;
+      final PterodactylClientServerAccess access = await _serverAccess(
+        client,
+        profile,
+        server,
+      );
+      _requirePermission(access, PterodactylServerPermission.fileCreate);
+      if (restart) {
+        _requirePermission(access, PterodactylServerPermission.controlRestart);
+      }
+      final String identifier = access.server.identifier;
+      List<PterodactylFileEntry> existing;
+      try {
+        existing = await client.listFiles(identifier, directory: root);
+      } on PterodactylApiException catch (error) {
+        // Wings creates the folder on upload, so a missing one is empty.
+        if (error.statusCode != HttpStatus.notFound) rethrow;
+        existing = const <PterodactylFileEntry>[];
+      }
+      final Map<PterodactylPluginJar, List<String>> olderVersions =
+          <PterodactylPluginJar, List<String>>{
+            for (final PterodactylPluginJar plugin in plugins)
+              plugin: <String>[
+                for (final PterodactylFileEntry entry in existing)
+                  if (entry.isFile && plugin.replaces(entry.name)) entry.name,
+              ],
+          };
+      if (olderVersions.values.any((List<String> names) => names.isNotEmpty)) {
+        _requirePermission(access, PterodactylServerPermission.fileDelete);
+      }
+
+      final List<String> uploaded = <String>[];
+      final List<String> replaced = <String>[];
+      // What landed, for the error when a later jar fails.
+      final List<String> landed = <String>[];
+      for (final PterodactylPluginJar plugin in plugins) {
+        final List<String> older = olderVersions[plugin]!;
+        String step = plugin.fileName;
+        try {
+          // Signed upload URLs are short-lived, so fetch one per jar.
+          final Uri signed = await client.getFileUploadUrl(identifier);
+          await client.uploadFiles(
+            signed,
+            directory: root,
+            files: <PterodactylUploadFile>[
+              PterodactylUploadFile(
+                name: plugin.fileName,
+                bytes: await plugin.file.readAsBytes(),
+              ),
+            ],
+          );
+          uploaded.add(plugin.fileName);
+          landed.add(plugin.fileName);
+          // Old versions go only once their replacement landed, so a failed
+          // upload never leaves the server without the plugin.
+          if (older.isNotEmpty) {
+            step = 'removing ${older.join(', ')}';
+            await client.deleteFiles(identifier, root: root, files: older);
+            replaced.addAll(older);
+            landed.last = '${plugin.fileName} (replaced ${older.join(', ')})';
+          }
+        } catch (error, stackTrace) {
+          if (uploaded.isEmpty) Error.throwWithStackTrace(error, stackTrace);
+          final List<String> missing = <String>[
+            for (final PterodactylPluginJar other in plugins)
+              if (!uploaded.contains(other.fileName)) other.fileName,
+          ];
+          throw StateError(
+            'Upload to ${_safeProviderText(access.server.name)} stopped: '
+            '$step failed: $error. Landed in $root: ${landed.join(', ')}.'
+            '${missing.isEmpty ? '' : ' Not uploaded: ${missing.join(', ')}.'}',
+          );
+        }
+      }
+
+      bool restarted = false;
+      if (restart) {
+        final PterodactylResourceUsage usage = await client.getServerResources(
+          identifier,
+        );
+        final String state = usage.currentState.trim().toLowerCase();
+        if (state == 'running' || state == 'starting') {
+          await client.sendPowerSignal(
+            identifier,
+            PterodactylPowerSignal.restart,
+          );
+          restarted = true;
+        }
+      }
+      return PterodactylUploadResult(
+        serverIdentifier: identifier,
+        serverName: access.server.name,
+        directory: root,
+        uploaded: uploaded,
+        replaced: replaced,
+        restarted: restarted,
+      );
+    } finally {
+      handle.client.close();
+    }
+  }
+
+  /// Accepts `plugins`, `/mods/`, or nested folders; rejects escapes.
+  static String normalizeUploadDirectory(String value) {
+    final List<String> segments = value
+        .trim()
+        .split(RegExp(r'[/\\]+'))
+        .where((String segment) => segment.isNotEmpty && segment != '.')
+        .toList(growable: false);
+    if (segments.any(
+      (String segment) =>
+          segment == '..' || RegExp(r'[\x00-\x1f\x7f]').hasMatch(segment),
+    )) {
+      throw ArgumentError.value(
+        value,
+        'directory',
+        'must stay inside the server folder',
+      );
+    }
+    return '/${segments.join('/')}';
   }
 
   /// Resolves an entire bulk selection before any mutating request is sent.
@@ -1149,21 +1367,31 @@ final class PterodactylService {
     String identifier,
     PterodactylPowerSignal signal,
   ) async {
-    if (signal != PterodactylPowerSignal.stop) {
-      await client.sendPowerSignal(identifier, signal);
-      return;
+    await client.sendPowerSignal(identifier, signal);
+    if (signal != PterodactylPowerSignal.stop) return;
+    final Stopwatch elapsed = Stopwatch()..start();
+    while (elapsed.elapsed < stopTimeout) {
+      try {
+        final PterodactylResourceUsage usage = await client
+            .getServerResources(identifier)
+            .timeout(stopTimeout - elapsed.elapsed);
+        if (usage.currentState.trim().toLowerCase() == 'offline') return;
+      } on TimeoutException {
+        break;
+      } on PterodactylConnectionException {
+        // A brief network or panel hiccup must not abandon a clean shutdown.
+      } on PterodactylApiException catch (error) {
+        if (error.statusCode < 500 && !error.isRateLimited) rethrow;
+      }
+      final Duration remaining = stopTimeout - elapsed.elapsed;
+      if (remaining <= Duration.zero) break;
+      await Future<void>.delayed(
+        remaining < stopPollInterval ? remaining : stopPollInterval,
+      );
     }
-    await stopRuntime(
-      requestStop: () => client.sendPowerSignal(identifier, signal),
-      isStopped: () async {
-        final PterodactylResourceUsage usage = await client.getServerResources(
-          identifier,
-        );
-        return usage.currentState.trim().toLowerCase() == 'offline';
-      },
-      forceStop: () =>
-          client.sendPowerSignal(identifier, PterodactylPowerSignal.kill),
-      pollInterval: const Duration(milliseconds: 500),
+    throw StateError(
+      '$identifier did not stop within ${stopTimeout.inSeconds}s and may '
+      'still be shutting down. Use Kill to force it.',
     );
   }
 
@@ -1300,8 +1528,7 @@ final class PterodactylService {
   Future<PterodactylConsoleConnection> openConsole(
     String id,
     String identifier, {
-    PterodactylConsoleSocketConnector connector =
-        const DartIoPterodactylConsoleSocketConnector(),
+    PterodactylConsoleSocketConnector? connector,
   }) async {
     final PterodactylProfile profile = _requireProfile(id);
     final _ClientHandle handle = await _clientFor(profile);
@@ -1311,7 +1538,11 @@ final class PterodactylService {
         profile: profile,
         serverIdentifier: identifier,
         loadCredentials: handle.client.getServerWebsocketCredentials,
-        connector: connector,
+        connector:
+            connector ??
+            DartIoPterodactylConsoleSocketConnector(
+              trustedCertificatePath: profile.trustedCertificatePath,
+            ),
       );
     } catch (_) {
       handle.client.close();
@@ -2210,12 +2441,9 @@ final class PterodactylService {
               server.name.toLowerCase() == normalized,
         )
         .toList(growable: false);
+    if (matches.isEmpty) throw PterodactylServerNotFoundException(selector);
     if (matches.length != 1) {
-      throw StateError(
-        matches.isEmpty
-            ? 'No remote server matches: $selector'
-            : 'Remote server name is ambiguous: $selector',
-      );
+      throw StateError('Remote server name is ambiguous: $selector');
     }
     return matches.single;
   }
@@ -2279,8 +2507,9 @@ final class PterodactylService {
       PterodactylCredentialRole.client,
     );
     if (clientCredential == null) {
-      throw StateError(
-        'No Client API key enrolled for ${profile.id}. Run remote connect.',
+      throw PterodactylNotConnectedException(
+        'No Client API key is saved for ${profile.origin}. Run '
+        './start.sh remote connect --url ${profile.origin}.',
       );
     }
     final PterodactylCredential? applicationCredential =

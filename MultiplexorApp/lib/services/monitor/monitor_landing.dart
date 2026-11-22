@@ -19,6 +19,7 @@ import '../../utils/charts/sparkline.dart';
 import '../../utils/duration_format.dart';
 import '../../utils/terminal/ansi.dart';
 import '../../utils/terminal/button.dart';
+import '../../utils/terminal/char_width.dart';
 import '../../utils/terminal/panel.dart';
 import '../../utils/terminal/theme.dart';
 import '../runtime_state.dart';
@@ -173,10 +174,11 @@ List<_SelectedMetadataLine> _selectedMetadataLines({
 
 List<_SelectedMetadataLine> _wrappedMetadata(
   String label,
-  String value,
+  String rawValue,
   int width, {
   bool blocked = false,
 }) {
+  final String value = monitorPlainText(rawValue);
   final String prefix = '$label ';
   final int valueWidth = width - prefix.length;
   if (valueWidth <= 0) {
@@ -184,20 +186,29 @@ List<_SelectedMetadataLine> _wrappedMetadata(
       _SelectedMetadataLine(text: '$prefix$value', blocked: blocked),
     ];
   }
-  final List<_SelectedMetadataLine> lines = <_SelectedMetadataLine>[];
-  for (int offset = 0; offset < value.length; offset += valueWidth) {
-    final int end = offset + valueWidth < value.length
-        ? offset + valueWidth
-        : value.length;
-    lines.add(
+  // Wrapped by terminal columns, not code units: a wide-character path
+  // chunked by length would be cut off at the card edge instead of wrapping.
+  final List<String> chunks = <String>[];
+  final StringBuffer chunk = StringBuffer();
+  int used = 0;
+  for (final int rune in value.runes) {
+    final int columns = runeColumns(rune);
+    if (used > 0 && used + columns > valueWidth) {
+      chunks.add(chunk.toString());
+      chunk.clear();
+      used = 0;
+    }
+    chunk.writeCharCode(rune);
+    used += columns;
+  }
+  if (chunk.isNotEmpty) chunks.add(chunk.toString());
+  final List<_SelectedMetadataLine> lines = <_SelectedMetadataLine>[
+    for (int index = 0; index < chunks.length; index++)
       _SelectedMetadataLine(
-        text:
-            '${offset == 0 ? prefix : ' ' * prefix.length}'
-            '${value.substring(offset, end)}',
+        text: '${index == 0 ? prefix : ' ' * prefix.length}${chunks[index]}',
         blocked: blocked,
       ),
-    );
-  }
+  ];
   if (lines.isEmpty) {
     lines.add(_SelectedMetadataLine(text: label, blocked: blocked));
   }
@@ -1018,7 +1029,7 @@ String _serverTableRow({
             : '';
         row.write(
           theme.paint(
-            '${_fitCell(label, cellWidth - activeMark.length)}$activeMark',
+            '${_fitCell(monitorPlainText(label), cellWidth - activeMark.length)}$activeMark',
             tone,
           ),
         );
@@ -1427,7 +1438,10 @@ List<String> _liveCard({
         : logLines;
     for (final String line in tail) {
       content.add(
-        theme.paint(Ansi.clipVisible(Ansi.strip(line), inner), theme.muted),
+        theme.paint(
+          Ansi.clipVisible(monitorPlainText(line), inner),
+          theme.muted,
+        ),
       );
     }
   }
@@ -1781,6 +1795,7 @@ MonitorPanelRender renderEmptyBody({
   required int topRow,
   required MonitorTheme theme,
   bool remoteDisconnected = false,
+  String? disconnectReason,
   String? hoveredId,
   String? pressedId,
 }) {
@@ -1802,12 +1817,19 @@ MonitorPanelRender renderEmptyBody({
     indent: (inner - chipWidth) ~/ 2 < 0 ? 0 : (inner - chipWidth) ~/ 2,
   );
 
+  final String? reason = remoteDisconnected && contentRows >= 3
+      ? Ansi.clipVisible(disconnectReason ?? '', inner)
+      : null;
+  final bool showReason = reason != null && reason.isNotEmpty;
   final int promptRow = contentRows < 2 ? 0 : (contentRows - 2) ~/ 2;
+  final int chipRow = promptRow + (showReason ? 2 : 1);
   final List<String> content = <String>[
     for (int index = 0; index < contentRows; index++)
       if (index == promptRow)
         _center(theme.paint(prompt, theme.faint), prompt.length, inner)
-      else if (index == promptRow + 1)
+      else if (showReason && index == promptRow + 1)
+        _center(theme.paint(reason, theme.accent), reason.length, inner)
+      else if (index == chipRow)
         button.row
       else
         '',
@@ -1825,13 +1847,13 @@ MonitorPanelRender renderEmptyBody({
     hitboxes: <MonitorHitbox>[
       // Only when the chip row was actually drawn: a target over a row the
       // panel had no room for is a click that does something invisible.
-      if (promptRow + 1 < contentRows)
+      if (chipRow < contentRows)
         for (final ButtonSpan span in button.spans)
           MonitorHitbox(
             id: span.id,
             kind: MonitorHitKind.button,
             // Two columns of panel chrome sit left of every content column.
-            row: topRow + 1 + promptRow + 1,
+            row: topRow + 1 + chipRow,
             colStart: span.colStart + 2,
             colEnd: span.colEnd + 2,
           ),
@@ -1855,7 +1877,9 @@ String _factsRow({
   final int? uptime = latest?.uptimeSeconds;
   final int? latency = latest?.latencyMs;
   // A blank version string is missing data, not a version.
-  final String? version = latest?.version;
+  final String? version = latest?.version == null
+      ? null
+      : monitorPlainText(latest!.version!);
   final int? disk = latest?.diskBytes;
   final int? diskLimit = latest?.diskLimitBytes;
   final List<String> facts = <String>[
@@ -1900,11 +1924,12 @@ String _wholePercent(double? percent) =>
 
 /// Clips or pads the already-plain [text] to exactly [width] columns,
 /// left-aligned unless [right].
+/// [text] clipped or padded to exactly [width] terminal columns, so wide
+/// characters in free-text names (Remote server names) keep columns aligned.
 String _fitCell(String text, int width, {bool right = false}) {
-  if (text.length > width) {
-    return text.substring(0, width);
-  }
-  return right ? text.padLeft(width) : text.padRight(width);
+  final String clipped = Ansi.clipVisible(text, width);
+  final String pad = ' ' * (width - Ansi.visibleLength(clipped));
+  return right ? '$pad$clipped' : '$clipped$pad';
 }
 
 /// Centers [painted] (whose visible width is [visible]) in [width] columns.

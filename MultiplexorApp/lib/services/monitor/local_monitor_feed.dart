@@ -87,6 +87,21 @@ class LocalMonitorFeed implements MonitorMetricsSource {
     return target == null ? null : _samplers[target.$1]!.latest(target.$2);
   }
 
+  @override
+  Future<void> retain(Iterable<String> instances) async {
+    final Map<ConsumerProfile, List<String>> names =
+        <ConsumerProfile, List<String>>{
+          for (final ConsumerProfile profile in profiles) profile: <String>[],
+        };
+    for (final String instance in instances) {
+      final (ConsumerProfile, String)? target = _target(instance);
+      if (target != null) names[target.$1]?.add(target.$2);
+    }
+    for (final ConsumerProfile profile in profiles) {
+      await _samplers[profile]!.retain(names[profile]!);
+    }
+  }
+
   MonitorSnapshot snapshot({
     List<MonitorNetworkGroup> networks = const <MonitorNetworkGroup>[],
     Map<String, String> advertisedEndpoints = const <String, String>{},

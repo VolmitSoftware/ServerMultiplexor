@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,11 +8,16 @@ final class PterodactylSmbCommandResult {
     required this.exitCode,
     required this.stdout,
     required this.stderr,
+    this.timedOut = false,
   });
 
   final int exitCode;
   final String stdout;
   final String stderr;
+
+  /// True when [PterodactylSmbProcessRunner.runWatched] stopped the command
+  /// because it reported no progress within its inactivity timeout.
+  final bool timedOut;
 
   String get diagnostic {
     final String raw = stderr.trim().isNotEmpty ? stderr.trim() : stdout.trim();
@@ -35,12 +41,27 @@ abstract interface class PterodactylSmbProcessHandle {
   bool kill([ProcessSignal signal = ProcessSignal.sigterm]);
 }
 
+/// Decides whether one output line shows that a watched command advanced.
+typedef PterodactylSmbProgressFilter =
+    bool Function(String line, {required bool stderr});
+
 abstract interface class PterodactylSmbProcessRunner {
   Future<PterodactylSmbCommandResult> run(
     String executable,
     List<String> arguments, {
     Map<String, String>? environment,
     String? stdinText,
+  });
+
+  /// Runs a long transfer and stops it once [isProgress] has accepted no
+  /// output line for [inactivityTimeout]. stdout is kept whole; stderr keeps
+  /// only its most recent output.
+  Future<PterodactylSmbCommandResult> runWatched(
+    String executable,
+    List<String> arguments, {
+    Map<String, String>? environment,
+    required Duration inactivityTimeout,
+    required PterodactylSmbProgressFilter isProgress,
   });
 
   Future<PterodactylSmbProcessHandle> start(
@@ -112,6 +133,99 @@ final class DartIoPterodactylSmbProcessRunner
   }
 
   @override
+  Future<PterodactylSmbCommandResult> runWatched(
+    String executable,
+    List<String> arguments, {
+    Map<String, String>? environment,
+    required Duration inactivityTimeout,
+    required PterodactylSmbProgressFilter isProgress,
+  }) async {
+    final Process process;
+    try {
+      process = await Process.start(
+        executable,
+        arguments,
+        environment: environment,
+        includeParentEnvironment: true,
+        mode: ProcessStartMode.normal,
+        runInShell: false,
+      );
+    } on ProcessException catch (error) {
+      return PterodactylSmbCommandResult(
+        exitCode: 127,
+        stdout: '',
+        stderr: error.message,
+      );
+    }
+    await process.stdin.close();
+    bool timedOut = false;
+    Timer? forceKill;
+    Timer? idle;
+    void arm() {
+      idle?.cancel();
+      idle = Timer(inactivityTimeout, () {
+        timedOut = true;
+        process.kill();
+        forceKill = Timer(_watchedKillGrace, () {
+          process.kill(ProcessSignal.sigkill);
+        });
+      });
+    }
+
+    final StringBuffer stdoutText = StringBuffer();
+    final _OutputTail stderrTail = _OutputTail(_watchedStderrLimit);
+    void observe(String line, {required bool stderr}) {
+      if (!timedOut && isProgress(line, stderr: stderr)) arm();
+    }
+
+    arm();
+    final Completer<void> stdoutDone = Completer<void>();
+    final Completer<void> stderrDone = Completer<void>();
+    final StreamSubscription<String> stdoutLines = process.stdout
+        .transform(utf8.decoder)
+        .map((String chunk) {
+          stdoutText.write(chunk);
+          return chunk;
+        })
+        .transform(const LineSplitter())
+        .listen(
+          (String line) => observe(line, stderr: false),
+          onDone: stdoutDone.complete,
+          onError: (Object _) {},
+        );
+    final StreamSubscription<String> stderrLines = process.stderr
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(
+          (String line) {
+            stderrTail.add(line);
+            observe(line, stderr: true);
+          },
+          onDone: stderrDone.complete,
+          onError: (Object _) {},
+        );
+    try {
+      final int exitCode = await process.exitCode;
+      // A grandchild that inherited the pipes must not hold the result open.
+      await Future.wait<void>(<Future<void>>[
+        stdoutDone.future,
+        stderrDone.future,
+      ]).timeout(_watchedDrainGrace, onTimeout: () => <void>[]);
+      return PterodactylSmbCommandResult(
+        exitCode: exitCode,
+        stdout: stdoutText.toString(),
+        stderr: stderrTail.toString(),
+        timedOut: timedOut,
+      );
+    } finally {
+      idle?.cancel();
+      forceKill?.cancel();
+      await stdoutLines.cancel();
+      await stderrLines.cancel();
+    }
+  }
+
+  @override
   Future<PterodactylSmbProcessHandle> start(
     String executable,
     List<String> arguments, {
@@ -169,6 +283,31 @@ final class DartIoPterodactylSmbProcessRunner
   @override
   bool killPid(int pid, [ProcessSignal signal = ProcessSignal.sigterm]) =>
       Process.killPid(pid, signal);
+}
+
+const Duration _watchedKillGrace = Duration(seconds: 5);
+const Duration _watchedDrainGrace = Duration(seconds: 2);
+const int _watchedStderrLimit = 64 * 1024;
+
+/// Keeps the newest lines within a character budget; failures are explained
+/// by the last lines a command printed, not the first.
+final class _OutputTail {
+  _OutputTail(this._limit);
+
+  final int _limit;
+  final ListQueue<String> _lines = ListQueue<String>();
+  int _length = 0;
+
+  void add(String line) {
+    _lines.add(line);
+    _length += line.length + 1;
+    while (_length > _limit && _lines.length > 1) {
+      _length -= _lines.removeFirst().length + 1;
+    }
+  }
+
+  @override
+  String toString() => _lines.isEmpty ? '' : '${_lines.join('\n')}\n';
 }
 
 final class _DartIoPterodactylSmbProcessHandle

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:dart_console/dart_console.dart';
 
@@ -36,10 +37,34 @@ class TermIo {
   final List<TermEvent> _queue = <TermEvent>[];
   bool _rawMode = false;
   bool _mouseEnabled = false;
-  StreamSubscription<ProcessSignal>? _sigintSub;
+  final List<StreamSubscription<ProcessSignal>> _signalSubs =
+      <StreamSubscription<ProcessSignal>>[];
   int _signalExitDeferrals = 0;
+  final List<void Function()> _signalExitHooks = <void Function()>[];
 
   void deferSignalExit() => _signalExitDeferrals++;
+
+  /// Runs [hook] before a signal handler exits the process. Hooks must be
+  /// synchronous: exit() follows them in the same turn. Returns the remover.
+  void Function() addSignalExitHook(void Function() hook) {
+    _signalExitHooks.add(hook);
+    return () => _signalExitHooks.remove(hook);
+  }
+
+  /// Runs and drops every exit hook. For signal handlers about to exit.
+  void runSignalExitHooks() {
+    final List<void Function()> hooks = List<void Function()>.of(
+      _signalExitHooks,
+    );
+    _signalExitHooks.clear();
+    for (final void Function() hook in hooks) {
+      try {
+        hook();
+      } catch (_) {
+        // One failing cleanup must not keep the others from running.
+      }
+    }
+  }
 
   void resumeSignalExit() {
     if (_signalExitDeferrals > 0) _signalExitDeferrals--;
@@ -47,7 +72,7 @@ class TermIo {
 
   /// True while the app is drawing on the alternate screen buffer. Set by
   /// whoever wrote `\x1B[?1049h` so [restoreTerminal] — and therefore the
-  /// Ctrl+C handler installed by [installSignalRestore] — hands the primary
+  /// signal handlers installed by [installSignalRestore] — hands the primary
   /// screen back instead of leaving the user staring at a dead dashboard.
   bool altScreenActive = false;
 
@@ -184,6 +209,139 @@ class TermIo {
     return null;
   }
 
+  _InputPump? _pump;
+  Completer<void>? _inputWaiter;
+  bool _pumpFailed = false;
+
+  /// Moves stdin reads onto a helper isolate, so [readEventAsync] can wait
+  /// for input without blocking this one. A blocking [readEventTimeout]
+  /// stalls every subprocess exit and timer here until it returns.
+  ///
+  /// Requires raw mode, and [stopInputPump] before raw mode is left: a
+  /// helper still reading in cooked mode would swallow the next prompt's
+  /// line. Returns false where reads stay synchronous (the Windows console,
+  /// whose reader state lives in this isolate, or no terminal at all).
+  Future<bool> startInputPump() async {
+    if (_pump != null) {
+      return true;
+    }
+    if (!hasTerminal || !_rawMode || _viaWindows) {
+      return false;
+    }
+    final _InputPump pump = _InputPump();
+    _pumpFailed = false;
+    pump.inbox.listen((Object? message) {
+      if (message is SendPort) {
+        pump.control.complete(message);
+      } else if (message is int && message != _pumpFailedSignal) {
+        _acceptPumped(message);
+      } else {
+        // A read error, or the exit notice (null) of a reader that stopped
+        // or died. Unless stopInputPump asked for it, input is over.
+        if (message == null) {
+          pump.inbox.close();
+          pump.exited.complete();
+          if (!pump.control.isCompleted) {
+            pump.control.completeError(StateError('stdin reader exited'));
+          }
+        }
+        if (!pump.stopping) {
+          _pumpFailed = true;
+          _inputWaiter?.complete();
+          _inputWaiter = null;
+        }
+      }
+    });
+    try {
+      pump.isolate = await Isolate.spawn<SendPort>(
+        _pumpStdin,
+        pump.inbox.sendPort,
+        onExit: pump.inbox.sendPort,
+        debugName: 'stdin',
+      );
+      await pump.control.future;
+    } on Object {
+      pump.stopping = true;
+      pump.inbox.close();
+      return false;
+    }
+    _pump = pump;
+    return true;
+  }
+
+  /// Stops the helper reader and waits for its last read to return. Input
+  /// it forwarded that nobody consumed is dropped, as [drainInput] would.
+  Future<void> stopInputPump() async {
+    final _InputPump? pump = _pump;
+    if (pump == null) {
+      return;
+    }
+    _pump = null;
+    pump.stopping = true;
+    (await pump.control.future).send(null);
+    try {
+      // A raw-mode read returns within one idle tick.
+      await pump.exited.future.timeout(const Duration(seconds: 1));
+    } on TimeoutException {
+      pump.isolate?.kill(priority: Isolate.immediate);
+    }
+    _parser.timeout();
+    _queue.clear();
+  }
+
+  /// Like [readEventTimeout], but waits on the [startInputPump] reader
+  /// without blocking, and also returns null as soon as [wake] completes.
+  /// Without a running reader it is [readEventTimeout] itself.
+  Future<TermEvent?> readEventAsync(
+    Duration timeout, {
+    Future<void>? wake,
+  }) async {
+    if (_queue.isNotEmpty) {
+      return _queue.removeAt(0);
+    }
+    if (_pump == null) {
+      return readEventTimeout(timeout);
+    }
+    if (_pumpFailed) {
+      throw const TermInputUnavailable();
+    }
+    final Completer<void> waiter = Completer<void>();
+    void release() {
+      if (!waiter.isCompleted) waiter.complete();
+    }
+
+    _inputWaiter = waiter;
+    final Timer timer = Timer(timeout, release);
+    unawaited(wake?.then((_) => release()));
+    await waiter.future;
+    timer.cancel();
+    if (identical(_inputWaiter, waiter)) {
+      _inputWaiter = null;
+    }
+    if (_queue.isNotEmpty) {
+      return _queue.removeAt(0);
+    }
+    if (_pumpFailed) {
+      throw const TermInputUnavailable();
+    }
+    return null;
+  }
+
+  void _acceptPumped(int byte) {
+    if (byte == _pumpIdle) {
+      // The helper's VTIME silence tick: resolve a pending bare ESC.
+      final TermEvent? resolved = _parser.timeout();
+      if (resolved != null) _queue.add(resolved);
+    } else {
+      _queue.addAll(_parser.add(byte));
+    }
+    if (_queue.isNotEmpty) {
+      final Completer<void>? waiter = _inputWaiter;
+      _inputWaiter = null;
+      if (waiter != null && !waiter.isCompleted) waiter.complete();
+    }
+  }
+
   /// Discards all pending input. Call after background work so keystrokes
   /// typed while the app was busy cannot trigger menu actions.
   void drainInput() {
@@ -270,8 +428,10 @@ class TermIo {
   /// Restores the terminal to a sane state and releases the signal watch
   /// so the VM can exit. Safe to call repeatedly.
   void restoreTerminal() {
-    _sigintSub?.cancel();
-    _sigintSub = null;
+    for (final StreamSubscription<ProcessSignal> sub in _signalSubs) {
+      sub.cancel();
+    }
+    _signalSubs.clear();
     disableMouse();
     if (altScreenActive) {
       // Leave the alternate screen before anything else so the restored
@@ -297,14 +457,43 @@ class TermIo {
 
   /// Restores the terminal before dying on Ctrl+C delivered while the app
   /// is in cooked mode (during raw-mode menus Ctrl+C arrives as a byte and
-  /// is handled by the UI instead).
+  /// is handled by the UI instead), on SIGTERM, and on SIGHUP.
+  ///
+  /// [deferSignalExit] holds off SIGINT and SIGTERM while a caller finishes
+  /// its own cleanup. A hangup never waits: the terminal is already gone.
   void installSignalRestore() {
-    _sigintSub ??= ProcessSignal.sigint.watch().listen((ProcessSignal _) {
-      if (_signalExitDeferrals > 0) return;
-      restoreTerminal();
-      stdout.writeln();
-      exit(130);
-    });
+    if (_signalSubs.isNotEmpty) {
+      return;
+    }
+    _watchSignal(ProcessSignal.sigint, 130, deferrable: true);
+    if (!Platform.isWindows) {
+      _watchSignal(ProcessSignal.sigterm, 143, deferrable: true);
+    }
+    _watchSignal(ProcessSignal.sighup, 129, deferrable: false);
+  }
+
+  void _watchSignal(
+    ProcessSignal signal,
+    int exitCode, {
+    required bool deferrable,
+  }) {
+    _signalSubs.add(
+      signal.watch().listen(
+        (ProcessSignal _) {
+          if (deferrable && _signalExitDeferrals > 0) return;
+          runSignalExitHooks();
+          try {
+            restoreTerminal();
+            stdout.writeln();
+          } catch (_) {
+            // A hung-up terminal can refuse the restore; exit regardless.
+          }
+          exit(exitCode);
+        },
+        // Platforms without this signal report it here rather than on watch.
+        onError: (Object _) {},
+      ),
+    );
   }
 
   int get terminalColumns => stdout.hasTerminal ? stdout.terminalColumns : 100;
@@ -325,4 +514,50 @@ class TermInputUnavailable implements Exception {
 
   @override
   String toString() => 'Terminal input is no longer readable';
+}
+
+/// Messages from the [TermIo.startInputPump] helper besides input bytes.
+const int _pumpIdle = -1;
+const int _pumpFailedSignal = -2;
+
+/// The main-isolate end of one [TermIo.startInputPump] reader.
+final class _InputPump {
+  final ReceivePort inbox = ReceivePort();
+  final Completer<SendPort> control = Completer<SendPort>();
+  final Completer<void> exited = Completer<void>();
+  Isolate? isolate;
+  bool stopping = false;
+}
+
+/// The helper isolate behind [TermIo.startInputPump]: forwards each stdin
+/// byte, and [_pumpIdle] for each raw-mode silence tick, until any message
+/// arrives on the port it hands back.
+Future<void> _pumpStdin(SendPort out) async {
+  final ReceivePort control = ReceivePort();
+  bool running = true;
+  control.listen((Object? _) => running = false);
+  out.send(control.sendPort);
+  final Stopwatch read = Stopwatch()..start();
+  while (running) {
+    read.reset();
+    final int byte;
+    try {
+      byte = stdin.readByteSync();
+    } on StdinException {
+      out.send(_pumpFailedSignal);
+      break;
+    } on OSError {
+      out.send(_pumpFailedSignal);
+      break;
+    }
+    out.send(byte < 0 ? _pumpIdle : byte);
+    // Each pass yields so a stop request is seen within one read. A read
+    // that came back empty at once (a hung-up terminal) must not spin.
+    await Future<void>.delayed(
+      byte < 0 && read.elapsedMilliseconds < 50
+          ? const Duration(milliseconds: 50)
+          : Duration.zero,
+    );
+  }
+  control.close();
 }

@@ -106,6 +106,97 @@ void main() {
       expect(server.acceptCount, 2);
     });
 
+    test(
+      'collects a reply split across frames without poisoning the next',
+      () async {
+        final String long = List<String>.generate(
+          2500,
+          (int index) => 'line $index',
+        ).join('\n');
+        final FakeRcon server = await FakeRcon.start(
+          password: 'secret',
+          onCommand: (String command) => command == 'help' ? long : 'ready',
+        );
+        addTearDown(server.close);
+        final RconConnectionPool pool = RconConnectionPool();
+        addTearDown(pool.disposeAll);
+
+        expect(long.length, greaterThan(3 * 4096));
+        expect(
+          await pool.command('127.0.0.1', server.port, 'secret', 'help'),
+          long,
+        );
+        expect(
+          await pool.command('127.0.0.1', server.port, 'secret', 'list'),
+          'ready',
+        );
+        expect(server.acceptCount, 1);
+      },
+    );
+
+    test('sends and reads UTF-8 both ways', () async {
+      final List<String> commands = <String>[];
+      final FakeRcon server = await FakeRcon.start(
+        password: 'secret',
+        onCommand: (String command) {
+          commands.add(command);
+          return command == 'tps'
+              ? '§6TPS from last 1m, 5m, 15m: §212.5, §a20.0, §a20.0'
+              : '[Server] Grüße';
+        },
+      );
+      addTearDown(server.close);
+      final RconConnectionPool pool = RconConnectionPool();
+      addTearDown(pool.disposeAll);
+
+      expect(
+        await pool.command('127.0.0.1', server.port, 'secret', 'say Grüße'),
+        '[Server] Grüße',
+      );
+      expect(
+        parseTps(await pool.command('127.0.0.1', server.port, 'secret', 'tps')),
+        12.5,
+      );
+      expect(commands, <String>['say Grüße', 'tps']);
+      expect(server.acceptCount, 1);
+    });
+
+    test(
+      'a malformed frame drops the connection instead of throwing',
+      () async {
+        bool malformed = true;
+        final FakeRcon server = await FakeRcon.start(
+          password: 'secret',
+          response: 'ready',
+          // A declared length of 4 is shorter than the 10-byte frame minimum.
+          rawReply: (String command) {
+            if (!malformed) return null;
+            malformed = false;
+            return <int>[4, 0, 0, 0, 2, 0, 0, 0];
+          },
+        );
+        addTearDown(server.close);
+        final RconConnectionPool pool = RconConnectionPool();
+        addTearDown(pool.disposeAll);
+
+        expect(
+          await pool.command(
+            '127.0.0.1',
+            server.port,
+            'secret',
+            'tps',
+            timeout: const Duration(milliseconds: 300),
+          ),
+          isNull,
+        );
+        expect(
+          await pool.command('127.0.0.1', server.port, 'secret', 'tps'),
+          'ready',
+        );
+        expect(server.acceptCount, 2);
+      },
+    );
+
     test('authenticates and returns the command output', () async {
       final FakeRcon server = await FakeRcon.start(
         password: 'secret',
@@ -215,12 +306,13 @@ void main() {
       expect(out, isNull);
     });
 
-    // The CLI's exit path depends on these two facts: a pooled socket really
+    // The CLI's exit path depends on these facts: a pooled socket really
     // closes on disposal (an open one keeps the Dart event loop alive after
-    // main returns), and disposal can happen twice — the interactive monitor
-    // tears the pool down itself, and the runner does it again on the way out.
+    // main returns), nothing opens one afterwards, and disposal can happen
+    // twice: the interactive monitor tears the pool down itself, and the
+    // runner does it again on the way out.
     test(
-      'disposeAll closes the pooled connection and clears the pool',
+      'disposeAll closes the pooled connection and refuses later commands',
       () async {
         final FakeRcon server = await FakeRcon.start(
           password: 'secret',
@@ -244,14 +336,50 @@ void main() {
           describe: 'the server to see the pooled socket close',
         );
 
-        // A cleared pool has nothing to reuse, so the next command dials again.
         expect(
-          parseTps(
-            await pool.command('127.0.0.1', server.port, 'secret', 'tps'),
-          ),
-          20.0,
+          await pool.command('127.0.0.1', server.port, 'secret', 'tps'),
+          isNull,
         );
-        expect(server.acceptCount, 2);
+        expect(server.acceptCount, 1);
+      },
+    );
+
+    test(
+      'a connect that completes after disposeAll is closed at once',
+      () async {
+        final FakeRcon server = await FakeRcon.start(
+          password: 'secret',
+          response: 'TPS from last 1m, 5m, 15m: 20.0, 20.0, 20.0',
+        );
+        addTearDown(server.close);
+        final RconConnectionPool pool = RconConnectionPool();
+        addTearDown(pool.disposeAll);
+
+        final Future<String?> first = pool.command(
+          '127.0.0.1',
+          server.port,
+          'secret',
+          'tps',
+        );
+        final Future<String?> queued = pool.command(
+          '127.0.0.1',
+          server.port,
+          'secret',
+          'tps',
+        );
+        // Microtasks only: the command starts dialing, but the connect cannot
+        // complete until the event loop turns, which is after disposal.
+        for (int turn = 0; turn < 20; turn++) {
+          await Future<void>.microtask(() {});
+        }
+        pool.disposeAll();
+
+        expect(await first, isNull);
+        expect(await queued, isNull);
+        await _waitUntil(
+          () => server.acceptCount == 1 && server.liveClientCount == 0,
+          describe: 'the late socket to be accepted and then closed',
+        );
       },
     );
 
@@ -275,9 +403,10 @@ void main() {
         describe: 'the server to see the pooled socket close',
       );
       expect(
-        parseTps(await pool.command('127.0.0.1', server.port, 'secret', 'tps')),
-        20.0,
+        await pool.command('127.0.0.1', server.port, 'secret', 'tps'),
+        isNull,
       );
+      expect(server.acceptCount, 1);
     });
   });
 }

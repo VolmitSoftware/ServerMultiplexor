@@ -71,6 +71,7 @@ void main() {
       expect(defaults.jobs, inInclusiveRange(1, 4));
       expect(defaults.memoryMiB, greaterThanOrEqualTo(4096));
       expect(defaults.workers, greaterThanOrEqualTo(1));
+      expect(defaults.cacheGiB, 40);
       expect(service.store.limitsFile.existsSync(), isFalse);
     },
   );
@@ -102,10 +103,11 @@ void main() {
         'jobs': 3,
         'memoryMiB': 12288,
         'workers': 6,
+        'cacheGiB': 40,
       });
       expect(
         await reopened.command(
-          <String>['limits', '--jobs', '2'],
+          <String>['limits', '--jobs', '2', '--cache-size', '64'],
           output: (_) {},
           error: fail,
         ),
@@ -116,6 +118,7 @@ void main() {
         'jobs': 2,
         'memoryMiB': 12288,
         'workers': 6,
+        'cacheGiB': 64,
       });
     },
   );
@@ -127,6 +130,7 @@ void main() {
     <String>['--memory', '0'],
     <String>['--memory', '16G'],
     <String>['--workers', '0'],
+    <String>['--cache-size', '0'],
     <String>['--jobs', '2', '--memory', 'invalid'],
   ]) {
     test(
@@ -163,6 +167,13 @@ void main() {
       'workers': 2,
     },
     <String, Object?>{'schema': 1, 'jobs': 1, 'memoryMiB': 8192},
+    <String, Object?>{
+      'schema': 1,
+      'jobs': 1,
+      'memoryMiB': 8192,
+      'workers': 2,
+      'cacheGiB': 0,
+    },
   ]) {
     test('rejects malformed persisted limits $invalid', () {
       projectAtomicJson(service.store.limitsFile, invalid);
@@ -244,12 +255,16 @@ void main() {
         Directory source = Directory(p.join(fixture.path, 'sources', id))
           ..createSync(recursive: true);
         File wrapper = File(p.join(source.path, 'gradlew'))
-          ..writeAsStringSync('#!/bin/sh\nprintf "> Task :build\\n"\n');
+          ..writeAsStringSync(
+            '#!/bin/sh\nif [ -f fail.txt ]; then exit 1; fi\nprintf "> Task :build\\n"\n',
+          );
         expect(
           Process.runSync('chmod', <String>['755', wrapper.path]).exitCode,
           0,
         );
       }
+      File failing = File(p.join(fixture.path, 'sources', 'beta', 'fail.txt'))
+        ..writeAsStringSync('fail');
       projectAtomicJson(service.store.catalogFile, <String, Object?>{
         'projects': <Object?>[
           _project(p.join(fixture.path, 'sources'), 'alpha'),
@@ -273,8 +288,8 @@ void main() {
         'alpha:plugin,beta:plugin',
         '--wait',
         '--json',
-      ]);
-      expect(first['status'], 'succeeded');
+      ], exitCode: 1);
+      expect(first['status'], 'failed');
       expect(first['targets'], <String>[
         'alpha:plugin',
         'alpha:api',
@@ -284,8 +299,6 @@ void main() {
       expect(first['memoryMiB'], 2048);
       expect(first['workers'], 3);
       expect(first['packaging'], 'compact');
-      expect(first['cache'], isFalse);
-      expect(stale.existsSync(), isFalse);
       expect(
         await _settledTree(
           service.store.workDirectory.path,
@@ -293,7 +306,9 @@ void main() {
         ),
         isEmpty,
       );
+      expect(stale.existsSync(), isFalse);
 
+      failing.deleteSync();
       projectAtomicJson(
         service.store.limitsFile,
         ProjectBuildLimits(jobs: 1, memoryMiB: 4096, workers: 4).toJson(),
@@ -305,12 +320,18 @@ void main() {
         '--json',
       ]);
       expect(retry['status'], 'succeeded');
+      expect(retry['retryOf'], first['id']);
+      expect(retry['targets'], <String>['alpha:api', 'beta:plugin']);
+      Map<String, Object?> reused = projectObject(
+        (retry['jobs'] as List<Object?>).first,
+      );
+      expect(reused['reusedFrom'], first['id']);
       expect(retry['jobsLimit'], 2);
       expect(retry['memoryMiB'], 2048);
       expect(retry['workers'], 3);
       expect(retry['packaging'], 'compact');
 
-      service.storage.saveKeepDownloads(true);
+      failing.writeAsStringSync('fail');
       Map<String, Object?> overridden =
           await _runCli(executable, service, <String>[
             'build',
@@ -326,14 +347,14 @@ void main() {
             '2',
             '--wait',
             '--json',
-          ]);
-      expect(overridden['status'], 'succeeded');
+          ], exitCode: 1);
+      expect(overridden['status'], 'failed');
       expect(overridden['targets'], <String>['alpha:api', 'beta:plugin']);
       expect(overridden['jobsLimit'], 1);
       expect(overridden['memoryMiB'], 1024);
       expect(overridden['workers'], 2);
       expect(overridden['packaging'], 'local');
-      expect(overridden['cache'], isTrue);
+      failing.deleteSync();
       Map<String, Object?> localRetry = await _runCli(
         executable,
         service,
@@ -352,11 +373,27 @@ void main() {
           ]);
       expect(compactRetry['packaging'], 'compact');
       expect(compactRetry['status'], 'succeeded');
+      ProcessResult nothing = await Process.run(
+        executable,
+        <String>[
+          '--root',
+          service.store.workspace,
+          'projects',
+          'retry',
+          compactRetry['id'] as String,
+        ],
+        environment: <String, String>{...Platform.environment}
+          ..remove('GIT_CONFIG_COUNT'),
+        includeParentEnvironment: false,
+      );
+      expect(nothing.exitCode, 2);
+      expect('${nothing.stderr}', contains('nothing to retry'));
       expect(service.limits().toJson(), <String, Object?>{
         'schema': 1,
         'jobs': 1,
         'memoryMiB': 4096,
         'workers': 4,
+        'cacheGiB': 40,
       });
     },
     skip: Platform.isWindows ? 'Uses a POSIX fixture wrapper' : false,
@@ -364,7 +401,176 @@ void main() {
   );
 
   test(
-    'retry captures current sources when the previous run stopped before capture',
+    'a reused target is copied to its destination again',
+    () async {
+      Directory source = Directory(p.join(fixture.path, 'sources', 'alpha'))
+        ..createSync(recursive: true);
+      File wrapper = File(p.join(source.path, 'gradlew'))
+        ..writeAsStringSync(
+          '#!/bin/sh\nmkdir -p build/libs\nprintf jar > build/libs/alpha.jar\n',
+        );
+      expect(
+        Process.runSync('chmod', <String>['755', wrapper.path]).exitCode,
+        0,
+      );
+      Map<String, Object?> project = _project(
+        p.join(fixture.path, 'sources'),
+        'alpha',
+      );
+      project['targets'] = <Object?>[
+        <String, Object?>{
+          'id': 'plugin',
+          'tasks': <String>['build'],
+          'memoryMiB': 512,
+          'workers': 1,
+          'artifacts': <Object?>[
+            <String, Object?>{
+              'path': 'build/libs/alpha.jar',
+              'role': 'runtime',
+              'platforms': <String>['plugin'],
+              'minecraftVersions': <String>['26.3'],
+            },
+          ],
+        },
+      ];
+      projectAtomicJson(service.store.catalogFile, <String, Object?>{
+        'projects': <Object?>[project],
+      });
+      Directory plugins = Directory(p.join(fixture.path, 'plugins'));
+      expect(
+        await service.command(
+          <String>['destination', 'plugins', '--path', plugins.path],
+          output: (String line) {},
+          error: fail,
+        ),
+        0,
+      );
+      File delivered = File(p.join(plugins.path, 'alpha.jar'));
+      Future<Map<String, Object?>> build() async => projectObject(
+        ((await _runCli(executable, service, <String>[
+                  'build',
+                  'alpha',
+                  '--target',
+                  'plugin',
+                  '--changed',
+                  '--wait',
+                  '--json',
+                ]))['jobs']
+                as List<Object?>)
+            .single,
+      );
+      List<Object?> actions(Map<String, Object?> job) => <Object?>[
+        for (Object? delivery in job['deliveries'] as List<Object?>)
+          for (Object? action
+              in projectObject(delivery)['actions'] as List<Object?>)
+            projectObject(action)['action'],
+      ];
+
+      Map<String, Object?> first = await build();
+      expect(first['reusedFrom'], isNull);
+      expect(delivered.readAsStringSync(), 'jar');
+
+      delivered.deleteSync();
+      Map<String, Object?> missing = await build();
+      expect(missing['reusedFrom'], isNotNull);
+      expect(missing['deliveryStatus'], 'succeeded');
+      expect(actions(missing), <String>['install']);
+      expect(delivered.readAsStringSync(), 'jar');
+
+      DateTime old = DateTime.utc(2020);
+      delivered.setLastModifiedSync(old);
+      Map<String, Object?> identical = await build();
+      expect(identical['reusedFrom'], isNotNull);
+      expect(identical['deliveryStatus'], 'succeeded');
+      expect(actions(identical), <String>['replace']);
+      expect(delivered.readAsStringSync(), 'jar');
+      expect(delivered.lastModifiedSync().isAfter(old), isTrue);
+      expect(
+        identical['currentTask'],
+        'Sources unchanged; copied the last build to its destinations',
+      );
+    },
+    skip: Platform.isWindows ? 'Uses a POSIX fixture wrapper' : false,
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test(
+    'a build started while another runs is queued and built next',
+    () async {
+      Directory source = Directory(p.join(fixture.path, 'sources', 'alpha'))
+        ..createSync(recursive: true);
+      File gate = File(p.join(fixture.path, 'gate'));
+      File wrapper = File(p.join(source.path, 'gradlew'))
+        ..writeAsStringSync(
+          '#!/bin/sh\nwhile [ ! -f "${gate.path}" ]; do sleep 0.1; done\nprintf "> Task :build\\n"\n',
+        );
+      expect(
+        Process.runSync('chmod', <String>['755', wrapper.path]).exitCode,
+        0,
+      );
+      projectAtomicJson(service.store.catalogFile, <String, Object?>{
+        'projects': <Object?>[
+          _project(p.join(fixture.path, 'sources'), 'alpha'),
+        ],
+      });
+      Future<String> start(String target) async {
+        ProcessResult result = await Process.run(
+          executable,
+          <String>[
+            '--root',
+            service.store.workspace,
+            'projects',
+            'build',
+            '--targets',
+            'alpha:$target',
+            '--json',
+          ],
+          environment: <String, String>{...Platform.environment}
+            ..remove('GIT_CONFIG_COUNT'),
+          includeParentEnvironment: false,
+        );
+        expect(result.exitCode, 0, reason: '${result.stderr}');
+        return projectObject(jsonDecode('${result.stdout}'))['id'] as String;
+      }
+
+      String first = await start('plugin');
+      DateTime deadline = DateTime.now().add(const Duration(seconds: 30));
+      while (projectReadJson(service.store.runFile(first))['status'] !=
+          'running') {
+        expect(DateTime.now().isBefore(deadline), isTrue);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      String second = await start('api');
+      await Future<void>.delayed(const Duration(seconds: 6));
+      expect(service.status()['activeRunId'], first);
+      expect(
+        projectObject(
+          (service.status(second)['runs'] as List<Object?>).single,
+        )['status'],
+        'queued',
+      );
+      gate.writeAsStringSync('open');
+      deadline = DateTime.now().add(const Duration(seconds: 60));
+      while (projectReadJson(service.store.runFile(second))['status'] !=
+          'succeeded') {
+        expect(
+          DateTime.now().isBefore(deadline),
+          isTrue,
+          reason: service.store.runFile(second).readAsStringSync(),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      expect(
+        projectReadJson(service.store.runFile(first))['status'],
+        'succeeded',
+      );
+    },
+    skip: Platform.isWindows ? 'Uses a POSIX fixture wrapper' : false,
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
+
+  test(
+    'retry builds current sources when the previous run stopped before capture',
     () async {
       Directory source = Directory(p.join(fixture.path, 'sources', 'alpha'))
         ..createSync(recursive: true);
@@ -413,7 +619,7 @@ void main() {
         '--json',
       ]);
       expect(retry['status'], 'succeeded');
-      expect(retry.containsKey('retryOf'), isFalse);
+      expect(retry['retryOf'], 'run-stopped');
       expect(retry['changed'], isTrue);
       expect(retry['packaging'], 'local');
       expect(projectObject(retry['sourceHashes']).keys, <String>['alpha']);
@@ -463,9 +669,17 @@ List<String> _tree(String root) {
 Future<List<String>> _settledTree(String root, String kept) async {
   DateTime deadline = DateTime.now().add(const Duration(seconds: 30));
   while (true) {
-    List<String> remaining = _tree(
-      root,
-    ).where((String path) => !path.startsWith(kept)).toList();
+    List<String> remaining = _tree(root)
+        .where(
+          (String path) =>
+              !path.startsWith(kept) &&
+              !<String>[
+                'workspaces/',
+                'artifacts/',
+                'source-index/',
+              ].any(path.startsWith),
+        )
+        .toList();
     if (remaining.isEmpty || DateTime.now().isAfter(deadline)) {
       return remaining;
     }
@@ -476,8 +690,9 @@ Future<List<String>> _settledTree(String root, String kept) async {
 Future<Map<String, Object?>> _runCli(
   String executable,
   ProjectBuildService service,
-  List<String> arguments,
-) async {
+  List<String> arguments, {
+  int exitCode = 0,
+}) async {
   ProcessResult result = await Process.run(
     executable,
     <String>['--root', service.store.workspace, 'projects', ...arguments],
@@ -485,7 +700,11 @@ Future<Map<String, Object?>> _runCli(
       ..remove('GIT_CONFIG_COUNT'),
     includeParentEnvironment: false,
   );
-  expect(result.exitCode, 0, reason: '${result.stderr}\n${result.stdout}');
+  expect(
+    result.exitCode,
+    exitCode,
+    reason: '${result.stderr}\n${result.stdout}',
+  );
   Map<String, Object?> response = projectObject(jsonDecode('${result.stdout}'));
   return projectReadJson(service.store.runFile(response['id'] as String));
 }

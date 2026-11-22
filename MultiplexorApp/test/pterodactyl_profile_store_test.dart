@@ -144,4 +144,156 @@ profiles:
       throwsFormatException,
     );
   });
+
+  group('panel address input', () {
+    test('adds https and keeps only the origin', () {
+      final PterodactylPanelAddress address = PterodactylPanelAddress.parse(
+        '  Panel.Example.com:8443/admin/  ',
+      );
+
+      expect(address.origin, Uri.parse('https://panel.example.com:8443'));
+      expect(address.serverIdentifier, isNull);
+    });
+
+    test('strips trailing slashes, queries, and credentials', () {
+      expect(
+        PterodactylPanelAddress.parse(
+          'https://user:pw@panel.example.com///?x=1#top',
+        ).origin,
+        Uri.parse('https://panel.example.com'),
+      );
+    });
+
+    test('keeps the server id from a pasted server link', () {
+      final PterodactylPanelAddress address = PterodactylPanelAddress.parse(
+        'https://panel.example.com/server/1a2b3c4d/files',
+      );
+
+      expect(address.origin, Uri.parse('https://panel.example.com'));
+      expect(address.serverIdentifier, '1a2b3c4d');
+    });
+
+    test('explains why plain http is refused', () {
+      expect(
+        () => PterodactylPanelAddress.parse('http://panel.example.com'),
+        throwsA(
+          isA<FormatException>().having(
+            (FormatException error) => error.message,
+            'message',
+            allOf(contains('https://'), contains('API key')),
+          ),
+        ),
+      );
+    });
+
+    test('rejects empty and host-less input', () {
+      expect(() => PterodactylPanelAddress.parse('  '), throwsFormatException);
+      expect(
+        () => PterodactylPanelAddress.parse('https:///server/x'),
+        throwsFormatException,
+      );
+      expect(
+        () => PterodactylPanelAddress.parse('ftp://panel.example.com'),
+        throwsFormatException,
+      );
+    });
+  });
+
+  group('connection ids from the panel host', () {
+    test('slugs the host into a valid id', () {
+      expect(
+        PterodactylProfile.suggestId(
+          Uri.parse('https://Panel.Example.com:8443'),
+          const <String>[],
+        ),
+        'panel-example-com',
+      );
+    });
+
+    test('adds a numeric suffix when the id is taken', () {
+      expect(
+        PterodactylProfile.suggestId(
+          Uri.parse('https://panel.example.com'),
+          const <String>['panel-example-com', 'panel-example-com-2'],
+        ),
+        'panel-example-com-3',
+      );
+    });
+
+    test('stays within the id length limit', () {
+      final String id = PterodactylProfile.suggestId(
+        Uri.parse('https://${'a' * 70}.example.com'),
+        const <String>[],
+      );
+
+      expect(id.length, lessThanOrEqualTo(64));
+      expect(PterodactylProfile.isValidId(id), isTrue);
+    });
+  });
+
+  group('profile for a connect request', () {
+    final PterodactylProfile existing = PterodactylProfile(
+      id: 'remote',
+      name: 'Production',
+      panelUri: Uri.parse('https://panel.example.com'),
+      trustedCertificatePath: '/etc/multiplexor/panel-ca.pem',
+    );
+
+    test('reuses the profile already pointing at the same panel', () {
+      final PterodactylProfile profile = PterodactylProfile.forConnect(
+        existing: <PterodactylProfile>[existing],
+        origin: Uri.parse('https://panel.example.com'),
+      );
+
+      expect(profile.id, 'remote');
+      expect(profile.name, 'Production');
+      expect(profile.trustedCertificatePath, '/etc/multiplexor/panel-ca.pem');
+    });
+
+    test('keeps name and certificate when only the URL changes', () {
+      final PterodactylProfile profile = PterodactylProfile.forConnect(
+        existing: <PterodactylProfile>[existing],
+        origin: Uri.parse('https://new-panel.example.com'),
+        id: 'remote',
+      );
+
+      expect(profile.origin, 'https://new-panel.example.com');
+      expect(profile.name, 'Production');
+      expect(profile.trustedCertificatePath, '/etc/multiplexor/panel-ca.pem');
+    });
+
+    test('derives id and name from a new host', () {
+      final PterodactylProfile profile = PterodactylProfile.forConnect(
+        existing: <PterodactylProfile>[existing],
+        origin: Uri.parse('https://games.example.org:8443'),
+      );
+
+      expect(profile.id, 'games-example-org');
+      expect(profile.name, 'games.example.org');
+      expect(profile.trustedCertificatePath, isNull);
+    });
+
+    test('a dropped certificate is not carried over', () {
+      final PterodactylProfile profile = PterodactylProfile.forConnect(
+        existing: <PterodactylProfile>[existing],
+        origin: Uri.parse('https://panel.example.com'),
+        keepTrustedCertificate: false,
+      );
+
+      expect(profile.id, 'remote');
+      expect(profile.trustedCertificatePath, isNull);
+    });
+
+    test('explicit name and certificate win', () {
+      final PterodactylProfile profile = PterodactylProfile.forConnect(
+        existing: <PterodactylProfile>[existing],
+        origin: Uri.parse('https://panel.example.com'),
+        name: 'Renamed',
+        trustedCertificatePath: '/tmp/other-ca.pem',
+      );
+
+      expect(profile.name, 'Renamed');
+      expect(profile.trustedCertificatePath, '/tmp/other-ca.pem');
+    });
+  });
 }

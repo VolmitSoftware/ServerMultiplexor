@@ -90,56 +90,62 @@ void projectAtomicJson(File file, Object? value) {
 Map<String, Object?> projectReadJson(File file) =>
     projectObject(jsonDecode(file.readAsStringSync()));
 
-Future<String> copyProjectSources(
-  Directory source,
-  Directory destination, {
-  String? boundary,
-}) async => projectDigest(
-  await _copyProjectTree(
-    source.path,
-    destination.path,
-    boundary: boundary ?? source.path,
-    filterSources: true,
-    capture: true,
-  ),
-);
+class ProjectSourceFile {
+  const ProjectSourceFile({
+    required this.path,
+    required this.size,
+    required this.modified,
+    required this.executable,
+    required this.sha256,
+  });
 
-Future<String> copyProjectSourceInput(
-  String source,
-  String destination, {
-  required String boundary,
-}) async => projectDigest(
-  await _copyProjectTree(
-    source,
-    destination,
-    boundary: boundary,
-    filterSources: false,
-    capture: true,
-  ),
-);
+  /// Resolved file to read; links inside the boundary are followed.
+  final String path;
+  final int size;
+  final int modified;
+  final bool executable;
+  final String sha256;
 
-Future<void> materializeProjectSnapshot(
-  String source,
-  String destination, {
-  required String boundary,
-}) async {
-  await _copyProjectTree(
-    source,
-    destination,
-    boundary: boundary,
-    filterSources: false,
-    capture: false,
-  );
+  String get stamp => '${executable ? 1 : 0}:$sha256';
 }
 
-Future<Map<String, String>> _copyProjectTree(
-  String source,
-  String destination, {
-  required String boundary,
-  required bool filterSources,
-  required bool capture,
+/// A captured listing of a source tree. Files and directories keep traversal
+/// order so the digests stay stable.
+class ProjectSourceTree {
+  ProjectSourceTree._(
+    this.root,
+    this.files,
+    this.directories, {
+    required this.filtered,
+  });
+
+  final String root;
+  final Map<String, ProjectSourceFile> files;
+  final Set<String> directories;
+  final bool filtered;
+
+  late final String hash = projectDigest(<String, String>{
+    if (!filtered)
+      for (String directory in directories) '$directory/': 'directory',
+    for (MapEntry<String, ProjectSourceFile> entry in files.entries)
+      entry.key: entry.value.stamp,
+  });
+
+  late final String definitionHash = projectDigest(<String, String>{
+    for (MapEntry<String, ProjectSourceFile> entry in files.entries)
+      if (projectDefinitionFile(entry.key)) entry.key: entry.value.sha256,
+  });
+}
+
+/// Lists and hashes [source] without copying it. Hashes in [cache] are reused
+/// while a file's size, timestamp and mode match.
+Future<ProjectSourceTree> indexProjectSources(
+  String source, {
+  String? boundary,
+  bool filterSources = true,
+  File? cache,
 }) async {
-  String allowed = Directory(boundary).resolveSymbolicLinksSync();
+  String allowed = Directory(boundary ?? source).resolveSymbolicLinksSync();
   String originRoot = File(source).resolveSymbolicLinksSync();
   if (originRoot != allowed && !p.isWithin(allowed, originRoot)) {
     throw FileSystemException(
@@ -148,19 +154,20 @@ Future<Map<String, String>> _copyProjectTree(
     );
   }
   Set<String> ignored = filterSources
-      ? await _ignoredSourcePaths(Directory(source))
+      ? await _ignoredSourcePaths(Directory(originRoot))
       : <String>{};
-  Map<String, String> hashes = <String, String>{};
-  List<String> executableFiles = <String>[];
+  Map<String, Object?> previous = _readIndexCache(cache);
+  Map<String, Object?> recorded = <String, Object?>{};
+  bool changed = false;
+  Map<String, ProjectSourceFile> files = <String, ProjectSourceFile>{};
+  Set<String> directories = <String>{};
   int visited = 0;
   Future<void> visit(
     String origin,
     String relative,
     Set<String> ancestors,
   ) async {
-    if (!capture && ++visited % 128 == 0) {
-      await Future<void>.delayed(Duration.zero);
-    }
+    if (++visited % 128 == 0) await Future<void>.delayed(Duration.zero);
     if (ignored.contains(p.normalize(p.absolute(origin)))) return;
     FileSystemEntityType type = FileSystemEntity.typeSync(
       origin,
@@ -180,20 +187,18 @@ Future<Map<String, String>> _copyProjectTree(
       if (ancestors.contains(resolved)) {
         throw FileSystemException('Cyclic source directory', origin);
       }
-      Directory(p.join(destination, relative)).createSync(recursive: true);
-      if (capture && !filterSources) {
-        hashes['$relative/'] = 'directory';
-      }
+      directories.add(relative);
       List<FileSystemEntity> entries =
           Directory(resolved).listSync(followLinks: false)..sort(
             (FileSystemEntity a, FileSystemEntity b) =>
                 a.path.compareTo(b.path),
           );
       for (FileSystemEntity entry in entries) {
-        if (!filterSources || projectSourceEntry(p.basename(entry.path))) {
+        String name = p.basename(entry.path);
+        if (!filterSources || projectSourceEntry(name)) {
           await visit(
             entry.path,
-            p.join(relative, p.basename(entry.path)),
+            relative.isEmpty ? name : p.join(relative, name),
             <String>{...ancestors, resolved},
           );
         }
@@ -203,43 +208,272 @@ Future<Map<String, String>> _copyProjectTree(
     if (before.type != FileSystemEntityType.file) {
       throw FileSystemException('Unsupported source entry', origin);
     }
-    File output = File(p.join(destination, relative));
-    output.parent.createSync(recursive: true);
-    await cloneProjectFile(File(resolved), output);
-    String? hash = capture ? await projectFileHash(output) : null;
-    FileStat after = FileStat.statSync(resolved);
-    if (after.size != before.size ||
-        after.modified != before.modified ||
-        output.lengthSync() != before.size ||
-        (capture && hash != await projectFileHash(File(resolved)))) {
-      throw FileSystemException(
-        'Source changed during capture; retry the build',
-        origin,
-      );
+    Map<String, Object?> stat = <String, Object?>{
+      'size': before.size,
+      'modified': before.modified.microsecondsSinceEpoch,
+      'mode': before.mode,
+    };
+    Object? known = previous[relative];
+    String? hash =
+        known is Map<String, Object?> &&
+            known['size'] == stat['size'] &&
+            known['modified'] == stat['modified'] &&
+            known['mode'] == stat['mode'] &&
+            known['sha256'] is String
+        ? known['sha256'] as String
+        : null;
+    if (hash == null) {
+      changed = true;
+      hash = await projectFileHash(File(resolved));
+      FileStat after = FileStat.statSync(resolved);
+      if (after.size != before.size || after.modified != before.modified) {
+        throw FileSystemException(
+          'Source changed during capture; retry the build',
+          origin,
+        );
+      }
     }
-    if (capture) {
-      hashes[relative] = '${before.mode & 0x49 == 0 ? 0 : 1}:$hash';
-    }
-    if (!Platform.isWindows && before.mode & 0x49 != 0) {
-      executableFiles.add(output.path);
-    }
+    recorded[relative] = <String, Object?>{...stat, 'sha256': hash};
+    files[relative] = ProjectSourceFile(
+      path: resolved,
+      size: before.size,
+      modified: before.modified.microsecondsSinceEpoch,
+      executable: before.mode & 0x49 != 0,
+      sha256: hash,
+    );
   }
 
-  await visit(originRoot, filterSources ? '.' : '', <String>{});
-  for (int index = 0; index < executableFiles.length; index += 100) {
+  await visit(originRoot, '', <String>{});
+  if (cache != null && (changed || recorded.length != previous.length)) {
+    cache.parent.createSync(recursive: true);
+    File temporary = File('${cache.path}.$pid.tmp')
+      ..writeAsStringSync(
+        jsonEncode(<String, Object?>{'schema': 1, 'files': recorded}),
+        flush: true,
+      );
+    temporary.renameSync(cache.path);
+  }
+  return ProjectSourceTree._(
+    originRoot,
+    files,
+    directories,
+    filtered: filterSources,
+  );
+}
+
+Map<String, Object?> _readIndexCache(File? cache) {
+  if (cache == null || !cache.existsSync()) return const <String, Object?>{};
+  try {
+    Object? saved = jsonDecode(cache.readAsStringSync());
+    if (saved is Map<String, Object?> &&
+        saved['schema'] == 1 &&
+        saved['files'] is Map<String, Object?>) {
+      return saved['files'] as Map<String, Object?>;
+    }
+  } on Exception {
+    // A damaged or vanished cache only costs a full rehash.
+  }
+  return const <String, Object?>{};
+}
+
+/// Mirrors [tree] into [destination]. [installed] is updated after each copy
+/// and removal, so a failed sync leaves it accurate. Only recorded paths are
+/// removed, so build output survives.
+Future<void> syncProjectTree(
+  ProjectSourceTree tree,
+  String destination, {
+  Map<String, String>? installed,
+}) async {
+  Map<String, String> record = installed ?? <String, String>{};
+  String target(String relative) =>
+      relative.isEmpty ? destination : p.join(destination, relative);
+  // Removal runs first: on a case-insensitive volume a case-only rename
+  // shares the old path, so removing after copying would delete the copy.
+  for (String relative
+      in record.keys
+          .where((String relative) => !tree.files.containsKey(relative))
+          .toList()) {
+    String path = target(relative);
+    FileSystemEntityType type = FileSystemEntity.typeSync(
+      path,
+      followLinks: false,
+    );
+    if (type == FileSystemEntityType.file ||
+        type == FileSystemEntityType.link) {
+      File(path).deleteSync();
+    }
+    record.remove(relative);
+    String parent = p.dirname(relative);
+    while (parent != '.' && !tree.directories.contains(parent)) {
+      try {
+        Directory(target(parent)).deleteSync();
+      } on FileSystemException {
+        break;
+      }
+      parent = p.dirname(parent);
+    }
+  }
+  for (String directory in tree.directories) {
+    String path = target(directory);
+    FileSystemEntityType type = FileSystemEntity.typeSync(
+      path,
+      followLinks: false,
+    );
+    if (type == FileSystemEntityType.directory) continue;
+    if (type != FileSystemEntityType.notFound) _deleteEntry(path, type);
+    Directory(path).createSync(recursive: true);
+  }
+  Map<String, ProjectSourceFile> executables = <String, ProjectSourceFile>{};
+  int visited = 0;
+  for (MapEntry<String, ProjectSourceFile> entry in tree.files.entries) {
+    if (++visited % 128 == 0) await Future<void>.delayed(Duration.zero);
+    ProjectSourceFile file = entry.value;
+    String path = target(entry.key);
+    if (projectInstalledCurrent(path, file, record[entry.key])) continue;
+    _expectCaptured(file);
+    FileSystemEntityType type = FileSystemEntity.typeSync(
+      path,
+      followLinks: false,
+    );
+    if (type != FileSystemEntityType.notFound) _deleteEntry(path, type);
+    record.remove(entry.key);
+    File output = File(path);
+    output.parent.createSync(recursive: true);
+    await cloneProjectFile(File(file.path), output);
+    _expectCaptured(file);
+    if (output.lengthSync() != file.size) {
+      throw FileSystemException(
+        'Source changed after it was captured; retry the build',
+        file.path,
+      );
+    }
+    if (!Platform.isWindows && file.executable) {
+      executables[entry.key] = file;
+    } else {
+      record[entry.key] = _installedRecord(file, output.statSync());
+    }
+  }
+  List<String> pending = executables.keys.toList();
+  for (int index = 0; index < pending.length; index += 100) {
+    List<String> batch = pending.skip(index).take(100).toList();
     ProcessResult result = await Process.run('chmod', <String>[
       '755',
-      ...executableFiles.skip(index).take(100),
+      for (String relative in batch) target(relative),
     ]);
     if (result.exitCode != 0) {
       throw FileSystemException(
         'Could not preserve executable source files',
-        source,
+        tree.root,
+      );
+    }
+    for (String relative in batch) {
+      record[relative] = _installedRecord(
+        executables[relative]!,
+        File(target(relative)).statSync(),
       );
     }
   }
-  return hashes;
 }
+
+/// Whether the copy at [path] is the one [record] says was installed for
+/// [file]. The record holds the copy's timestamp, so a source a build task
+/// rewrote in place gets copied again even at the same length.
+bool projectInstalledCurrent(
+  String path,
+  ProjectSourceFile file,
+  String? record,
+) {
+  if (record == null ||
+      FileSystemEntity.typeSync(path, followLinks: false) !=
+          FileSystemEntityType.file) {
+    return false;
+  }
+  FileStat copy = FileStat.statSync(path);
+  return copy.size == file.size && record == _installedRecord(file, copy);
+}
+
+String _installedRecord(ProjectSourceFile file, FileStat copy) =>
+    '${file.stamp}:${copy.modified.microsecondsSinceEpoch}';
+
+/// Copies the [paths] of [tree] into [store] by content hash and returns
+/// [tree] reading them from there, so later source edits cannot reach a build.
+/// A file changed since indexing keeps reading the source; the sync reports it.
+Future<ProjectSourceTree> snapshotProjectSources(
+  ProjectSourceTree tree,
+  Directory store,
+  Iterable<String> paths,
+) async {
+  store.createSync(recursive: true);
+  Map<String, ProjectSourceFile> files = <String, ProjectSourceFile>{
+    ...tree.files,
+  };
+  int visited = 0;
+  for (String relative in paths) {
+    if (++visited % 128 == 0) await Future<void>.delayed(Duration.zero);
+    ProjectSourceFile file = tree.files[relative]!;
+    File copy = File(p.join(store.path, file.sha256));
+    if (!copy.existsSync() && !await _snapshotFile(file, copy)) continue;
+    FileStat stat = copy.statSync();
+    files[relative] = ProjectSourceFile(
+      path: copy.path,
+      size: stat.size,
+      modified: stat.modified.microsecondsSinceEpoch,
+      executable: file.executable,
+      sha256: file.sha256,
+    );
+  }
+  return ProjectSourceTree._(
+    tree.root,
+    files,
+    tree.directories,
+    filtered: tree.filtered,
+  );
+}
+
+Future<bool> _snapshotFile(ProjectSourceFile file, File copy) async {
+  File temporary = File('${copy.path}.tmp');
+  try {
+    if (temporary.existsSync()) temporary.deleteSync();
+    _expectCaptured(file);
+    await cloneProjectFile(File(file.path), temporary);
+    _expectCaptured(file);
+    if (temporary.lengthSync() != file.size) return false;
+    temporary.renameSync(copy.path);
+    return true;
+  } on FileSystemException {
+    return false;
+  } finally {
+    if (temporary.existsSync()) temporary.deleteSync();
+  }
+}
+
+void _expectCaptured(ProjectSourceFile file) {
+  FileStat current = FileStat.statSync(file.path);
+  if (current.type != FileSystemEntityType.file ||
+      current.size != file.size ||
+      current.modified.microsecondsSinceEpoch != file.modified) {
+    throw FileSystemException(
+      'Source changed after it was captured; retry the build',
+      file.path,
+    );
+  }
+}
+
+void _deleteEntry(String path, FileSystemEntityType type) {
+  if (type == FileSystemEntityType.directory) {
+    Directory(path).deleteSync(recursive: true);
+  } else {
+    File(path).deleteSync();
+  }
+}
+
+bool projectDefinitionFile(String relative) =>
+    relative.endsWith('.gradle') ||
+    relative.endsWith('.gradle.kts') ||
+    relative.endsWith('.properties') ||
+    relative.endsWith('.json') ||
+    relative.endsWith('.toml') ||
+    p.split(relative).contains('buildSrc');
 
 Future<Set<String>> _ignoredSourcePaths(Directory source) async {
   Directory current = source.absolute;
@@ -285,19 +519,11 @@ Future<String> projectDefinitionHash(Directory directory) async {
       );
     for (FileSystemEntity entry in entries) {
       if (!projectSourceEntry(p.basename(entry.path))) continue;
+      String relative = p.relative(entry.path, from: directory.path);
       if (entry is Directory) {
         await visit(entry);
-      } else if (entry is File &&
-          (entry.path.endsWith('.gradle') ||
-              entry.path.endsWith('.gradle.kts') ||
-              entry.path.endsWith('.properties') ||
-              entry.path.endsWith('.json') ||
-              entry.path.endsWith('.toml') ||
-              p
-                  .split(p.relative(entry.path, from: directory.path))
-                  .contains('buildSrc'))) {
-        hashes[p.relative(entry.path, from: directory.path)] =
-            await projectFileHash(entry);
+      } else if (entry is File && projectDefinitionFile(relative)) {
+        hashes[relative] = await projectFileHash(entry);
       }
     }
   }
@@ -338,18 +564,6 @@ const Map<String, String> projectBuildProperties = <String, String>{
 
 const String projectBudgetInit = r'''
 import org.gradle.api.tasks.testing.Test
-gradle.settingsEvaluated { settings ->
-    String cache = System.getenv('MULTIPLEXOR_TASK_CACHE')
-    if (cache != null && !cache.isBlank()) {
-        settings.buildCache {
-            local {
-                directory = new File(cache)
-                enabled = true
-                push = true
-            }
-        }
-    }
-}
 gradle.projectsEvaluated {
     allprojects {
         tasks.withType(Test).configureEach {

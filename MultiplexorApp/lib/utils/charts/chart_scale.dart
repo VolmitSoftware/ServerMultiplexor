@@ -217,24 +217,30 @@ List<ChartTick> _planTicks({
 }
 
 /// Formats [value] for a tick label: trailing `.0` is trimmed (`5.0` ->
-/// `5`), and if the result is wider than 6 characters, the fractional part
-/// is dropped rather than the leading digits (`123457.5` -> `123457`).
+/// `5`), and a result wider than 6 characters keeps as many decimals as
+/// still fit, rounded (`2.441406` -> `2.4414`), dropping the fraction
+/// rather than the leading digits when none do (`123457.5` -> `123457`).
 String _formatTickLabel(double value) {
   final double rounded = double.parse(value.toStringAsFixed(6));
-  String label = rounded.toString();
-  if (label.contains('.')) {
-    label = label.replaceFirst(RegExp(r'0+$'), '');
-    if (label.endsWith('.')) {
-      label = label.substring(0, label.length - 1);
-    }
-  }
+  String label = _trimFraction(rounded.toString());
   if (label.length > 6) {
     final int dot = label.indexOf('.');
     if (dot >= 0) {
-      label = label.substring(0, dot);
+      final int decimals = 6 - dot - 1;
+      label = decimals > 0
+          ? _trimFraction(rounded.toStringAsFixed(decimals))
+          : label.substring(0, dot);
     }
   }
   return label;
+}
+
+String _trimFraction(String label) {
+  if (!label.contains('.')) return label;
+  final String trimmed = label.replaceFirst(RegExp(r'0+$'), '');
+  return trimmed.endsWith('.')
+      ? trimmed.substring(0, trimmed.length - 1)
+      : trimmed;
 }
 
 /// A single time-axis label: [column] is its zero-based left edge column

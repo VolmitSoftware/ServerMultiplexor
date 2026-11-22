@@ -222,6 +222,15 @@ void main() {
       expect(sample.latencyMs, 42);
     });
 
+    test('NaN and Infinity readings parse to null', () {
+      const String line =
+          'survival\trunning\t25565\tlocked\t4\t20\t1.21.1\tNaN\tisolated'
+          '\t3600\tInfinity\t536870912\t/logs/survival/latest.log\t42';
+      final MetricSample? sample = MetricSample.fromMetricsTsv(line, ts);
+      expect(sample!.tps, isNull);
+      expect(sample.cpuPercent, isNull);
+    });
+
     test('a dashed latency cell parses to null, never zero', () {
       const String line =
           'survival\trunning\t25565\tlocked\t4\t20\t1.21.1\t19.8\tisolated'

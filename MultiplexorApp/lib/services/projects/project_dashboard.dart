@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import '../../utils/terminal/frame_patch.dart';
@@ -12,6 +13,10 @@ import 'project_build_service.dart';
 import 'project_build_limits.dart';
 import 'project_dashboard_model.dart';
 import 'project_dashboard_prompts.dart';
+import 'project_dashboard_summary.dart';
+import 'project_dashboard_tree.dart';
+import 'project_dashboard_view.dart';
+import 'project_remote.dart';
 import 'project_terminal.dart';
 
 typedef ProjectDashboardPrompt =
@@ -27,7 +32,11 @@ class ProjectDashboard {
         loadStatus: service.status,
         loadLimits: service.limits,
         loadDestinations: service.destinations,
+        loadRetained: service.store.retainedTargets,
+        loadState: service.store.dashboardState,
+        saveState: service.store.saveDashboardState,
         command: service.command,
+        remote: PterodactylProjectRemote(service.store.workspace),
       );
 
   ProjectDashboard.withCallbacks({
@@ -36,7 +45,11 @@ class ProjectDashboard {
     required ProjectDashboardCommand command,
     ProjectBuildLimits Function()? loadLimits,
     List<Map<String, Object?>> Function()? loadDestinations,
+    Set<String> Function()? loadRetained,
+    Map<String, Object?> Function()? loadState,
+    void Function(Map<String, Object?>)? saveState,
     ProjectDashboardPrompt? prompt,
+    ProjectRemote? remote,
     ProjectTerminal? terminal,
     MonitorTheme? theme,
     Future<List<String>> Function(String, int)? logReader,
@@ -46,8 +59,17 @@ class ProjectDashboard {
        _loadStatus = loadStatus,
        _loadLimits = loadLimits ?? ProjectBuildLimits.defaults,
        _loadDestinations = loadDestinations ?? (() => <Map<String, Object?>>[]),
+       _loadRetained = loadRetained ?? (() => <String>{}),
+       _loadState = loadState ?? (() => <String, Object?>{}),
+       _saveState = saveState ?? ((Map<String, Object?> state) {}),
        _command = command,
-       _prompt = prompt ?? ProjectDashboardPrompts(command).request,
+       _prompt =
+           prompt ??
+           ProjectDashboardPrompts(
+             command,
+             remote: remote,
+             terminal: terminal,
+           ).request,
        _terminal = terminal ?? const DartProjectTerminal(),
        _theme = theme ?? MonitorTheme.cached,
        _logReader = logReader ?? readLogTail,
@@ -58,6 +80,9 @@ class ProjectDashboard {
   final Map<String, Object?> Function() _loadStatus;
   final ProjectBuildLimits Function() _loadLimits;
   final List<Map<String, Object?>> Function() _loadDestinations;
+  final Set<String> Function() _loadRetained;
+  final Map<String, Object?> Function() _loadState;
+  final void Function(Map<String, Object?>) _saveState;
   final ProjectDashboardCommand _command;
   final ProjectDashboardPrompt _prompt;
   final ProjectTerminal _terminal;
@@ -72,32 +97,70 @@ class ProjectDashboard {
   final Set<String> _checked = <String>{};
   final Set<String> _collapsed = <String>{};
   final Set<String> _knownBranches = <String>{};
+  // Branches the saved state had open; consulted when branches first appear.
+  Set<String> _savedExpanded = <String>{};
+  ProjectBuildOptions _options = ProjectBuildOptions();
+  String _savedState = '';
+  DateTime? _lastSave;
   ProjectBuildLimits _limits = ProjectBuildLimits.defaults();
   List<Map<String, Object?>> _destinations = <Map<String, Object?>>[];
+  // What the last refresh was built from, to skip rebuilding unchanged state.
+  List<Map<String, Object?>>? _sourceCatalog;
+  List<Map<String, Object?>>? _sourceRuns;
+  String _sourceExtras = '';
+  // Runs active at the last refresh, to report the ones that finish.
+  Set<String> _activeRuns = <String>{};
+  bool _firstRefresh = true;
   String? _pressedCheckbox;
   String? _pressedDisclosure;
   String? _pressedButton;
-  List<String> _logs = <String>[];
+  List<String> _logLines = <String>[];
+  ProjectOutputSummary? _summary;
   Map<String, Object?>? _run;
   ProjectDashboardFrame? _frame;
   String? _selectedKey;
   String? _runId;
   String? _previousFrame;
-  String _notice =
+  String _noticeText =
       'Builds run independently. Closing this view leaves them running.';
+  bool _dirty = true;
+  int _drawnSecond = -1;
   DateTime? _lastRefresh;
   DateTime? _lastFullFrame;
   DateTime? _lastLogRead;
   bool _stale = false;
   bool _active = false;
   bool _dispatching = false;
+  String _dispatched = '';
   bool _readingLogs = false;
+  // The row and state whose log is on screen; a finished row's log is not
+  // read again until its state changes.
+  String? _logsShown;
   bool _showOutput = true;
   int _selected = 0;
   int _logOffset = 0;
   int _patchCharacters = 0;
   int _lastColumns = 0;
   int _lastLines = 0;
+
+  String get _notice => _noticeText;
+  set _notice(String value) {
+    if (value == _noticeText) return;
+    _noticeText = value;
+    _dirty = true;
+  }
+
+  List<String> get _logs => _logLines;
+  set _logs(List<String> value) {
+    if (value.length == _logLines.length &&
+        Iterable<int>.generate(
+          value.length,
+        ).every((int index) => value[index] == _logLines[index])) {
+      return;
+    }
+    _logLines = value;
+    _dirty = true;
+  }
 
   Future<void> run() async {
     if (!_terminal.hasTerminal) {
@@ -106,6 +169,7 @@ class ProjectDashboard {
       );
     }
     _active = true;
+    _restoreState();
     try {
       _terminal.activate();
       while (_active) {
@@ -115,14 +179,73 @@ class ProjectDashboard {
         TermEvent? event = _terminal.readEventTimeout(
           const Duration(milliseconds: 40),
         );
-        if (event != null) await _handleEvent(event);
+        if (event != null) {
+          _dirty = true;
+          await _handleEvent(event);
+        }
+        _persistState();
         await Future<void>.delayed(_yieldInterval);
       }
     } on TermInputUnavailable {
       _active = false;
     } finally {
       _active = false;
+      _persistState(force: true);
       _terminal.restore();
+      // Builds run detached, but scans and deliveries run in this process,
+      // so the shell prompt returns only once they end.
+      if (_dispatching) {
+        _terminal.write(
+          'Finishing the $_dispatched; this exits when it is done.\r\n',
+        );
+      }
+    }
+  }
+
+  void _restoreState() {
+    Map<String, Object?> saved;
+    try {
+      saved = _loadState();
+    } catch (_) {
+      return;
+    }
+    List<String> strings(Object? value) => value is List<Object?>
+        ? value.whereType<String>().toList(growable: false)
+        : const <String>[];
+    _checked.addAll(strings(saved['checked']));
+    _savedExpanded = strings(saved['expanded']).toSet();
+    if (saved['selected'] case String selected) _selectedKey = selected;
+    _options = ProjectBuildOptions.fromJson(saved);
+    _savedState = jsonEncode(_stateJson());
+  }
+
+  Map<String, Object?> _stateJson() => <String, Object?>{
+    'checked': (_checked.toList()..sort()),
+    'selected': _selectedKey,
+    'expanded': (_knownBranches.difference(_collapsed).toList()..sort()),
+    ..._options.toJson(),
+  };
+
+  /// Saves checks, cursor, open branches and build switches when they
+  /// changed, at most once a second unless [force]d.
+  void _persistState({bool force = false}) {
+    DateTime now = DateTime.now();
+    if (!force &&
+        _lastSave != null &&
+        now.difference(_lastSave!) < const Duration(seconds: 1)) {
+      return;
+    }
+    // Before the first refresh the tree is unknown, so nothing changed yet.
+    if (_firstRefresh) return;
+    Map<String, Object?> state = _stateJson();
+    String encoded = jsonEncode(state);
+    if (encoded == _savedState) return;
+    _lastSave = now;
+    try {
+      _saveState(state);
+      _savedState = encoded;
+    } catch (error) {
+      _notice = 'Could not save dashboard state: ${projectText(error)}';
     }
   }
 
@@ -135,19 +258,63 @@ class ProjectDashboard {
     _lastRefresh = now;
     try {
       List<Map<String, Object?>> catalog = _loadCatalog();
-      List<Map<String, Object?>> runs = projectMaps(_loadStatus()['runs']);
+      Object? rawRuns = _loadStatus()['runs'];
       ProjectBuildLimits limits = _loadLimits();
       List<Map<String, Object?>> destinations = _loadDestinations();
+      Set<String> retained = _loadRetained();
+      String extras = jsonEncode(<Object?>[
+        limits.toJson(),
+        destinations,
+        _runId,
+        retained.toList()..sort(),
+      ]);
+      List<Map<String, Object?>> runs = projectMaps(rawRuns);
+      // Unchanged files come back as the same objects, so identical inputs
+      // need no rebuild; active runs change constantly and always rebuild.
+      if (!_stale &&
+          identical(catalog, _sourceCatalog) &&
+          _sameRuns(runs, _sourceRuns) &&
+          extras == _sourceExtras &&
+          !runs.any(
+            (Map<String, Object?> run) => _activeRuns.contains(run['id']),
+          )) {
+        return;
+      }
+      _sourceCatalog = catalog;
+      _sourceRuns = runs;
+      _sourceExtras = extras;
+      _dirty = true;
       _catalog = projectDashboardCatalog(catalog);
       _limits = limits;
       _destinations = destinations;
       _runs = runs;
-      _run = _runId == null
-          ? runs.firstOrNull
+      _reportFinished(runs);
+      Map<String, Object?>? pinned = _runId == null
+          ? null
           : runs
                 .where((Map<String, Object?> run) => run['id'] == _runId)
                 .firstOrNull;
-      _rows = projectDashboardRows(catalog, _run);
+      if (_runId != null && pinned == null) {
+        _runId = null;
+        _notice = 'That run was pruned; showing the latest results.';
+      }
+      _run =
+          pinned ??
+          runs
+              .where(
+                (Map<String, Object?> run) =>
+                    run['status'] == 'running' || run['status'] == 'preparing',
+              )
+              .firstOrNull ??
+          runs.firstOrNull;
+      _rows = pinned != null
+          ? projectDashboardRows(catalog, pinned)
+          : projectDashboardRows(
+              catalog,
+              runs.firstOrNull,
+              earlier: runs.skip(1),
+              retained: retained,
+            );
       _checked.retainAll(
         _rows
             .where((ProjectDashboardRow row) => row.registered)
@@ -157,18 +324,77 @@ class ProjectDashboard {
           .where((ProjectDashboardNode node) => node.isBranch)
           .map((ProjectDashboardNode node) => node.key)
           .toSet();
-      _collapsed.addAll(branches.difference(_knownBranches));
+      _collapsed.addAll(
+        branches.difference(_knownBranches).difference(_savedExpanded),
+      );
       _collapsed.retainAll(branches);
       _knownBranches
         ..clear()
         ..addAll(branches);
+      _savedExpanded = <String>{};
+      _firstRefresh = false;
       _rebuildTree();
+      _lastLogRead = null;
       if (_stale) _notice = 'Project state refreshed.';
       _stale = false;
     } catch (error) {
       _stale = true;
       _notice = 'Project state unavailable: ${projectText(error)}. Retrying.';
     }
+  }
+
+  static bool _sameRuns(
+    List<Map<String, Object?>> runs,
+    List<Map<String, Object?>>? previous,
+  ) {
+    if (previous == null || previous.length != runs.length) return false;
+    for (int index = 0; index < runs.length; index++) {
+      if (!identical(runs[index], previous[index])) return false;
+    }
+    return true;
+  }
+
+  /// Puts the outcome of a run that finished since the last refresh in the
+  /// footer: what was built, delivered, or why not.
+  void _reportFinished(List<Map<String, Object?>> runs) {
+    Set<String> active = <String>{
+      for (Map<String, Object?> run in runs)
+        if (<String>{'queued', 'preparing', 'running'}.contains(run['status']))
+          projectText(run['id']),
+    };
+    for (Map<String, Object?> run in runs) {
+      String id = projectText(run['id']);
+      if (!_activeRuns.contains(id) || active.contains(id)) continue;
+      _notice = _finishedText(run);
+    }
+    _activeRuns = active;
+  }
+
+  String _finishedText(Map<String, Object?> run) {
+    List<Map<String, Object?>> jobs = projectMaps(run['jobs']);
+    ProjectRunTally tally = ProjectRunTally.of(jobs);
+    String status = projectText(run['status']);
+    if (status == 'cancelled') return 'Build cancelled.';
+    if (status == 'interrupted') {
+      return 'Build interrupted: ${projectText(run['error'])}';
+    }
+    if (tally.count('failed') > 0) {
+      return '${tally.count('failed')} of ${jobs.length} targets failed '
+          '(${tally.states}). Select a red row to see what went wrong, or '
+          'press r to rebuild them.';
+    }
+    if (tally.count('built') + tally.count('reused') == 0) {
+      return 'Build finished: ${projectText(run['error'] ?? status)}';
+    }
+    String warning =
+        jobs
+            .map((Map<String, Object?> job) => ProjectDelivery.of(job).failure)
+            .where((String failure) => failure.isNotEmpty)
+            .firstOrNull ??
+        '';
+    return 'Build finished: ${tally.states}'
+        '${tally.deliveries.isEmpty ? '' : '; ${tally.deliveries}'}.'
+        '${warning.isEmpty ? '' : ' $warning'}';
   }
 
   void _rebuildTree() {
@@ -204,6 +430,7 @@ class ProjectDashboard {
     String? nextKey = _nodes.isEmpty ? null : _nodes[_selected].key;
     if (nextKey != _selectedKey) {
       _logs = <String>[];
+      _logsShown = null;
       _lastLogRead = null;
       _logOffset = 0;
     }
@@ -220,32 +447,75 @@ class ProjectDashboard {
     _lastLogRead = now;
     ProjectDashboardNode node = _nodes[_selected];
     if (node.isBranch) {
+      _summary = null;
       _logs = <String>[
         '${node.displayLabel}: ${node.buildKeys.where(_checked.contains).length}'
             ' / ${node.buildKeys.length} targets checked',
         for (ProjectDashboardRow row in node.targets)
-          '${row.target}: ${row.status}${row.task.isEmpty ? '' : ' / ${row.task}'}',
+          '${row.target}: ${row.displayStatus}'
+              '${row.detail.isEmpty ? '' : ' / ${row.detail}'}',
       ];
       return;
     }
     ProjectDashboardRow row = node.target!;
+    _summary =
+        projectUnfinishedStates.contains(row.status) && row.error.isNotEmpty
+        ? (
+            title: 'What went wrong:',
+            lines: row.error.split('\n'),
+            tone: ProjectSummaryTone.failure,
+          )
+        : row.warning.isNotEmpty
+        ? (
+            title: 'Delivery warning:',
+            lines: <String>[row.warning],
+            tone: ProjectSummaryTone.warning,
+          )
+        : row.displayStatus == 'reused'
+        ? (
+            title: 'Reused: sources unchanged, so Gradle did not run.',
+            lines: <String>['The last jar was ${row.delivery.text}.'],
+            tone: ProjectSummaryTone.note,
+          )
+        : row.detail.isNotEmpty
+        ? (
+            title: '${row.displayStatus}: ${row.detail}',
+            lines: const <String>[],
+            tone: ProjectSummaryTone.note,
+          )
+        : null;
     if (row.logPath.isEmpty) {
       _logs = <String>[
-        row.error.isEmpty ? 'No output recorded for ${row.key}.' : row.error,
+        if (_summary == null)
+          'No output recorded for ${row.name} ${row.target}.',
       ];
+      return;
+    }
+    if (_logsShown == _logIdentity(row) &&
+        !<String>{
+          'queued',
+          'preparing',
+          'running',
+          'delivering',
+        }.contains(row.status)) {
       return;
     }
     _readingLogs = true;
     unawaited(_loadLogs(row));
   }
 
+  static String _logIdentity(ProjectDashboardRow row) =>
+      '${row.key}|${row.runId}|${row.status}|${row.logPath}';
+
   Future<void> _loadLogs(ProjectDashboardRow row) async {
     try {
       List<String> logs = await _logReader(row.logPath, 500);
       if (_active &&
           row.key == _selectedKey &&
+          _selected < _nodes.length &&
           _nodes[_selected].target?.logPath == row.logPath) {
         _logs = logs.map(projectText).toList(growable: false);
+        _logsShown = _logIdentity(row);
       }
     } catch (error) {
       if (_active && row.key == _selectedKey) {
@@ -263,6 +533,8 @@ class ProjectDashboard {
     _selected = selected;
     _selectedKey = _nodes[_selected].key;
     _logs = <String>[];
+    _logsShown = null;
+    _summary = null;
     _logOffset = 0;
     _lastLogRead = null;
   }
@@ -400,14 +672,16 @@ class ProjectDashboard {
       case TermEventKind.mouseUp:
         String? disclosure = _pressedDisclosure;
         _pressedDisclosure = null;
+        int disclosed = _nodes.indexWhere(
+          (ProjectDashboardNode node) => node.key == disclosure,
+        );
+        // The tree can change between press and release; a vanished branch
+        // is ignored.
         if (event.button == 0 &&
             disclosure != null &&
+            disclosed >= 0 &&
             disclosure == _spanAt(event, _frame?.disclosures)) {
-          _select(
-            _nodes.indexWhere(
-              (ProjectDashboardNode node) => node.key == disclosure,
-            ),
-          );
+          _select(disclosed);
           _expand(!_nodes[_selected].expanded);
         }
         String? button = _pressedButton;
@@ -424,14 +698,13 @@ class ProjectDashboard {
         if (event.button == 0 &&
             pressed != null &&
             pressed == _checkboxAt(event)) {
+          ProjectDashboardNode? node = _nodes
+              .where((ProjectDashboardNode node) => node.key == pressed)
+              .firstOrNull;
           if (pressed == 'all') {
             _selectAll(toggle: true);
-          } else {
-            _toggleChecked(
-              _nodes.firstWhere(
-                (ProjectDashboardNode node) => node.key == pressed,
-              ),
-            );
+          } else if (node != null) {
+            _toggleChecked(node);
           }
         }
       case TermEventKind.char:
@@ -443,6 +716,7 @@ class ProjectDashboard {
           'h' => ProjectDashboardAction.history,
           'r' => ProjectDashboardAction.retry,
           'c' => ProjectDashboardAction.cancel,
+          'k' => ProjectDashboardAction.kill,
           'd' => ProjectDashboardAction.deploy,
           'l' => ProjectDashboardAction.logs,
           'p' => ProjectDashboardAction.limits,
@@ -463,12 +737,20 @@ class ProjectDashboard {
           _showOutput = !_showOutput;
           _lastLogRead = null;
         }
+        if (event.char == 'u') {
+          _options.reuse = !_options.reuse;
+          _notice = _options.reuse
+              ? 'Reuse on: a target with unchanged sources skips Gradle and '
+                    'delivers its last jar.'
+              : 'Reuse off: Gradle runs for every target you build.';
+        }
         if (event.char == 'x') {
           _checked.clear();
           _lastLogRead = null;
         }
         if (event.char == 'R') {
           _lastRefresh = null;
+          _sourceCatalog = null;
           _previousFrame = null;
         }
         if (action != null) await _action(action);
@@ -491,6 +773,7 @@ class ProjectDashboard {
         ProjectDashboardSelection(
           row: _nodes.isEmpty ? null : _nodes[_selected].target,
           node: _nodes.isEmpty ? null : _nodes[_selected],
+          rows: _rows,
           checkedTargets: List<String>.unmodifiable(
             _rows
                 .where((ProjectDashboardRow row) => _checked.contains(row.key))
@@ -500,7 +783,9 @@ class ProjectDashboard {
           destinations: _destinations,
           run: _run,
           runs: _runs,
+          pinned: _runId != null,
           catalog: _catalog,
+          options: _options,
         ),
       );
     } on PromptBackNavigation {
@@ -513,14 +798,19 @@ class ProjectDashboard {
       _previousFrame = null;
     }
     if (command == null || command.isEmpty) return;
+    if (command.first == 'notice') {
+      _notice = command[1];
+      return;
+    }
     if (command.first == 'view') {
-      _runId = command[1];
+      _runId = command[1].isEmpty ? null : command[1];
       _lastRefresh = null;
       _lastLogRead = null;
       _logs = <String>[];
       return;
     }
     _dispatching = true;
+    _dispatched = command.first;
     _notice = 'Submitting ${command.first}...';
     unawaited(_execute(command));
   }
@@ -528,22 +818,46 @@ class ProjectDashboard {
   Future<void> _execute(List<String> arguments) async {
     List<String> output = <String>[];
     List<String> errors = <String>[];
+    bool waiting = _runs.any(
+      (Map<String, Object?> run) =>
+          <String>{'queued', 'preparing', 'running'}.contains(run['status']),
+    );
+    int retried = arguments.first == 'retry'
+        ? projectMaps(
+                _runs
+                    .where(
+                      (Map<String, Object?> run) => run['id'] == arguments[1],
+                    )
+                    .firstOrNull?['jobs'],
+              )
+              .where(
+                (Map<String, Object?> job) =>
+                    projectUnfinishedStates.contains(job['status']),
+              )
+              .length
+        : 0;
     try {
       int code = await _command(
         arguments,
         output: (String line) {
           output.add(line);
-          _notice = projectText(line);
+          // Progress lines show while the command runs; its JSON result is
+          // summarised once it ends.
+          if (!line.trimLeft().startsWith('{')) _notice = projectText(line);
         },
         error: (String line) {
           errors.add(line);
           _notice = projectText(line);
         },
       );
-      _notice = projectText(
-        code == 0
-            ? output.lastOrNull ?? '${arguments.first} completed.'
-            : errors.lastOrNull ?? '${arguments.first} failed (exit $code).',
+      _notice = projectCommandSummary(
+        arguments,
+        code: code,
+        output: output,
+        errors: errors,
+        catalog: _catalog,
+        waiting: waiting,
+        retried: retried,
       );
       if (code == 0 && <String>{'build', 'retry'}.contains(arguments.first)) {
         _runId = null;
@@ -559,6 +873,17 @@ class ProjectDashboard {
 
   void _render() {
     DateTime now = DateTime.now();
+    int second = now.millisecondsSinceEpoch ~/ 1000;
+    bool resized =
+        _lastColumns != _terminal.columns || _lastLines != _terminal.lines;
+    // Only running builds have clocks that move without a state change.
+    if (!_dirty &&
+        !resized &&
+        (_activeRuns.isEmpty || second == _drawnSecond)) {
+      return;
+    }
+    _dirty = false;
+    _drawnSecond = second;
     _frame = renderProjectDashboard(
       columns: _terminal.columns,
       lines: _terminal.lines,
@@ -567,6 +892,8 @@ class ProjectDashboard {
       limits: _limits,
       selected: _selected,
       run: _run,
+      runs: _runs,
+      reuse: _options.reuse,
       logs: _logs
           .take(math.max(0, _logs.length - _logOffset))
           .toList(growable: false),
@@ -576,6 +903,8 @@ class ProjectDashboard {
       now: now,
       pressedButton: _pressedButton,
       showOutput: _showOutput,
+      pinnedRun: _runId != null,
+      summary: _showOutput ? _summary : null,
     );
     String next = _frame!.lines.join('\n');
     String patch = renderTerminalPatch(previous: _previousFrame, next: next);

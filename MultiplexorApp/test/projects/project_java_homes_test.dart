@@ -341,6 +341,45 @@ void main() {
     );
   });
 
+  test('targets launch Gradle on the Java they declare', () async {
+    String twentyOne = home('twenty-one', '21.0.6');
+    String twentyFive = home('twenty-five', '25.0.2');
+    String override = home('override', '21.0.9');
+    ProjectJavaHomes selected = await ProjectJavaHomes.capture(
+      discoveredHomes: <String>[twentyOne, twentyFive],
+      environment: const <String, String>{},
+      pathJava: true,
+      windows: false,
+    );
+    expect(selected.gradleEnvironmentFor(21)['JAVA_HOME'], twentyOne);
+    expect(selected.gradleEnvironmentFor(25)['JAVA_HOME'], twentyFive);
+    expect(selected.hasJava(21), isTrue);
+    expect(selected.hasJava(17), isFalse);
+    expect(selected.gradleEnvironmentFor(17).containsKey('JAVA_HOME'), isFalse);
+    expect(
+      (await ProjectJavaHomes.capture(
+        discoveredHomes: <String>[twentyOne],
+        environment: <String, String>{'JAVA_HOME_21': override},
+        pathJava: true,
+        windows: false,
+      )).gradleEnvironmentFor(21)['JAVA_HOME'],
+      override,
+    );
+  });
+
+  test('a target Java too old for Gradle keeps the default launcher', () async {
+    home('eight', '1.8.0_442');
+    String twentyFive = home('twenty-five', '25.0.2');
+    ProjectJavaHomes selected = await ProjectJavaHomes.capture(
+      discoveredHomes: <String>[p.join(fixture.path, 'eight'), twentyFive],
+      environment: const <String, String>{},
+      pathJava: true,
+      windows: false,
+    );
+    expect(selected.hasJava(8), isTrue);
+    expect(selected.gradleEnvironmentFor(8).containsKey('JAVA_HOME'), isFalse);
+  });
+
   test('finds keg-only Homebrew JDKs', () {
     String jdk(String prefix, String name) {
       String path = p.join(

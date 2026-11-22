@@ -6,6 +6,17 @@ import 'dart:io';
 const int _typeAuth = 3;
 const int _typeExec = 2;
 const int _typeAuthResponse = 2;
+const int _typeResponse = 0;
+
+/// Minecraft splits a reply into frames of this many body bytes; a shorter
+/// frame is the last one.
+const int _maxFrameBody = 4096;
+
+/// id + type + two trailing NULs: the smallest legal declared length.
+const int _minFrameLength = 10;
+
+/// Far above any real frame; a larger declared length is corruption.
+const int _maxFrameLength = 64 * 1024;
 
 /// A pool of long-lived Source RCON connections, keyed by `host:port`.
 ///
@@ -26,10 +37,11 @@ const int _typeAuthResponse = 2;
 /// rather than throwing, so callers treat it as "metric unavailable".
 class RconConnectionPool {
   final Map<String, _RconConnection> _connections = <String, _RconConnection>{};
+  bool _closed = false;
 
   /// Runs [command] against the server at [host]:[port], reusing an existing
   /// connection when possible. Returns the response body, or `null` on any
-  /// failure.
+  /// failure or once the pool is disposed.
   Future<String?> command(
     String host,
     int port,
@@ -37,6 +49,9 @@ class RconConnectionPool {
     String command, {
     Duration timeout = const Duration(milliseconds: 1200),
   }) {
+    if (_closed) {
+      return Future<String?>.value(null);
+    }
     final key = '$host:$port';
     var connection = _connections[key];
     if (connection == null || connection.password != password) {
@@ -48,12 +63,15 @@ class RconConnectionPool {
     return connection.command(command, timeout: timeout);
   }
 
-  /// Tears down every pooled connection. Not optional on shutdown: a live
-  /// socket keeps the Dart event loop alive, so a CLI command that queried
-  /// TPS never exits until the pool is closed. Safe to call more than once —
-  /// the interactive monitor disposes on its way out and the CLI runner
-  /// disposes again at the dispatch boundary.
+  /// Tears down every pooled connection for good. Not optional on shutdown:
+  /// a live socket keeps the Dart event loop alive, so a CLI command that
+  /// queried TPS never exits until the pool is closed. A query still in
+  /// flight, such as a monitor sweep that outlived its screen, gets `null`
+  /// and cannot open a new socket. Safe to call more than once: the
+  /// interactive monitor disposes on its way out and the CLI runner disposes
+  /// again at the dispatch boundary.
   void disposeAll() {
+    _closed = true;
     for (final connection in _connections.values) {
       connection.dispose();
     }
@@ -73,6 +91,7 @@ class _RconConnection {
   Socket? _socket;
   StreamSubscription<List<int>>? _subscription;
   bool _authenticated = false;
+  bool _closed = false;
 
   // Frame reassembly state for the currently-open socket.
   final List<int> _pending = <int>[];
@@ -80,7 +99,8 @@ class _RconConnection {
   final List<Completer<_RconFrame?>> _waiters = <Completer<_RconFrame?>>[];
 
   // Request ids are int32 on the wire; keep them positive and wrap before the
-  // signed maximum so the id we send always matches the id the server echoes.
+  // signed maximum so the ids we send (command + sentinel) always match the
+  // ids the server echoes.
   int _nextId = 2; // id 1 is reserved for auth.
 
   // Serializes commands on this connection.
@@ -94,37 +114,54 @@ class _RconConnection {
   }
 
   Future<String?> _run(String command, Duration timeout) async {
-    if (!await _ensureConnected(timeout)) {
+    if (_closed || !await _ensureConnected(timeout)) {
       return null;
     }
-    final socket = _socket;
-    if (socket == null) {
-      return null;
-    }
-    if (_nextId >= 0x7FFFFFFE) {
+    if (_nextId >= 0x7FFFFFFD) {
       _nextId = 2;
     }
-    final id = _nextId++;
-    try {
-      socket.add(_buildPacket(id, _typeExec, command));
-      await socket.flush();
-    } catch (_) {
-      _teardown();
-      return null;
-    }
-    // Read frames until our id comes back, skipping any stray frames. A null
-    // frame means timeout or a dropped socket — force a reconnect next time.
-    for (var i = 0; i < 4; i++) {
-      final frame = await _nextFrame(timeout);
+    final int id = _nextId++;
+    final int sentinel = _nextId++;
+    if (!await _send(id, _typeExec, command)) return null;
+    // A null frame means timeout or a dropped socket: force a reconnect.
+    // Frames with older ids are leftovers and are skipped.
+    _RconFrame? frame;
+    do {
+      frame = await _nextFrame(timeout);
       if (frame == null) {
         _teardown();
         return null;
       }
-      if (frame.id == id) {
-        return frame.body;
+    } while (frame.id != id);
+    if (frame.bodyLength < _maxFrameBody) return frame.body;
+
+    // A full frame may be followed by more. Vanilla handles one packet per
+    // read and drops the connection on two, so the sentinel goes out only
+    // now; its echo arrives after the last fragment of this reply.
+    final StringBuffer body = StringBuffer(frame.body);
+    if (!await _send(sentinel, _typeResponse, '')) return null;
+    while (true) {
+      final _RconFrame? next = await _nextFrame(timeout);
+      if (next == null) {
+        _teardown();
+        return null;
       }
+      if (next.id == sentinel) return body.toString();
+      if (next.id == id) body.write(next.body);
     }
-    return null;
+  }
+
+  Future<bool> _send(int id, int type, String body) async {
+    final Socket? socket = _socket;
+    if (socket == null) return false;
+    try {
+      socket.add(_buildPacket(id, type, body));
+      await socket.flush();
+      return true;
+    } catch (_) {
+      _teardown();
+      return false;
+    }
   }
 
   Future<bool> _ensureConnected(Duration timeout) async {
@@ -140,6 +177,11 @@ class _RconConnection {
     try {
       socket = await Socket.connect(host, port, timeout: timeout);
     } catch (_) {
+      return false;
+    }
+    if (_closed) {
+      // Disposed while dialing: nothing else will ever close this socket.
+      socket.destroy();
       return false;
     }
     _socket = socket;
@@ -183,18 +225,28 @@ class _RconConnection {
   void _onData(List<int> data) {
     _pending.addAll(data);
     while (_pending.length >= 4) {
-      final length = _readInt32LE(_pending, 0);
-      if (length < 0 || _pending.length - 4 < length) {
+      final int length = _readInt32LE(_pending, 0);
+      if (length < _minFrameLength || length > _maxFrameLength) {
+        // This listener runs inside dashboard sampling; a throw here would
+        // kill the process, so a corrupt stream just ends the connection.
+        _teardown();
+        return;
+      }
+      if (_pending.length - 4 < length) {
         break; // Wait for the rest of the frame.
       }
-      final id = _readInt32LE(_pending, 4);
-      final type = _readInt32LE(_pending, 8);
+      final int id = _readInt32LE(_pending, 4);
+      final int type = _readInt32LE(_pending, 8);
       // Body sits between the type field and the two trailing null bytes.
-      final body = ascii.decode(
-        _pending.sublist(12, 4 + length - 2),
-        allowInvalid: true,
+      final List<int> bytes = _pending.sublist(12, 4 + length - 2);
+      _emit(
+        _RconFrame(
+          id,
+          type,
+          utf8.decode(bytes, allowMalformed: true),
+          bytes.length,
+        ),
       );
-      _emit(_RconFrame(id, type, body));
       _pending.removeRange(0, 4 + length);
     }
   }
@@ -242,10 +294,13 @@ class _RconConnection {
     socket?.destroy();
   }
 
-  void dispose() => _teardown();
+  void dispose() {
+    _closed = true;
+    _teardown();
+  }
 
   static List<int> _buildPacket(int id, int type, String body) {
-    final bodyBytes = ascii.encode(body);
+    final List<int> bodyBytes = utf8.encode(body);
     final length = 4 + 4 + bodyBytes.length + 2;
     return <int>[
       ..._int32LE(length),
@@ -278,11 +333,14 @@ class _RconConnection {
 }
 
 class _RconFrame {
-  _RconFrame(this.id, this.type, this.body);
+  _RconFrame(this.id, this.type, this.body, this.bodyLength);
 
   final int id;
   final int type;
   final String body;
+
+  /// Body size in bytes on the wire, which decides whether more may follow.
+  final int bodyLength;
 }
 
 /// Parses the first TPS number out of a Paper-family `/tps` response, ignoring

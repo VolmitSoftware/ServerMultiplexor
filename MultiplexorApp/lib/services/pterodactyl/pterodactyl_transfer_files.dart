@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
+import 'package:yaml/yaml.dart';
 
 import '../../utils/async_work_pool.dart';
 import 'pterodactyl_transfer_models.dart';
@@ -165,13 +167,91 @@ final class PterodactylTransferFileEngine {
     required PterodactylTransferMode mode,
     PterodactylTransferFileManifest? baseline,
   }) {
-    if (baseline != null && mode == PterodactylTransferMode.update) {
-      return _diffSinceBaseline(
-        source: source,
-        target: target,
-        baseline: baseline,
-      );
+    final List<PterodactylTransferChange> changes =
+        baseline != null && mode == PterodactylTransferMode.update
+        ? _diffSinceBaseline(source: source, target: target, baseline: baseline)
+        : _diffEntries(source: source, target: target, mode: mode);
+    if (mode != PterodactylTransferMode.update) return changes;
+    final List<PterodactylTransferChange> replaced = _replacedJars(
+      source: source,
+      target: target,
+      changes: changes,
+    );
+    if (replaced.isEmpty) return changes;
+    return List<PterodactylTransferChange>.unmodifiable(
+      <PterodactylTransferChange>[...changes, ...replaced]
+        ..sort(_compareChanges),
+    );
+  }
+
+  /// Update never deletes Remote files, except an older jar of the same plugin
+  /// or mod in plugins/ or mods/: two versions side by side break the server.
+  List<PterodactylTransferChange> _replacedJars({
+    required PterodactylTransferFileManifest source,
+    required PterodactylTransferFileManifest target,
+    required List<PterodactylTransferChange> changes,
+  }) {
+    final Map<String, String?> identities = <String, String?>{};
+    String? identity(PterodactylTransferFileEntry entry) =>
+        identities.putIfAbsent(
+          entry.sourcePath,
+          () => _readJarIdentity(entry.sourcePath),
+        );
+    final Map<String, PterodactylTransferChange> deletions =
+        <String, PterodactylTransferChange>{};
+    for (final PterodactylTransferChange change in changes) {
+      if (change.kind != PterodactylTransferChangeKind.add ||
+          change.entryKind != PterodactylTransferEntryKind.file ||
+          !_isManagedJar(change.path)) {
+        continue;
+      }
+      final String directory = p.posix.dirname(change.path);
+      final List<String> remoteJars =
+          target.files.keys
+              .where(
+                (String path) =>
+                    p.posix.dirname(path) == directory &&
+                    _isManagedJar(path) &&
+                    !source.files.containsKey(path) &&
+                    !deletions.containsKey(path),
+              )
+              .toList(growable: false)
+            ..sort();
+      // Unzipping the pushed jar is only worth it with a candidate to match.
+      if (remoteJars.isEmpty) continue;
+      final String? pushedIdentity = identity(source.files[change.path]!);
+      final String pushedStem = _jarNameStem(p.posix.basename(change.path));
+      for (final String remotePath in remoteJars) {
+        final PterodactylTransferFileEntry remoteEntry =
+            target.files[remotePath]!;
+        final String? remoteIdentity = identity(remoteEntry);
+        final bool samePlugin = pushedIdentity != null && remoteIdentity != null
+            ? pushedIdentity == remoteIdentity
+            : pushedStem.isNotEmpty &&
+                  pushedStem == _jarNameStem(p.posix.basename(remotePath));
+        if (!samePlugin) continue;
+        deletions[remotePath] = PterodactylTransferChange(
+          path: remotePath,
+          kind: PterodactylTransferChangeKind.delete,
+          targetSize: remoteEntry.size,
+          replacedBy: change.path,
+        );
+      }
     }
+    return deletions.values.toList(growable: false);
+  }
+
+  static bool _isManagedJar(String path) {
+    final String directory = p.posix.dirname(path);
+    return (directory == 'plugins' || directory == 'mods') &&
+        path.toLowerCase().endsWith('.jar');
+  }
+
+  List<PterodactylTransferChange> _diffEntries({
+    required PterodactylTransferFileManifest source,
+    required PterodactylTransferFileManifest target,
+    required PterodactylTransferMode mode,
+  }) {
     for (final String path in source.files.keys) {
       if (target.directories.contains(path)) {
         throw StateError(
@@ -313,7 +393,7 @@ final class PterodactylTransferFileEngine {
       );
     }
     if (conflicts.isNotEmpty) throw PterodactylTransferConflict(conflicts);
-    return diff(
+    return _diffEntries(
       source: selectSource(source: source, changes: candidates),
       target: target,
       mode: PterodactylTransferMode.update,
@@ -440,7 +520,6 @@ final class PterodactylTransferFileEngine {
     required PterodactylTransferFileManifest source,
     required String targetRootPath,
     required List<PterodactylTransferChange> changes,
-    required PterodactylTransferMode mode,
     required String operationId,
     bool replaceDestinationLinks = false,
   }) async {
@@ -514,61 +593,56 @@ final class PterodactylTransferFileEngine {
       }
     }
 
-    if (mode == PterodactylTransferMode.mirror) {
-      final List<PterodactylTransferChange> deletions =
-          changes
-              .where(
-                (PterodactylTransferChange change) =>
-                    change.kind == PterodactylTransferChangeKind.delete,
-              )
-              .toList(growable: false)
-            ..sort(
-              (
-                PterodactylTransferChange left,
-                PterodactylTransferChange right,
-              ) => right.path.compareTo(left.path),
-            );
-      for (final PterodactylTransferChange change in deletions) {
-        if (change.entryKind != PterodactylTransferEntryKind.file) continue;
-        final String destination = _safeDestination(targetRoot, change.path);
-        _requireSafeParents(targetRoot, change.path);
-        final FileSystemEntityType type = FileSystemEntity.typeSync(
-          destination,
-          followLinks: false,
-        );
-        if (type == FileSystemEntityType.file) {
-          File(destination).deleteSync();
-        } else if (type != FileSystemEntityType.notFound) {
-          throw StateError(
-            'Refusing to delete a non-file transfer target: ${change.path}',
+    final List<PterodactylTransferChange> deletions =
+        changes
+            .where(
+              (PterodactylTransferChange change) =>
+                  change.kind == PterodactylTransferChangeKind.delete,
+            )
+            .toList(growable: false)
+          ..sort(
+            (PterodactylTransferChange left, PterodactylTransferChange right) =>
+                right.path.compareTo(left.path),
           );
-        }
+    for (final PterodactylTransferChange change in deletions) {
+      if (change.entryKind != PterodactylTransferEntryKind.file) continue;
+      final String destination = _safeDestination(targetRoot, change.path);
+      _requireSafeParents(targetRoot, change.path);
+      final FileSystemEntityType type = FileSystemEntity.typeSync(
+        destination,
+        followLinks: false,
+      );
+      if (type == FileSystemEntityType.file) {
+        File(destination).deleteSync();
+      } else if (type != FileSystemEntityType.notFound) {
+        throw StateError(
+          'Refusing to delete a non-file transfer target: ${change.path}',
+        );
       }
-      final List<PterodactylTransferChange> directoryDeletions =
-          changes
-              .where(
-                (PterodactylTransferChange change) =>
-                    change.entryKind ==
-                        PterodactylTransferEntryKind.directory &&
-                    change.kind == PterodactylTransferChangeKind.delete,
-              )
-              .toList(growable: false)
-            ..sort(_compareDeepestFirst);
-      for (final PterodactylTransferChange change in directoryDeletions) {
-        final String destination = _safeDestination(targetRoot, change.path);
-        _requireSafeParents(targetRoot, change.path);
-        final FileSystemEntityType type = FileSystemEntity.typeSync(
-          destination,
-          followLinks: false,
+    }
+    final List<PterodactylTransferChange> directoryDeletions =
+        changes
+            .where(
+              (PterodactylTransferChange change) =>
+                  change.entryKind == PterodactylTransferEntryKind.directory &&
+                  change.kind == PterodactylTransferChangeKind.delete,
+            )
+            .toList(growable: false)
+          ..sort(_compareDeepestFirst);
+    for (final PterodactylTransferChange change in directoryDeletions) {
+      final String destination = _safeDestination(targetRoot, change.path);
+      _requireSafeParents(targetRoot, change.path);
+      final FileSystemEntityType type = FileSystemEntity.typeSync(
+        destination,
+        followLinks: false,
+      );
+      if (type == FileSystemEntityType.directory) {
+        Directory(destination).deleteSync();
+      } else if (type != FileSystemEntityType.notFound) {
+        throw StateError(
+          'Refusing to delete a non-directory transfer target: '
+          '${change.path}',
         );
-        if (type == FileSystemEntityType.directory) {
-          Directory(destination).deleteSync();
-        } else if (type != FileSystemEntityType.notFound) {
-          throw StateError(
-            'Refusing to delete a non-directory transfer target: '
-            '${change.path}',
-          );
-        }
       }
     }
   }
@@ -633,7 +707,6 @@ final class PterodactylTransferFileEngine {
       source: backup,
       targetRootPath: targetRootPath,
       changes: changes,
-      mode: PterodactylTransferMode.mirror,
       operationId: operationId,
     );
   }
@@ -890,4 +963,73 @@ final class PterodactylTransferConflict implements Exception {
   @override
   String toString() =>
       'Local and Remote both changed since the last shared snapshot: ${paths.join(', ')}. Resolve these files before pushing.';
+}
+
+const int _jarMetadataLimit = 1024 * 1024;
+
+/// The plugin or mod id declared inside a jar, lowercased, or null when the
+/// jar is unreadable or declares none.
+String? _readJarIdentity(String path) {
+  if (path.isEmpty) return null;
+  InputFileStream? input;
+  try {
+    input = InputFileStream(path);
+    final Archive archive = ZipDecoder().decodeStream(input);
+    String? read(String name) {
+      final ArchiveFile? entry = archive.findFile(name);
+      if (entry == null || !entry.isFile || entry.size > _jarMetadataLimit) {
+        return null;
+      }
+      final List<int>? bytes = entry.readBytes();
+      return bytes == null ? null : utf8.decode(bytes, allowMalformed: true);
+    }
+
+    for (final String name in const <String>[
+      'plugin.yml',
+      'paper-plugin.yml',
+    ]) {
+      final String? text = read(name);
+      if (text == null) continue;
+      final Object? yaml = loadYaml(text);
+      final Object? id = yaml is YamlMap ? yaml['name'] : null;
+      if (id is String && id.trim().isNotEmpty) return id.trim().toLowerCase();
+    }
+    final String? fabric = read('fabric.mod.json');
+    if (fabric != null) {
+      final Object? json = jsonDecode(fabric);
+      final Object? id = json is Map<String, Object?> ? json['id'] : null;
+      if (id is String && id.trim().isNotEmpty) return id.trim().toLowerCase();
+    }
+    for (final String name in const <String>[
+      'META-INF/neoforge.mods.toml',
+      'META-INF/mods.toml',
+    ]) {
+      final String? text = read(name);
+      if (text == null) continue;
+      final RegExpMatch? match = RegExp(
+        r"""^\s*modId\s*=\s*["']([^"']+)["']""",
+        multiLine: true,
+      ).firstMatch(text);
+      if (match != null) return match.group(1)!.trim().toLowerCase();
+    }
+    return null;
+  } on Object {
+    // A corrupt or non-zip jar falls back to its file name.
+    return null;
+  } finally {
+    input?.closeSync();
+  }
+}
+
+/// A jar's file name without its version: `Foo-Bukkit-1.2.jar` and
+/// `Foo-Bukkit_v2.jar` are both `foo-bukkit`.
+String _jarNameStem(String fileName) {
+  final String name = fileName.toLowerCase().endsWith('.jar')
+      ? fileName.substring(0, fileName.length - 4)
+      : fileName;
+  final RegExpMatch? versioned = RegExp(
+    r'^(.*?)[-_ +]v?\d',
+    caseSensitive: false,
+  ).firstMatch(name);
+  return (versioned?.group(1) ?? name).trim().toLowerCase();
 }

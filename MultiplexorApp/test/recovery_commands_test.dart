@@ -69,8 +69,14 @@ void main() {
       recoveryRuntime: runtime,
       processRunner: installer,
       javaInspector: (String _) async => 99,
-      processExecutor: (String exe, List<String> args) async =>
-          ProcessResult(0, exe == 'tmux' ? 1 : 0, '', ''),
+      processExecutor: (String exe, List<String> args) async => exe == 'tmux'
+          ? ProcessResult(
+              0,
+              1,
+              '',
+              'no server running on /tmp/tmux-0/default\n',
+            )
+          : ProcessResult(0, 0, '', ''),
     );
   });
   tearDown(() {

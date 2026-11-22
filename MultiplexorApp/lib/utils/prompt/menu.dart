@@ -80,10 +80,15 @@ class MenuTick<T> {
 
 /// Interactive menu with keyboard and mouse support.
 ///
-/// Keys: arrows/wheel move, Enter activates, Escape goes back, digits jump,
-/// shortcut letters activate their entry directly, Shift+R clears and repaints.
-/// Mouse: click selects,
-/// click on the selected entry activates.
+/// Keys: arrows/wheel move, PageUp/PageDown move a screen, Enter activates,
+/// Escape goes back, digits jump, shortcut letters activate their entry
+/// directly, Shift+R clears and repaints. Mouse: a left click selects, and
+/// releasing it on the selected entry activates.
+///
+/// A menu taller than the terminal shows a window of entries around the
+/// selection with "more" markers at the cut edges. Keys typed before the menu
+/// opened (the rest of a multi-line paste) are discarded unless
+/// [discardPendingInput] is false.
 Future<T> menuSelect<T>(
   String title,
   List<MenuEntry<T>> entries, {
@@ -94,6 +99,7 @@ Future<T> menuSelect<T>(
   Future<MenuTick<T>> Function()? onTick,
   Duration tickInterval = const Duration(seconds: 1),
   T? Function(String rawChar, MenuEntry<T> highlighted)? onActionKey,
+  bool discardPendingInput = true,
 }) async {
   final List<int> selectable = <int>[
     for (int i = 0; i < entries.length; i++)
@@ -118,7 +124,14 @@ Future<T> menuSelect<T>(
   // Two border rows carry the title and the hint; a footer, when the menu has
   // one, is a content row just above the bottom border.
   final int tailLines = footer == null ? 2 : 3;
-  final int frameHeight = entries.length + tailLines;
+
+  /// The entries the last draw showed, and where the next one scrolls from.
+  /// Null until the first draw, which centers the selection.
+  MenuWindow shownWindow = MenuWindow.all(entries.length);
+  int? windowStart;
+
+  /// Rows the last draw wrote, which is what [clear] has to erase.
+  int drawnHeight = 0;
 
   /// Screen row the frame's first line currently occupies. Null while the
   /// terminal has not answered a cursor-position query, in which case repaints
@@ -167,6 +180,18 @@ Future<T> menuSelect<T>(
 
   void draw({required bool repaint}) {
     final int columns = io.terminalColumns;
+    final int lines = io.terminalLines;
+    final int slots = lines - tailLines;
+    final MenuWindow window = menuWindow(
+      entryCount: entries.length,
+      slots: slots,
+      selected: selected,
+      previousStart: windowStart ?? selected - slots ~/ 2,
+      firstSelectable: selectable.first,
+      lastSelectable: selectable.last,
+    );
+    windowStart = window.start;
+    shownWindow = window;
     final List<String> rows = renderMenuRows<T>(
       entries,
       selected: selected,
@@ -175,7 +200,13 @@ Future<T> menuSelect<T>(
       footer: currentFooter,
       columns: columns,
       theme: MonitorTheme.cached,
+      window: window,
     );
+    final int previousHeight = drawnHeight;
+    drawnHeight = rows.length;
+    final bool resized = columns != lastColumns || lines != lastLines;
+    lastColumns = columns;
+    lastLines = lines;
 
     // Parking the cursor at column 1 of the last row makes the resting position
     // exact: it does not depend on how wide the terminal renders the glyphs in
@@ -206,16 +237,18 @@ Future<T> menuSelect<T>(
     // instead of smearing stale copies of the frame down the screen.
     final TermCursor? at = queryCursor();
     if (at == null) {
-      if (rows.length > 1) {
-        stdout.write('\x1B[${rows.length - 1}A');
+      // Relative fallback: climb to the old frame's top, draw over it, and
+      // blank whatever of a taller old frame is left below.
+      if (previousHeight > 1) {
+        stdout.write('\x1B[${previousHeight - 1}A');
       }
       writeRowsFromCursor(rows);
+      final int leftover = previousHeight - rows.length;
+      if (leftover > 0) {
+        stdout.write('${'\n\r${Ansi.eraseLine}' * leftover}\x1B[${leftover}A');
+      }
       return;
     }
-    final int lines = io.terminalLines;
-    final bool resized = columns != lastColumns || lines != lastLines;
-    lastColumns = columns;
-    lastLines = lines;
     final bool displaced = resized || at.row != restingRow || at.col != 1;
     final int top = clampFrameTop(
       desiredTop: at.row - rows.length + 1,
@@ -260,7 +293,7 @@ Future<T> menuSelect<T>(
     final int? top = frameTop;
     if (top == null) {
       final ({int up, int erase, int back}) moves = menuClearMoves(
-        frameHeight: frameHeight,
+        frameHeight: drawnHeight,
       );
       stdout.write('\r\x1B[${moves.up}A');
       for (int i = 0; i < moves.erase; i++) {
@@ -271,7 +304,7 @@ Future<T> menuSelect<T>(
     }
     final ({int top, int bottom}) band = menuClearBand(
       top: top,
-      frameHeight: frameHeight,
+      frameHeight: drawnHeight,
     );
     final StringBuffer out = StringBuffer();
     for (int row = band.top; row <= band.bottom; row++) {
@@ -287,10 +320,28 @@ Future<T> menuSelect<T>(
     selected = selectable[next];
   }
 
+  /// Moves a screenful, keeping one entry of overlap, without wrapping.
+  void movePage(int direction) {
+    final int visible = shownWindow.end - shownWindow.start;
+    final int target = selected + direction * (visible > 2 ? visible - 1 : 1);
+    selected = direction > 0
+        ? selectable.firstWhere(
+            (int index) => index >= target,
+            orElse: () => selectable.last,
+          )
+        : selectable.lastWhere(
+            (int index) => index <= target,
+            orElse: () => selectable.first,
+          );
+  }
+
   // No prompt line above the frame: the title is inlaid in the box's top
   // border, which — unlike a line printed once — is redrawn with every
   // repaint and so survives interleaved subprocess output.
   io.setRawMode(true);
+  if (discardPendingInput) {
+    io.drainInput();
+  }
   io.hideCursor();
   io.enableMouse();
   try {
@@ -307,7 +358,7 @@ Future<T> menuSelect<T>(
       final int? index = menuEntryAtRow(
         row: row,
         frameTop: first,
-        entryCount: entries.length,
+        window: shownWindow,
       );
       if (index == null) {
         return null;
@@ -337,12 +388,22 @@ Future<T> menuSelect<T>(
     T finish(int index) =>
         finishWith(entries[index].value as T, entries[index].label);
 
+    // Idle reads wake up this often to notice a resize, so the window is
+    // refitted without waiting for a key.
+    const Duration resizePoll = Duration(milliseconds: 250);
+    final Duration wait = onTick != null && tickInterval < resizePoll
+        ? tickInterval
+        : resizePoll;
+    final Stopwatch sinceTick = Stopwatch()..start();
+
+    /// A left press seen by this menu. A release without one (the tail of a
+    /// click that opened the menu, or another button) activates nothing.
+    bool leftPressed = false;
+
     while (true) {
       TermEvent? event;
       try {
-        event = onTick == null
-            ? io.readEvent()
-            : io.readEventTimeout(tickInterval);
+        event = io.readEventTimeout(wait);
       } on TermInputUnavailable {
         throw PromptInputUnavailable(
           'stdin is not readable while waiting for "$title"',
@@ -350,13 +411,20 @@ Future<T> menuSelect<T>(
       }
 
       if (event == null) {
-        // Timed out with no input: refresh entries/footer and redraw in
-        // place. The refresh must preserve the row count so the repaint
-        // cursor math stays correct; a structural change is picked up on
-        // the next full reload instead.
+        if (io.terminalColumns != lastColumns ||
+            io.terminalLines != lastLines) {
+          draw(repaint: true);
+        }
+        if (onTick == null || sinceTick.elapsed < tickInterval) {
+          continue;
+        }
+        sinceTick.reset();
+        // Refresh entries/footer and redraw in place. The refresh must
+        // preserve the row count so the repaint cursor math stays correct;
+        // a structural change is picked up on the next full reload instead.
         MenuTick<T>? update;
         try {
-          update = await onTick!();
+          update = await onTick();
         } catch (_) {
           update = null;
         }
@@ -396,6 +464,14 @@ Future<T> menuSelect<T>(
           moveSelection(1);
           draw(repaint: true);
           break;
+        case TermEventKind.pageUp:
+          movePage(-1);
+          draw(repaint: true);
+          break;
+        case TermEventKind.pageDown:
+          movePage(1);
+          draw(repaint: true);
+          break;
         case TermEventKind.home:
           selected = selectable.first;
           draw(repaint: true);
@@ -417,6 +493,10 @@ Future<T> menuSelect<T>(
           stdout.writeln();
           exit(130);
         case TermEventKind.mouseDown:
+          if (event.button != 0) {
+            break;
+          }
+          leftPressed = true;
           final int? index = entryAtRow(event.row);
           if (index != null && index != selected) {
             selected = index;
@@ -424,6 +504,10 @@ Future<T> menuSelect<T>(
           }
           break;
         case TermEventKind.mouseUp:
+          if (!leftPressed) {
+            break;
+          }
+          leftPressed = false;
           final int? index = entryAtRow(event.row);
           if (index != null && index == selected) {
             return finish(index);

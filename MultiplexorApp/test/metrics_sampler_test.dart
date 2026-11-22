@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:multiplexor/services/monitor/metric_sample.dart';
 import 'package:multiplexor/services/monitor/metrics_sampler.dart';
+import 'package:multiplexor/services/monitor/monitor_frame_util.dart';
 import 'package:multiplexor/services/monitor/trend_store.dart';
 import 'package:multiplexor/services/runtime_state.dart';
 import 'package:path/path.dart' as p;
@@ -681,6 +683,28 @@ void main() {
       final TrendStore store = TrendStore(tempDir);
       await store.append(
         'survival',
+        rawSample(ts: now.subtract(const Duration(days: 3)), players: 1),
+      );
+      await store.append('survival', rawSample(ts: now, players: 2));
+
+      final MetricsSampler sampler = MetricsSampler(
+        captureMetrics: () async => '',
+        store: store,
+        clock: () => now,
+      );
+      await sampler.compactStore(<String>['survival']);
+
+      // The default 4 MiB threshold is nowhere near reached and nothing has
+      // expired, so the rollup-band sample is still raw on disk: compaction
+      // pays for itself only in bulk.
+      expect(await store.read('survival', now: now), hasLength(2));
+    });
+
+    test('compacts a small file once its oldest sample has expired', () async {
+      final DateTime now = DateTime.utc(2026, 7, 30, 12, 0, 0);
+      final TrendStore store = TrendStore(tempDir);
+      await store.append(
+        'survival',
         rawSample(ts: now.subtract(const Duration(days: 30)), players: 1),
       );
       await store.append('survival', rawSample(ts: now, players: 2));
@@ -692,9 +716,69 @@ void main() {
       );
       await sampler.compactStore(<String>['survival']);
 
-      // The default 4 MiB threshold is nowhere near reached, so the ancient
-      // sample is still on disk: compaction pays for itself only in bulk.
-      expect(await store.read('survival', now: now), hasLength(2));
+      final List<MetricSample> after = await store.read('survival', now: now);
+      expect(after.single.players, 2);
+    });
+
+    test('deletes a file whose samples have all expired', () async {
+      final DateTime now = DateTime.utc(2026, 7, 30, 12, 0, 0);
+      final TrendStore store = TrendStore(tempDir);
+      await store.append(
+        'survival',
+        rawSample(ts: now.subtract(const Duration(days: 30)), players: 1),
+      );
+
+      final MetricsSampler sampler = MetricsSampler(
+        captureMetrics: () async => '',
+        store: store,
+        clock: () => now,
+      );
+      await sampler.compactStore(<String>['survival']);
+
+      expect(store.fileFor('survival').existsSync(), isFalse);
+    });
+
+    test(
+      'deletes the files of instances a successful sweep no longer lists',
+      () async {
+        final DateTime now = DateTime.utc(2026, 7, 30, 12, 0, 0);
+        final TrendStore store = TrendStore(tempDir);
+        for (final String instance in <String>['survival', 'gone']) {
+          await store.append(
+            instance,
+            rawSample(ts: now, instance: instance, players: 1),
+          );
+        }
+        File(p.join(tempDir.path, 'notes.txt')).writeAsStringSync('keep');
+
+        final MetricsSampler sampler = MetricsSampler(
+          captureMetrics: () async => tsvRow(name: 'survival'),
+          store: store,
+          clock: () => now,
+        );
+        await sampler.sweep();
+        await sampler.compactStore(sampler.instances);
+
+        expect(store.fileFor('survival').existsSync(), isTrue);
+        expect(store.fileFor('gone').existsSync(), isFalse);
+        expect(File(p.join(tempDir.path, 'notes.txt')).existsSync(), isTrue);
+      },
+    );
+
+    test('keeps every file when the last sweep failed', () async {
+      final DateTime now = DateTime.utc(2026, 7, 30, 12, 0, 0);
+      final TrendStore store = TrendStore(tempDir);
+      await store.append('gone', rawSample(ts: now, instance: 'gone'));
+
+      final MetricsSampler sampler = MetricsSampler(
+        captureMetrics: () async => throw StateError('tmux is down'),
+        store: store,
+        clock: () => now,
+      );
+      await sampler.sweep();
+      await sampler.compactStore(sampler.instances);
+
+      expect(store.fileFor('gone').existsSync(), isTrue);
     });
 
     test('never throws when the store directory is unusable', () async {
@@ -713,5 +797,254 @@ void main() {
 
       await expectLater(sampler.compactStore(<String>['survival']), completes);
     });
+  });
+
+  group('stopped instances', () {
+    late Directory tempDir;
+
+    setUp(() {
+      tempDir = Directory.systemTemp.createTempSync('metrics_sampler_test_');
+    });
+
+    tearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    String stoppedRow({int? port = 25565}) => tsvRow(
+      state: RuntimeState.stopped,
+      port: port,
+      players: null,
+      tps: null,
+      uptimeSeconds: null,
+      cpuPercent: null,
+      rssBytes: null,
+    );
+
+    List<String> storedStates(TrendStore store) => store
+        .fileFor('survival')
+        .readAsLinesSync()
+        .where((String line) => line.trim().isNotEmpty)
+        .map((String line) => MetricSample.fromJsonLine(line)!.state.name)
+        .toList();
+
+    test(
+      'a stopped instance with nothing to chart is stored once per five minutes',
+      () async {
+        DateTime clock = DateTime.utc(2026, 7, 30, 12, 0, 0);
+        final TrendStore store = TrendStore(tempDir);
+        final MetricsSampler sampler = MetricsSampler(
+          captureMetrics: () async => stoppedRow(),
+          store: store,
+          clock: () => clock,
+        );
+        // Twelve minutes at the two-second cadence.
+        for (int sweep = 0; sweep < 360; sweep++) {
+          await sampler.sweep();
+          clock = clock.add(const Duration(seconds: 2));
+        }
+
+        final List<DateTime> stored = <DateTime>[
+          for (final MetricSample sample in await store.read(
+            'survival',
+            now: clock,
+          ))
+            sample.ts,
+        ];
+        expect(stored, <DateTime>[
+          DateTime.utc(2026, 7, 30, 12, 0, 0),
+          DateTime.utc(2026, 7, 30, 12, 5, 0),
+          DateTime.utc(2026, 7, 30, 12, 10, 0),
+        ]);
+        // Memory keeps the same marks plus the reading that is current now.
+        final List<MetricSample> history = sampler.history('survival');
+        expect(history, hasLength(4));
+        expect(history.last.ts, DateTime.utc(2026, 7, 30, 12, 11, 58));
+      },
+    );
+
+    test('a stop and the next start are both recorded', () async {
+      DateTime clock = DateTime.utc(2026, 7, 30, 12, 0, 0);
+      final List<String> rows = <String>[
+        tsvRow(),
+        stoppedRow(),
+        stoppedRow(),
+        stoppedRow(),
+        tsvRow(),
+      ];
+      int next = 0;
+      final TrendStore store = TrendStore(tempDir);
+      final MetricsSampler sampler = MetricsSampler(
+        captureMetrics: () async => rows[next++],
+        store: store,
+        clock: () => clock,
+      );
+      for (int sweep = 0; sweep < rows.length; sweep++) {
+        await sampler.sweep();
+        clock = clock.add(const Duration(seconds: 2));
+      }
+
+      expect(storedStates(store), <String>['running', 'stopped', 'running']);
+      final List<MetricSample> history = sampler.history('survival');
+      expect(
+        history.map((MetricSample sample) => sample.state.name).toList(),
+        <String>['running', 'stopped', 'running'],
+      );
+      // The run starts at the last reading, exactly as with every sample.
+      expect(
+        chartWindowStart(
+          history: history,
+          now: clock,
+          range: const Duration(minutes: 15),
+        ),
+        clock.subtract(const Duration(minutes: 1)),
+      );
+    });
+
+    test('a stopped instance whose port changes is recorded at once', () async {
+      DateTime clock = DateTime.utc(2026, 7, 30, 12, 0, 0);
+      int port = 25565;
+      final TrendStore store = TrendStore(tempDir);
+      final MetricsSampler sampler = MetricsSampler(
+        captureMetrics: () async => stoppedRow(port: port),
+        store: store,
+        clock: () => clock,
+      );
+      await sampler.sweep();
+      clock = clock.add(const Duration(seconds: 2));
+      port = 25570;
+      await sampler.sweep();
+
+      expect(storedStates(store), hasLength(2));
+      expect(sampler.latest('survival')!.port, 25570);
+    });
+
+    test('stopped samples that still carry readings are all kept', () async {
+      DateTime clock = DateTime.utc(2026, 7, 30, 12, 0, 0);
+      final TrendStore store = TrendStore(tempDir);
+      final MetricsSampler sampler = MetricsSampler(
+        captureMetrics: () async => tsvRow(
+          state: RuntimeState.stopped,
+          players: null,
+          tps: null,
+          cpuPercent: 0,
+          rssBytes: 0,
+        ),
+        store: store,
+        clock: () => clock,
+      );
+      for (int sweep = 0; sweep < 5; sweep++) {
+        await sampler.sweep();
+        clock = clock.add(const Duration(seconds: 2));
+      }
+
+      expect(storedStates(store), hasLength(5));
+      expect(sampler.history('survival'), hasLength(5));
+    });
+  });
+
+  group('retain', () {
+    late Directory tempDir;
+
+    setUp(() {
+      tempDir = Directory.systemTemp.createTempSync('metrics_sampler_test_');
+    });
+
+    tearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    test('forgets the history and trend file of a removed instance', () async {
+      final TrendStore store = TrendStore(tempDir);
+      final MetricsSampler sampler = MetricsSampler(
+        captureMetrics: () async => <String>[
+          tsvRow(name: 'survival'),
+          tsvRow(name: 'creative'),
+        ].join('\n'),
+        store: store,
+        clock: () => DateTime.utc(2026, 7, 30, 12),
+      );
+      await sampler.sweep();
+
+      await sampler.retain(<String>['survival']);
+
+      expect(sampler.history('survival'), hasLength(1));
+      expect(sampler.history('creative'), isEmpty);
+      expect(sampler.latest('creative'), isNull);
+      expect(store.fileFor('survival').existsSync(), isTrue);
+      expect(store.fileFor('creative').existsSync(), isFalse);
+    });
+  });
+
+  group('seedFromStore with a damaged file', () {
+    late Directory tempDir;
+
+    setUp(() {
+      tempDir = Directory.systemTemp.createTempSync('metrics_sampler_test_');
+    });
+
+    tearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    test('seeds the readable lines of a file cut mid-character', () async {
+      final DateTime now = DateTime.utc(2026, 7, 30, 12);
+      final TrendStore store = TrendStore(tempDir);
+      final List<int> line = utf8.encode(
+        '${MetricSample(ts: now, instance: 'survival', state: RuntimeState.running, logPath: '/srv/José/latest.log').toJsonLine()}\n',
+      );
+      final int cut = line.indexOf(0xC3) + 1;
+      store.fileFor('survival')
+        ..createSync(recursive: true)
+        ..writeAsBytesSync(<int>[...line, ...line.sublist(0, cut)]);
+
+      final MetricsSampler sampler = MetricsSampler(
+        captureMetrics: () async => '',
+        store: store,
+        clock: () => now,
+      );
+      await sampler.seedFromStore(<String>[
+        'survival',
+      ], window: const Duration(days: 7));
+
+      expect(sampler.history('survival'), hasLength(1));
+    });
+
+    test(
+      'seeds the other instances when one file cannot be read at all',
+      () async {
+        final DateTime now = DateTime.utc(2026, 7, 30, 12);
+        final TrendStore store = TrendStore(tempDir);
+        for (final String instance in <String>['locked', 'survival']) {
+          await store.append(
+            instance,
+            MetricSample(
+              ts: now,
+              instance: instance,
+              state: RuntimeState.running,
+            ),
+          );
+        }
+        Process.runSync('chmod', <String>['000', store.fileFor('locked').path]);
+
+        final MetricsSampler sampler = MetricsSampler(
+          captureMetrics: () async => '',
+          store: store,
+          clock: () => now,
+        );
+        await sampler.seedFromStore(<String>[
+          'locked',
+          'survival',
+        ], window: const Duration(days: 7));
+
+        expect(sampler.history('survival'), hasLength(1));
+      },
+      skip: Platform.isWindows ? 'chmod is POSIX only' : null,
+    );
   });
 }

@@ -564,11 +564,10 @@ void main() {
       );
     });
 
-    test('offline stop, kill, and console are no-ops', () {
+    test('offline stop and kill are no-ops', () {
       for (final MonitorAction action in <MonitorAction>[
         MonitorAction.stop,
         MonitorAction.kill,
-        MonitorAction.console,
       ]) {
         expect(
           remoteQuickActionEffect(action: action, currentState: 'offline'),
@@ -576,6 +575,16 @@ void main() {
           reason: action.name,
         );
       }
+    });
+
+    test('offline console still attaches so logs can be read', () {
+      expect(
+        remoteQuickActionEffect(
+          action: MonitorAction.console,
+          currentState: 'offline',
+        ),
+        RemoteQuickActionEffect.console,
+      );
     });
 
     test('live shortcuts preserve their requested effects', () {
@@ -606,6 +615,147 @@ void main() {
           currentState: 'running',
         ),
         RemoteQuickActionEffect.console,
+      );
+    });
+  });
+
+  group('Remote connection entry', () {
+    test('no saved panel opens the connect form directly', () {
+      expect(
+        remoteConnectionEntry(hasProfiles: false, keyRejected: false),
+        RemoteConnectionEntry.addConnection,
+      );
+    });
+
+    test('a rejected key opens straight into key replacement', () {
+      expect(
+        remoteConnectionEntry(hasProfiles: true, keyRejected: true),
+        RemoteConnectionEntry.replaceClientKey,
+      );
+    });
+
+    test('otherwise the account menu opens', () {
+      expect(
+        remoteConnectionEntry(hasProfiles: true, keyRejected: false),
+        RemoteConnectionEntry.accountMenu,
+      );
+    });
+  });
+
+  group('Remote connect failure recovery', () {
+    test('a rejected key defaults to re-entering it', () {
+      expect(
+        remoteConnectRetryOptions(
+          PterodactylApiException(
+            statusCode: 401,
+            method: 'GET',
+            uri: Uri.parse('https://panel.example.test/api/client'),
+            message: 'The panel rejected the API key (HTTP 401).',
+          ),
+        ),
+        <RemoteConnectRetry>[
+          RemoteConnectRetry.reenterKey,
+          RemoteConnectRetry.editUrl,
+          RemoteConnectRetry.cancel,
+        ],
+      );
+    });
+
+    test('only a certificate failure offers a CA file', () {
+      expect(
+        remoteConnectRetryOptions(
+          const PterodactylConnectionException(
+            'Certificate not trusted for panel.example.test.',
+            failure: PterodactylConnectionFailure.certificate,
+          ),
+        ).first,
+        RemoteConnectRetry.trustCertificate,
+      );
+      for (final Object error in <Object>[
+        const PterodactylConnectionException(
+          'Cannot resolve panel.example.test.',
+          failure: PterodactylConnectionFailure.dns,
+        ),
+        PterodactylApiException(
+          statusCode: 403,
+          method: 'GET',
+          uri: Uri.parse('https://panel.example.test/api/client'),
+          message: 'The panel refused access (HTTP 403).',
+        ),
+      ]) {
+        final List<RemoteConnectRetry> options = remoteConnectRetryOptions(
+          error,
+        );
+        expect(options, isNot(contains(RemoteConnectRetry.trustCertificate)));
+        expect(options.first, RemoteConnectRetry.editUrl);
+        expect(options.last, RemoteConnectRetry.cancel);
+      }
+    });
+
+    test('an unusable CA file offers another file or none', () {
+      expect(
+        remoteConnectRetryOptions(
+          const PterodactylConfigurationException(
+            '/Users/me/panel.cer is a DER certificate.',
+            certificatePath: '/Users/me/panel.cer',
+          ),
+        ),
+        <RemoteConnectRetry>[
+          RemoteConnectRetry.trustCertificate,
+          RemoteConnectRetry.clearCertificate,
+          RemoteConnectRetry.editUrl,
+          RemoteConnectRetry.cancel,
+        ],
+      );
+    });
+
+    test('success is one footer line naming host and server count', () {
+      final PterodactylProfile profile = PterodactylProfile(
+        id: 'panel-example-com',
+        name: 'panel.example.com',
+        panelUri: Uri.parse('https://panel.example.com'),
+      );
+      PterodactylVerification verified(int servers) => PterodactylVerification(
+        profile: profile,
+        serverCount: servers,
+        capabilities: const <PterodactylCapability>{},
+        creationWarnings: const <String>['Remote creation needs a node.'],
+      );
+
+      expect(
+        remoteConnectedReport(verified(3)),
+        'Connected to panel.example.com, 3 servers',
+      );
+      expect(
+        remoteConnectedReport(verified(1)),
+        'Connected to panel.example.com, 1 server',
+      );
+    });
+  });
+
+  group('Remote jar upload input', () {
+    test('accepts dragged paths with quotes or escaped spaces', () {
+      expect(remoteUploadPaths("'/Users/me/My Jars/Iris-4.0.jar'"), <String>[
+        '/Users/me/My Jars/Iris-4.0.jar',
+      ]);
+      expect(
+        remoteUploadPaths(r'/Users/me/My\ Jars/Iris-4.0.jar /tmp/Adapt.jar'),
+        <String>['/Users/me/My Jars/Iris-4.0.jar', '/tmp/Adapt.jar'],
+      );
+      expect(remoteUploadPaths('   '), isEmpty);
+    });
+
+    test('keeps Windows backslashes as path separators', () {
+      expect(
+        remoteUploadPaths(r'C:\Users\me\Iris.jar', backslashEscapes: false),
+        <String>[r'C:\Users\me\Iris.jar'],
+      );
+      expect(
+        remoteUploadPaths(
+          r'"C:\Program Files\Jars\Adapt.jar" D:\Iris.jar',
+          backslashEscapes: false,
+        ),
+        <String>[r'C:\Program Files\Jars\Adapt.jar', r'D:\Iris.jar'],
       );
     });
   });
@@ -982,7 +1132,7 @@ void main() {
           PterodactylCapability.view,
           PterodactylCapability.configure,
         },
-        warnings: const <String>['Panel needs at least one node.'],
+        creationWarnings: const <String>['Panel needs at least one node.'],
       );
       expect(
         inventoryOnly.capabilities.contains(PterodactylCapability.create),

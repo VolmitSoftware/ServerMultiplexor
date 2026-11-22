@@ -496,14 +496,14 @@ extension _NativeRecoveryCommands on NativeCommandService {
 
   Future<bool> _recoveryIsRunning(ConsumerProfile profile, String instance) =>
       _recoveryRuntimeOverride?.isRunning(profile, instance) ??
-      _runtimeRunning(profile, instance);
+      _runtimeRunning(profile, instance, fresh: true);
   Future<void> _recoveryStop(
     ConsumerProfile profile,
     String instance,
     _NativeIoBuffer io,
   ) =>
       _recoveryRuntimeOverride?.stopGracefully(profile, instance) ??
-      _runtimeStop(profile, instance, io, requireGraceful: true);
+      _runtimeStop(profile, instance, io, graceful: true);
   Future<void> _recoveryStart(
     ConsumerProfile profile,
     String instance,

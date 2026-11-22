@@ -1,11 +1,4 @@
-import 'dart:math' as math;
-
 import '../../utils/duration_format.dart';
-import '../../utils/terminal/ansi.dart';
-import '../../utils/terminal/button.dart';
-import '../../utils/terminal/panel.dart';
-import '../../utils/terminal/theme.dart';
-import 'project_build_limits.dart';
 
 List<Map<String, Object?>> projectMaps(Object? value) => value is List
     ? value.whereType<Map<String, Object?>>().toList(growable: false)
@@ -24,9 +17,7 @@ String projectRunTiming(Map<String, Object?> run, DateTime now) {
       DateTime.tryParse(projectText(run['startedAt']));
   DateTime? finished = DateTime.tryParse(projectText(run['finishedAt']));
   String status = projectText(run['status']);
-  bool active =
-      finished == null &&
-      <String>{'queued', 'preparing', 'running'}.contains(status);
+  bool active = finished == null && _activeStates.contains(status);
   DateTime? ended =
       finished ??
       (active
@@ -38,6 +29,183 @@ String projectRunTiming(Map<String, Object?> run, DateTime now) {
       ? '-'
       : formatCompactDuration(ended.difference(started));
   return '${active ? 'Elapsed' : 'Total'} $duration';
+}
+
+/// How long ago [then] was, in the largest whole unit.
+String projectAge(DateTime then, DateTime now) {
+  Duration age = now.difference(then);
+  if (age.inMinutes < 1) return 'just now';
+  if (age.inHours < 1) return '${age.inMinutes}m ago';
+  if (age.inDays < 1) return '${age.inHours}h ago';
+  return '${age.inDays}d ago';
+}
+
+/// What a job did, in the dashboard's words. A good build reads `built` when
+/// Gradle ran, `reused` when its last jars were served instead, and
+/// `undelivered` when a destination refused them; it never reads `succeeded`.
+String projectJobState(Map<String, Object?> job) {
+  if (job['deliveryStatus'] == 'running') return 'delivering';
+  String status = projectText(job['status']);
+  if (status.isEmpty) return 'not built';
+  if (status != 'succeeded') return status;
+  if ((job['deliveryWarning'] ?? job['deliveryError']) != null) {
+    return 'undelivered';
+  }
+  return job['reusedFrom'] != null ? 'reused' : 'built';
+}
+
+/// Where a finished job's jars went, read from its recorded deliveries.
+class ProjectDelivery {
+  ProjectDelivery._(this.delivered, this.failure, this.overwroteEdited);
+
+  factory ProjectDelivery.of(Map<String, Object?> job) => ProjectDelivery._(
+    <String>[
+      for (Map<String, Object?> delivery in projectMaps(job['deliveries']))
+        if (delivery['status'] == 'succeeded' &&
+            projectMaps(delivery['actions']).any(
+              (Map<String, Object?> action) => action['action'] != 'remove',
+            ))
+          projectText(delivery['destination']),
+    ],
+    projectText(job['deliveryWarning'] ?? job['deliveryError']),
+    projectMaps(job['deliveries']).any(
+      (Map<String, Object?> delivery) => projectMaps(
+        delivery['actions'],
+      ).any((Map<String, Object?> action) => action['edited'] == true),
+    ),
+  );
+
+  /// Destinations the jars were copied to.
+  final List<String> delivered;
+
+  /// Why a delivery failed; runs recorded before delivery warnings named it
+  /// deliveryError.
+  final String failure;
+
+  /// A jar edited by hand at a destination was replaced.
+  final bool overwroteEdited;
+
+  String get text => failure.isNotEmpty
+      ? failure
+      : delivered.isEmpty
+      ? 'not delivered: no destination takes it'
+      : 'delivered to ${delivered.join(', ')}'
+            '${overwroteEdited ? ', replaced an edited jar' : ''}';
+}
+
+/// Counts of what a set of jobs did and where their jars went.
+class ProjectRunTally {
+  ProjectRunTally.of(Iterable<Map<String, Object?>> jobs) {
+    for (Map<String, Object?> job in jobs) {
+      total++;
+      String state = projectJobState(job);
+      String result = switch (state) {
+        'preparing' || 'delivering' => 'running',
+        'blocked' || 'interrupted' => 'failed',
+        'undelivered' => job['reusedFrom'] != null ? 'reused' : 'built',
+        _ => state,
+      };
+      _states[result] = (_states[result] ?? 0) + 1;
+      if (job['status'] != 'succeeded' || state == 'delivering') continue;
+      ProjectDelivery delivery = ProjectDelivery.of(job);
+      if (delivery.failure.isNotEmpty) {
+        undelivered++;
+      } else if (delivery.delivered.isNotEmpty) {
+        delivered++;
+      } else {
+        kept++;
+      }
+    }
+  }
+
+  final Map<String, int> _states = <String, int>{};
+  int total = 0;
+
+  /// Jobs whose jars were copied to at least one destination.
+  int delivered = 0;
+
+  /// Good builds a destination refused.
+  int undelivered = 0;
+
+  /// Good builds no destination takes.
+  int kept = 0;
+
+  int count(String state) => _states[state] ?? 0;
+  int get active => count('running') + count('queued');
+  int get done => total - active;
+
+  /// Such as `1 failed, 2 running, 9 queued, 3 built, 4 reused`.
+  String get states => <String>[
+    for (String state in const <String>[
+      'failed',
+      'running',
+      'queued',
+      'built',
+      'reused',
+      'cancelled',
+      'skipped',
+      'not built',
+    ])
+      if (count(state) > 0) '${count(state)} $state',
+  ].join(', ');
+
+  /// Such as `11 delivered, 1 delivery failed`.
+  String get deliveries => <String>[
+    if (delivered > 0) '$delivered delivered',
+    if (undelivered > 0) '$undelivered delivery failed',
+    if (kept > 0) '$kept not delivered',
+  ].join(', ');
+}
+
+/// A run's status in the dashboard's words. A run that ended without a
+/// failure reads `finished`, because some of its targets may have been
+/// reused rather than built.
+String projectRunStatus(Map<String, Object?> run) {
+  String status = projectText(run['status']);
+  return status == 'succeeded' ? 'finished' : status;
+}
+
+/// The projects a run builds, such as `Iris, Adapt` or `Iris, Adapt +3`.
+String projectRunProjects(Map<String, Object?> run) {
+  Map<String, String> names = <String, String>{
+    for (Map<String, Object?> project in projectMaps(run['projects']))
+      projectText(project['id']): projectText(project['name'] ?? project['id']),
+  };
+  List<String> projects = <String>[];
+  for (Map<String, Object?> job in projectMaps(run['jobs'])) {
+    String id = projectText(job['project']);
+    String name = names[id] ?? id;
+    if (!projects.contains(name)) projects.add(name);
+  }
+  return projects.isEmpty
+      ? 'No targets'
+      : projects.length <= 3
+      ? projects.join(', ')
+      : '${projects.take(2).join(', ')} +${projects.length - 2}';
+}
+
+/// What a run did so far, such as `2/12: 1 running, 9 queued, 2 built`
+/// or `2 built, 9 reused, 1 failed; 11 delivered`.
+String projectRunOutcome(Map<String, Object?> run) {
+  ProjectRunTally tally = ProjectRunTally.of(projectMaps(run['jobs']));
+  String status = projectText(run['status']);
+  if (status == 'queued') {
+    return 'queued, ${tally.total == 1 ? '1 target' : '${tally.total} targets'}';
+  }
+  if (status == 'preparing' || status == 'running') {
+    return '${tally.done}/${tally.total}: ${tally.states}';
+  }
+  String states = tally.total == 0 ? 'no targets' : tally.states;
+  return '${status == 'cancelled' || status == 'interrupted' ? '$status: ' : ''}'
+      '$states${tally.deliveries.isEmpty ? '' : '; ${tally.deliveries}'}';
+}
+
+/// A run as people read it: its projects, outcome and age, such as
+/// `Iris, Adapt - 39 built, 2 failed; 39 delivered - 3h ago`.
+String projectRunLabel(Map<String, Object?> run, DateTime now) {
+  DateTime? created = DateTime.tryParse(projectText(run['createdAt']));
+  return '${projectRunProjects(run)} - ${projectRunOutcome(run)}'
+      '${created == null ? '' : ' - ${projectAge(created, now)}'}';
 }
 
 List<Map<String, Object?>> projectDashboardCatalog(
@@ -59,6 +227,37 @@ List<Map<String, Object?>> projectDashboardCatalog(
     })
     .toList(growable: false);
 
+const Set<String> _activeStates = <String>{'queued', 'preparing', 'running'};
+
+/// Job states a rebuild of failed targets picks up.
+const Set<String> projectUnfinishedStates = <String>{
+  'failed',
+  'blocked',
+  'interrupted',
+  'cancelled',
+};
+
+/// Mutable build switches the build prompt changes and the dashboard keeps.
+class ProjectBuildOptions {
+  ProjectBuildOptions({this.reuse = false, this.packaging = 'compact'});
+
+  factory ProjectBuildOptions.fromJson(Map<String, Object?> json) =>
+      ProjectBuildOptions(
+        reuse: json['reuseUnchanged'] == true,
+        packaging: json['packaging'] == 'local' ? 'local' : 'compact',
+      );
+
+  /// Whether a target with unchanged sources skips Gradle and serves its
+  /// last jars.
+  bool reuse;
+  String packaging;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'reuseUnchanged': reuse,
+    'packaging': packaging,
+  };
+}
+
 class ProjectDashboardRow {
   const ProjectDashboardRow({
     required this.project,
@@ -66,6 +265,10 @@ class ProjectDashboardRow {
     required this.name,
     required this.job,
     required this.registered,
+    this.runId,
+    this.deliverable = false,
+    this.current = false,
+    this.waiting = '',
   });
 
   final String project;
@@ -74,32 +277,185 @@ class ProjectDashboardRow {
   final Map<String, Object?> job;
   final bool registered;
 
+  /// Whether `d` has jars to deliver for this target.
+  final bool deliverable;
+
+  /// The run [job] belongs to, or null before the target was built.
+  final String? runId;
+
+  /// Whether [job] belongs to a build that is running or waiting, or to the
+  /// newest run when none is; otherwise the row shows an older result.
+  final bool current;
+
+  /// What a queued job waits behind.
+  final String waiting;
+
   String get key => '$project:$target';
-  String get status => switch (job['deliveryStatus']) {
-    'running' => 'running',
-    'failed' => 'failed',
-    _ => projectText(job['status'] ?? 'ready'),
-  };
+  String get status => job['deliveryStatus'] == 'running'
+      ? 'delivering'
+      : projectText(job['status'] ?? 'ready');
+
+  /// [status] in the dashboard's words; see [projectJobState].
+  String get displayStatus => projectJobState(job);
   String get task => projectText(job['currentTask']);
-  String get error => projectText(job['error'] ?? job['deliveryError']);
+  String get error => projectText(job['error']);
+  ProjectDelivery get delivery => ProjectDelivery.of(job);
+  String get warning => delivery.failure;
   String get logPath => projectText(job['logPath']);
+  bool get active => const <String>{
+    'queued',
+    'preparing',
+    'running',
+    'delivering',
+  }.contains(status);
+
+  /// The one fact that explains [displayStatus]: the Gradle task of a running
+  /// job, what a queued one waits behind, why a failed one failed, or where
+  /// a finished one's jars went.
+  String get detail => switch (displayStatus) {
+    'queued' => waiting,
+    'preparing' || 'running' || 'delivering' => task,
+    'built' || 'reused' || 'undelivered' => delivery.text,
+    'not built' => '',
+    _ => projectText((job['error']?.toString() ?? '').split('\n').first),
+  };
 
   String elapsed(DateTime now) {
     DateTime? started = DateTime.tryParse(projectText(job['startedAt']));
     if (started == null) return '-';
-    DateTime ended = DateTime.tryParse(projectText(job['finishedAt'])) ?? now;
-    return formatCompactDuration(ended.difference(started));
+    DateTime? finished = DateTime.tryParse(projectText(job['finishedAt']));
+    if (finished == null && !active) return '-';
+    return formatCompactDuration((finished ?? now).difference(started));
+  }
+
+  /// [elapsed] for a job of the current build, otherwise how long ago the
+  /// older result finished.
+  String time(DateTime now) {
+    DateTime? finished = DateTime.tryParse(projectText(job['finishedAt']));
+    return current || finished == null
+        ? elapsed(now)
+        : projectAge(finished, now);
   }
 }
 
+/// What the queued [job] of [run] waits behind.
+String _waiting(
+  Map<String, Object?> job,
+  Map<String, Object?> run,
+  Map<String, Map<String, Object?>> jobs, {
+  required bool behindRun,
+}) {
+  if (run['status'] == 'queued') {
+    return behindRun ? 'after the running build' : 'starting';
+  }
+  Map<String, Object?>? target = projectMaps(run['projects'])
+      .where((Map<String, Object?> project) => project['id'] == job['project'])
+      .expand((Map<String, Object?> project) => projectMaps(project['targets']))
+      .where((Map<String, Object?> target) => target['id'] == job['target'])
+      .firstOrNull;
+  Object? properties = target?['artifactProperties'];
+  List<String> unmet = <String>{
+    if (target?['dependsOn'] case List<Object?> depends)
+      ...depends.map(projectText),
+    if (properties is Map<String, Object?>)
+      ...properties.values.map(projectText),
+  }.where((String key) => jobs[key]?['status'] != 'succeeded').toList();
+  return unmet.isEmpty
+      ? 'waiting for a free slot'
+      : 'after ${unmet.join(', ')}';
+}
+
+/// One row per catalog target with the job that says most about it across
+/// [run] and [earlier] runs (newest first), then history rows for targets
+/// [run] built that left the catalog. Rows are deliverable when [retained]
+/// lists them, or without it (a run picked from history) when their build
+/// succeeded.
 List<ProjectDashboardRow> projectDashboardRows(
   List<Map<String, Object?>> catalog,
-  Map<String, Object?>? run,
-) {
-  Map<String, Map<String, Object?>> jobs = <String, Map<String, Object?>>{
-    for (Map<String, Object?> job in projectMaps(run?['jobs']))
-      projectText(job['key'] ?? '${job['project']}:${job['target']}'): job,
+  Map<String, Object?>? run, {
+  Iterable<Map<String, Object?>> earlier = const <Map<String, Object?>>[],
+  Set<String>? retained,
+}) {
+  String jobKey(Map<String, Object?> job) =>
+      projectText(job['key'] ?? '${job['project']}:${job['target']}');
+  List<Map<String, Object?>> sources = <Map<String, Object?>>[?run, ...earlier];
+  bool live(Map<String, Object?> source) =>
+      _activeStates.contains(source['status']);
+  Set<String> current = <String>{
+    for (Map<String, Object?> source in sources)
+      if (live(source)) projectText(source['id']),
   };
+  if (current.isEmpty && run != null) current.add(projectText(run['id']));
+  bool building = sources.any(
+    (Map<String, Object?> source) =>
+        source['status'] == 'preparing' || source['status'] == 'running',
+  );
+  // A run that stopped without closing its jobs left them reading queued or
+  // running; nothing is building them any more.
+  Map<String, Object?> settled(
+    Map<String, Object?> job,
+    Map<String, Object?> source,
+  ) => live(source) || !_activeStates.contains(job['status'])
+      ? job
+      : <String, Object?>{...job, 'status': 'interrupted'};
+  // A job a live build is working on wins, then one it has queued, then the
+  // newest that ran. A run that cancelled a target before starting it says
+  // nothing about its build, so it shows only when nothing else does.
+  int rank(Map<String, Object?> job) {
+    Object? status = job['status'];
+    if (status == 'preparing' ||
+        status == 'running' ||
+        job['deliveryStatus'] == 'running') {
+      return 0;
+    }
+    if (status == 'queued') return 1;
+    return job['startedAt'] != null ||
+            !<Object?>{'cancelled', 'interrupted'}.contains(status)
+        ? 2
+        : 3;
+  }
+
+  Map<String, (Map<String, Object?>, Map<String, Object?>, int)> latest =
+      <String, (Map<String, Object?>, Map<String, Object?>, int)>{};
+  for (Map<String, Object?> source in sources) {
+    for (Map<String, Object?> raw in projectMaps(source['jobs'])) {
+      Map<String, Object?> job = settled(raw, source);
+      String key = jobKey(job);
+      int order = rank(job);
+      int best = latest[key]?.$3 ?? 4;
+      // Of two queued builds of a target, the older run starts first.
+      if (order < best || (order == 1 && best == 1)) {
+        latest[key] = (job, source, order);
+      }
+    }
+  }
+  ProjectDashboardRow row(
+    String project,
+    String target,
+    String name,
+    Map<String, Object?> job,
+    Map<String, Object?>? source, {
+    required bool registered,
+  }) {
+    String key = '$project:$target';
+    return ProjectDashboardRow(
+      project: project,
+      target: target,
+      name: name,
+      job: job,
+      registered: registered,
+      runId: source == null ? null : projectText(source['id']),
+      deliverable: retained?.contains(key) ?? job['status'] == 'succeeded',
+      current: source != null && current.contains(projectText(source['id'])),
+      waiting: source == null || job['status'] != 'queued'
+          ? ''
+          : _waiting(job, source, <String, Map<String, Object?>>{
+              for (Map<String, Object?> other in projectMaps(source['jobs']))
+                jobKey(other): other,
+            }, behindRun: building),
+    );
+  }
+
   List<ProjectDashboardRow> rows = <ProjectDashboardRow>[];
   Set<String> keys = <String>{};
   for (Map<String, Object?> project in projectDashboardCatalog(catalog)) {
@@ -109,638 +465,34 @@ List<ProjectDashboardRow> projectDashboardRows(
       String key = '$id:$targetId';
       if (!keys.add(key)) continue;
       rows.add(
-        ProjectDashboardRow(
-          project: id,
-          target: targetId,
-          name: projectText(project['name'] ?? id),
-          job: jobs[key] ?? const <String, Object?>{},
+        row(
+          id,
+          targetId,
+          projectText(project['name'] ?? id),
+          latest[key]?.$1 ?? const <String, Object?>{},
+          latest[key]?.$2,
           registered: true,
         ),
       );
     }
   }
-  for (MapEntry<String, Map<String, Object?>> entry in jobs.entries) {
-    if (!keys.add(entry.key)) continue;
-    String project = projectText(entry.value['project']);
+  for (Map<String, Object?> raw in projectMaps(run?['jobs'])) {
+    Map<String, Object?> job = settled(raw, run!);
+    if (!keys.add(jobKey(job))) continue;
+    String project = projectText(job['project']);
     Map<String, Object?>? definition = catalog
         .where((Map<String, Object?> item) => item['id'] == project)
         .firstOrNull;
     rows.add(
-      ProjectDashboardRow(
-        project: project,
-        target: projectText(entry.value['target']),
-        name: projectText(definition?['name'] ?? project),
-        job: entry.value,
+      row(
+        project,
+        projectText(job['target']),
+        projectText(definition?['name'] ?? project),
+        job,
+        run,
         registered: false,
       ),
     );
   }
   return rows;
-}
-
-class ProjectDashboardNode {
-  const ProjectDashboardNode({
-    required this.project,
-    required this.name,
-    required this.targets,
-    this.target,
-    this.group,
-    this.ancestors = const <String>[],
-    this.ancestorLastChildren = const <bool>[],
-    this.expanded = false,
-    this.lastChild = false,
-  });
-
-  final String project;
-  final String name;
-  final List<ProjectDashboardRow> targets;
-  final ProjectDashboardRow? target;
-  final String? group;
-  final List<String> ancestors;
-  final List<bool> ancestorLastChildren;
-  final bool expanded;
-  final bool lastChild;
-
-  bool get isBranch => target == null;
-  bool get isProject => isBranch && group == null;
-  int get depth => ancestors.length;
-  String? get parentKey => ancestors.lastOrNull;
-  String get key => target?.key ?? '$project:${group == null ? '' : '@$group'}';
-  String get displayLabel {
-    if (isProject) return name;
-    if (isBranch) {
-      return switch (group) {
-        'fabric' => 'Fabric',
-        'forge' => 'Forge',
-        'neoforge' => 'NeoForge',
-        _ => group!,
-      };
-    }
-    if (depth == 0) return '$name / ${target!.target}';
-    return group == null
-        ? target!.target
-        : target!.target.substring(group!.length + 1);
-  }
-
-  String treePrefix({required bool ascii}) {
-    if (depth == 0) return '';
-    return '${ancestorLastChildren.map((bool last) => last
-            ? '   '
-            : ascii
-            ? '|  '
-            : '│  ').join()}'
-        '${lastChild
-            ? ascii
-                  ? '`- '
-                  : '└─ '
-            : ascii
-            ? '|- '
-            : '├─ '}';
-  }
-
-  String get status {
-    if (target != null) return target!.status;
-    Set<String> states = targets
-        .map((ProjectDashboardRow row) => row.status)
-        .toSet();
-    for (String state in <String>[
-      'failed',
-      'interrupted',
-      'running',
-      'preparing',
-      'queued',
-      'blocked',
-      'cancelled',
-    ]) {
-      if (states.contains(state)) return state;
-    }
-    return states.length == 1 ? states.single : 'partial';
-  }
-
-  List<String> get buildKeys => targets
-      .where((ProjectDashboardRow row) => row.registered)
-      .map((ProjectDashboardRow row) => row.key)
-      .toList(growable: false);
-
-  String checkbox(Set<String> checked) {
-    List<String> keys = buildKeys;
-    if (keys.isEmpty) return ' - ';
-    int count = keys.where(checked.contains).length;
-    return count == 0
-        ? '[ ]'
-        : count == keys.length
-        ? '[X]'
-        : '[-]';
-  }
-}
-
-List<ProjectDashboardNode> projectDashboardTree(
-  List<ProjectDashboardRow> rows,
-  Set<String> collapsed,
-) {
-  Map<String, List<ProjectDashboardRow>> projects =
-      <String, List<ProjectDashboardRow>>{};
-  for (ProjectDashboardRow row in rows) {
-    projects.putIfAbsent(row.project, () => <ProjectDashboardRow>[]).add(row);
-  }
-  List<ProjectDashboardNode> nodes = <ProjectDashboardNode>[];
-  for (MapEntry<String, List<ProjectDashboardRow>> entry in projects.entries) {
-    if (entry.value.length == 1) {
-      nodes.add(
-        ProjectDashboardNode(
-          project: entry.key,
-          name: entry.value.single.name,
-          targets: entry.value,
-          target: entry.value.single,
-        ),
-      );
-      continue;
-    }
-    String projectKey = '${entry.key}:';
-    nodes.add(
-      ProjectDashboardNode(
-        project: entry.key,
-        name: entry.value.first.name,
-        targets: entry.value,
-        expanded: !collapsed.contains(projectKey),
-      ),
-    );
-    if (collapsed.contains(projectKey)) continue;
-    Map<String, List<ProjectDashboardRow>> platforms =
-        <String, List<ProjectDashboardRow>>{};
-    for (ProjectDashboardRow row in entry.value) {
-      String platform = row.target.split('-').first;
-      if (<String>{'fabric', 'forge', 'neoforge'}.contains(platform) &&
-          row.target.startsWith('$platform-')) {
-        platforms.putIfAbsent(platform, () => <ProjectDashboardRow>[]).add(row);
-      }
-    }
-    Set<String> emitted = <String>{};
-    List<(String?, List<ProjectDashboardRow>)> children =
-        <(String?, List<ProjectDashboardRow>)>[];
-    for (ProjectDashboardRow row in entry.value) {
-      String platform = row.target.split('-').first;
-      List<ProjectDashboardRow>? siblings = platforms[platform];
-      if (siblings != null && siblings.length > 1) {
-        if (emitted.add(platform)) children.add((platform, siblings));
-      } else {
-        children.add((null, <ProjectDashboardRow>[row]));
-      }
-    }
-    for (int index = 0; index < children.length; index++) {
-      (String?, List<ProjectDashboardRow>) child = children[index];
-      String? group = child.$1;
-      bool last = index == children.length - 1;
-      if (group == null) {
-        nodes.add(
-          ProjectDashboardNode(
-            project: entry.key,
-            name: child.$2.single.name,
-            targets: child.$2,
-            target: child.$2.single,
-            ancestors: <String>[projectKey],
-            lastChild: last,
-          ),
-        );
-        continue;
-      }
-      String groupKey = '${entry.key}:@$group';
-      nodes.add(
-        ProjectDashboardNode(
-          project: entry.key,
-          name: entry.value.first.name,
-          targets: child.$2,
-          group: group,
-          ancestors: <String>[projectKey],
-          expanded: !collapsed.contains(groupKey),
-          lastChild: last,
-        ),
-      );
-      if (collapsed.contains(groupKey)) continue;
-      for (ProjectDashboardRow row in child.$2) {
-        nodes.add(
-          ProjectDashboardNode(
-            project: entry.key,
-            name: row.name,
-            targets: <ProjectDashboardRow>[row],
-            target: row,
-            group: group,
-            ancestors: <String>[projectKey, groupKey],
-            ancestorLastChildren: <bool>[last],
-            lastChild: identical(row, child.$2.last),
-          ),
-        );
-      }
-    }
-  }
-  return nodes;
-}
-
-List<int> projectTreeViewport(
-  List<ProjectDashboardNode> nodes,
-  int selected,
-  int capacity,
-) {
-  if (nodes.isEmpty || capacity <= 0) return <int>[];
-  int start = math.max(0, selected - capacity + 1);
-  List<int> parents = nodes[selected].ancestors
-      .map(
-        (String key) =>
-            nodes.indexWhere((ProjectDashboardNode node) => node.key == key),
-      )
-      .where((int index) => index >= 0)
-      .toList(growable: false);
-  List<int> pinned = <int>[];
-  while (true) {
-    pinned = parents
-        .where((int index) => index < start)
-        .toList(growable: false);
-    if (pinned.length >= capacity) {
-      pinned = pinned.sublist(pinned.length - capacity + 1);
-    }
-    if (selected < start + capacity - pinned.length) break;
-    start++;
-  }
-  return <int>[
-    ...pinned,
-    for (
-      int index = start;
-      index < math.min(nodes.length, start + capacity - pinned.length);
-      index++
-    )
-      index,
-  ];
-}
-
-class ProjectDashboardFrame {
-  const ProjectDashboardFrame({
-    required this.lines,
-    required this.targetRows,
-    required this.targetColumns,
-    this.selectAllRow,
-    this.checkboxes = const <int, ButtonSpan>{},
-    this.disclosures = const <int, ButtonSpan>{},
-    this.buttons = const <int, List<ButtonSpan>>{},
-  });
-
-  final List<String> lines;
-  final Map<int, int> targetRows;
-  final int targetColumns;
-  final int? selectAllRow;
-  final Map<int, ButtonSpan> checkboxes;
-  final Map<int, ButtonSpan> disclosures;
-  final Map<int, List<ButtonSpan>> buttons;
-}
-
-ProjectDashboardFrame renderProjectDashboard({
-  required int columns,
-  required int lines,
-  required List<ProjectDashboardNode> nodes,
-  required Set<String> checked,
-  required ProjectBuildLimits limits,
-  required int selected,
-  required Map<String, Object?>? run,
-  required List<String> logs,
-  required String notice,
-  required bool stale,
-  required MonitorTheme theme,
-  required DateTime now,
-  String? pressedButton,
-  bool showOutput = true,
-}) {
-  int width = math.max(1, columns);
-  int height = math.max(1, lines);
-  String fit(String text, int size) => Ansi.padVisible(
-    Ansi.clipVisible(text, math.max(0, size)),
-    math.max(0, size),
-  );
-  List<String> frame = <String>[
-    theme.paint('MULTIPLEXOR / PROJECTS', '${theme.bold}${theme.textStrong}'),
-  ];
-  Map<int, int> hitRows = <int, int>{};
-  int targetColumns = 0;
-  int? selectAllRow;
-  Map<int, List<ButtonSpan>> buttons = <int, List<ButtonSpan>>{};
-  Map<int, ButtonSpan> checkboxes = <int, ButtonSpan>{};
-  Map<int, ButtonSpan> disclosures = <int, ButtonSpan>{};
-  if (width < 40 || height < 12) {
-    frame.addAll(
-      _wrapWords(
-        'Use a terminal at least 40 columns by 12 rows. Builds continue '
-        'while this view is closed. q / Esc: detach',
-        width,
-      ),
-    );
-  } else {
-    String runLabel = width >= 54
-        ? 'No build runs. Press b to build or s to scan sources.'
-        : 'No build runs. b build · s scan';
-    if (run != null) {
-      String timing = projectRunTiming(run, now);
-      String identity =
-          '${projectText(run['status']).toUpperCase()}  ${projectText(run['id'])}';
-      runLabel = '${fit(identity, width - timing.length - 2)}  $timing';
-    }
-    frame.add(runLabel);
-    frame.add(
-      'p Limits: ${limits.jobs} jobs  ${limits.memoryMiB} MiB'
-      '  ${limits.workers} workers',
-    );
-    int bodyHeight = height - 6;
-    bool lateral = showOutput && width >= 120;
-    int stackedTableHeight = math.min(
-      math.max(4, nodes.length + 3),
-      math.max(5, (bodyHeight * 0.65).floor()),
-    );
-    // A body too short for the table and at least one log line shows the
-    // table alone; the log returns on a taller terminal.
-    bool outputShown =
-        showOutput && (lateral || bodyHeight - stackedTableHeight >= 3);
-    int tableHeight = !outputShown || lateral ? bodyHeight : stackedTableHeight;
-    int capacity = tableHeight - 3;
-    List<int> visible = projectTreeViewport(nodes, selected, capacity);
-    int naturalIdentityWidth = 11;
-    for (int index in visible) {
-      ProjectDashboardNode node = nodes[index];
-      String label = node.isBranch
-          ? '${node.displayLabel} (${node.targets.length})'
-          : node.displayLabel;
-      naturalIdentityWidth = math.max(
-        naturalIdentityWidth,
-        8 + node.depth * 3 + Ansi.visibleLength(label),
-      );
-    }
-    int tableWidth = lateral
-        ? (naturalIdentityWidth + 23).clamp(48, width - 49)
-        : width;
-    targetColumns = tableWidth;
-    bool showAge = lateral || tableWidth >= 68;
-    bool showTask = !lateral && tableWidth >= 100;
-    int identityWidth = showTask
-        ? ((tableWidth - 4) * 0.6).floor()
-        : tableWidth - 4 - (showAge ? 19 : 11);
-    List<ProjectDashboardRow> targets = nodes
-        .where((ProjectDashboardNode node) => node.depth == 0)
-        .expand((ProjectDashboardNode node) => node.targets)
-        .toList(growable: false);
-    Set<String> buildableKeys = targets
-        .where((ProjectDashboardRow row) => row.registered)
-        .map((ProjectDashboardRow row) => row.key)
-        .toSet();
-    int buildable = buildableKeys.length;
-    int checkedCount = buildableKeys.where(checked.contains).length;
-    String allCheckbox = buildable == 0
-        ? ' - '
-        : checkedCount == 0
-        ? '[ ]'
-        : checkedCount == buildable
-        ? '[X]'
-        : '[-]';
-    selectAllRow = buildable == 0 ? null : 4;
-    if (buildable > 0) {
-      checkboxes[4] = const ButtonSpan(id: 'all', colStart: 6, colEnd: 9);
-    }
-    List<String> table = <String>[
-      '${fit('    $allCheckbox ALL', identityWidth)} ${fit('STATE', 10)}'
-          '${showAge ? ' ${fit('AGE', 7)}' : ''}${showTask ? ' TASK' : ''}',
-    ];
-    for (int index in visible) {
-      ProjectDashboardNode node = nodes[index];
-      ProjectDashboardRow? row = node.target;
-      String branch = node.treePrefix(ascii: theme.glyphs.isAscii);
-      String disclosure = !node.isBranch
-          ? ' '
-          : node.expanded
-          ? theme.glyphs.isAscii
-                ? 'v'
-                : '▾'
-          : theme.glyphs.isAscii
-          ? '>'
-          : '▸';
-      String prefix = '${index == selected ? '>' : ' '} $branch';
-      String label = node.isBranch
-          ? '${node.displayLabel} (${node.targets.length})'
-          : node.displayLabel;
-      String identity = '$prefix$disclosure ${node.checkbox(checked)} $label';
-      String state = node.status;
-      String stateTone = switch (state) {
-        'succeeded' => theme.ok,
-        'failed' || 'blocked' || 'interrupted' => theme.danger,
-        'running' || 'preparing' => theme.accent,
-        'queued' => theme.warn,
-        _ => theme.muted,
-      };
-      String content =
-          '${fit(identity, identityWidth)} '
-          '${theme.paint(fit(state, 10), stateTone)}'
-          '${showAge ? ' ${fit(row?.elapsed(now) ?? '-', 7)}' : ''}'
-          '${showTask ? ' ${row?.task ?? ''}' : ''}';
-      table.add(
-        index == selected
-            ? theme.paint(content, '${theme.bold}${theme.textStrong}')
-            : node.isBranch
-            ? theme.paint(content, theme.bold)
-            : content,
-      );
-      int screenRow = 4 + table.length - 1;
-      int disclosureColumn = 2 + Ansi.visibleLength(prefix);
-      hitRows[screenRow] = index;
-      if (node.buildKeys.isNotEmpty) {
-        checkboxes[screenRow] = ButtonSpan(
-          id: node.key,
-          colStart: disclosureColumn + 2,
-          colEnd: disclosureColumn + 5,
-        );
-      }
-      if (node.isBranch) {
-        disclosures[screenRow] = ButtonSpan(
-          id: node.key,
-          colStart: disclosureColumn,
-          colEnd: disclosureColumn + 1,
-        );
-      }
-    }
-    if (nodes.isEmpty) {
-      table.add('No projects. Press i to convert or s to scan.');
-    }
-    while (table.length < tableHeight - 2) {
-      table.add('');
-    }
-    List<String> tablePanel = renderPanel(
-      title: 'PROJECTS / ${targets.length} TARGETS',
-      badge: '$checkedCount checked',
-      content: table,
-      width: tableWidth,
-      theme: theme,
-      emphasis: PanelEmphasis.active,
-    );
-    if (outputShown) {
-      int logHeight = lateral ? bodyHeight : bodyHeight - tableHeight;
-      int logWidth = lateral ? width - tableWidth - 1 : width;
-      int logCapacity = math.max(0, logHeight - 2);
-      List<String> logLines = logs.isEmpty
-          ? <String>['Select a target to inspect its build output.']
-          : logs;
-      List<String> logContent = _projectOutputTail(
-        logLines,
-        logWidth - 4,
-        logCapacity,
-      );
-      while (logContent.length < logCapacity) {
-        logContent.add('');
-      }
-      ProjectDashboardNode? focused = nodes.isEmpty ? null : nodes[selected];
-      List<String> logPanel = renderPanel(
-        title: focused == null
-            ? 'OUTPUT'
-            : 'OUTPUT / ${focused.name}'
-                  '${focused.isProject ? '' : ' / ${focused.target?.target ?? focused.displayLabel}'}',
-        badge: 't hide',
-        content: logContent,
-        width: logWidth,
-        theme: theme,
-      );
-      if (lateral) {
-        for (int index = 0; index < bodyHeight; index++) {
-          frame.add('${tablePanel[index]} ${logPanel[index]}');
-        }
-      } else {
-        frame.addAll(tablePanel);
-        frame.addAll(logPanel);
-      }
-    } else {
-      frame.addAll(tablePanel);
-    }
-    frame.add(
-      theme.paint(
-        '${stale ? 'STALE: ' : ''}$notice',
-        stale ? theme.warn : theme.muted,
-      ),
-    );
-    List<ButtonSpec> actionButtons = <ButtonSpec>[
-      const ButtonSpec(id: 'back', label: 'BACK', shortcut: 'q'),
-      ButtonSpec(
-        id: 'build',
-        label: 'BUILD',
-        shortcut: 'b',
-        enabled: buildable > 0,
-      ),
-      const ButtonSpec(id: 'limits', label: 'LIMITS', shortcut: 'p'),
-      const ButtonSpec(id: 'locations', label: 'LOCATIONS', shortcut: 'o'),
-      const ButtonSpec(id: 'setup', label: 'CONVERT', shortcut: 'i'),
-      const ButtonSpec(id: 'actions', label: 'MORE'),
-    ];
-    // MORE reaches every action, so a narrow bar gives up the chips before
-    // it rather than MORE itself.
-    int barWidth() => actionButtons.fold(
-      -1,
-      (int total, ButtonSpec button) =>
-          total + button.labelFor(showShortcut: width >= 80).length + 5,
-    );
-    while (actionButtons.length > 2 && barWidth() > width) {
-      actionButtons.removeAt(actionButtons.length - 2);
-    }
-    ButtonRowRender actions = layoutButtonRow(
-      buttons: actionButtons,
-      width: width,
-      theme: theme,
-      showShortcuts: width >= 80,
-      pressedId: pressedButton,
-      indent: 0,
-    );
-    buttons[frame.length] = actions.spans;
-    frame.add(actions.row);
-    frame.add(
-      _wholeHints(
-        width < 80
-            ? const <String>[
-                'Space mark',
-                'a/x all/none',
-                'e/z tree',
-                't log',
-                'i convert',
-              ]
-            : const <String>[
-                'Space check',
-                'a all',
-                'x clear',
-                'e/z tree',
-                't output',
-                'Enter open',
-                'm menu',
-                's scan',
-                'i convert',
-              ],
-        width,
-      ),
-    );
-  }
-  while (frame.length < height) {
-    frame.add('');
-  }
-  return ProjectDashboardFrame(
-    lines: frame
-        .take(height)
-        .map((String line) => fit(line, width))
-        .toList(growable: false),
-    targetRows: hitRows,
-    targetColumns: targetColumns,
-    selectAllRow: selectAllRow,
-    checkboxes: checkboxes,
-    disclosures: disclosures,
-    buttons: buttons,
-  );
-}
-
-/// As many [hints] as fit [width], dropped whole from the end.
-String _wholeHints(List<String> hints, int width) {
-  List<String> shown = List<String>.of(hints);
-  while (shown.length > 1 && shown.join(' ').length > width) {
-    shown.removeLast();
-  }
-  return shown.join(' ');
-}
-
-/// [text] broken into lines of at most [width] columns at spaces.
-List<String> _wrapWords(String text, int width) {
-  List<String> lines = <String>[];
-  String line = '';
-  for (String word in text.split(' ')) {
-    if (line.isEmpty) {
-      line = word;
-    } else if (line.length + 1 + word.length <= width) {
-      line = '$line $word';
-    } else {
-      lines.add(line);
-      line = word;
-    }
-  }
-  if (line.isNotEmpty) lines.add(line);
-  return lines;
-}
-
-List<String> _projectOutputTail(List<String> logs, int width, int capacity) {
-  List<String> result = <String>[];
-  if (width <= 0 || capacity <= 0) return result;
-  for (String raw in logs.reversed) {
-    String line = projectText(raw);
-    List<String> wrapped = <String>[];
-    if (line.isEmpty) wrapped.add('');
-    int start = 0;
-    while (start < line.length) {
-      int end = math.min(line.length, start + width);
-      if (end < line.length) {
-        int boundary = line.lastIndexOf(' ', end);
-        if (boundary > start + width ~/ 2) end = boundary;
-      }
-      wrapped.add(line.substring(start, end));
-      start = end;
-      if (start < line.length && line[start] == ' ') start++;
-    }
-    for (String row in wrapped.reversed) {
-      result.add(row);
-      if (result.length == capacity) return result.reversed.toList();
-    }
-  }
-  return result.reversed.toList();
 }

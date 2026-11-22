@@ -2,8 +2,17 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+/// Mirrors vanilla Minecraft RCON: UTF-8 bodies, replies split into 4096-byte
+/// frames, "Unknown request" answers for other packet types, and a dropped
+/// connection when one read carries more than one packet.
 class FakeRcon {
-  FakeRcon._(this._server, this._password, this._response, this._onCommand) {
+  FakeRcon._(
+    this._server,
+    this._password,
+    this._response,
+    this._onCommand,
+    this._rawReply,
+  ) {
     _server.listen(_handle);
   }
 
@@ -11,18 +20,20 @@ class FakeRcon {
     required String password,
     String response = '',
     String? Function(String command)? onCommand,
+    List<int>? Function(String command)? rawReply,
   }) async {
     final ServerSocket server = await ServerSocket.bind(
       InternetAddress.loopbackIPv4,
       0,
     );
-    return FakeRcon._(server, password, response, onCommand);
+    return FakeRcon._(server, password, response, onCommand, rawReply);
   }
 
   final ServerSocket _server;
   final String _password;
   final String _response;
   final String? Function(String command)? _onCommand;
+  final List<int>? Function(String command)? _rawReply;
   final List<Socket> _clients = <Socket>[];
 
   int acceptCount = 0;
@@ -43,11 +54,17 @@ class FakeRcon {
           if (buffer.length - 4 < length) {
             break;
           }
+          if (buffer.length - 4 > length) {
+            // Vanilla reads one packet per read and hangs up on extra bytes.
+            _clients.remove(socket);
+            socket.destroy();
+            return;
+          }
           final int id = _readInt32LE(buffer, 4);
           final int type = _readInt32LE(buffer, 8);
-          final String body = ascii.decode(
+          final String body = utf8.decode(
             buffer.sublist(12, 4 + length - 2),
-            allowInvalid: true,
+            allowMalformed: true,
           );
           buffer.removeRange(0, 4 + length);
           if (type == 3) {
@@ -56,6 +73,11 @@ class FakeRcon {
             socket.add(_packet(id, 0, ''));
             socket.add(_packet(authenticated ? id : -1, 2, ''));
           } else if (type == 2) {
+            final List<int>? raw = _rawReply?.call(body);
+            if (raw != null) {
+              socket.add(raw);
+              continue;
+            }
             final String? Function(String command)? handler = _onCommand;
             final String? response = handler == null
                 ? _response
@@ -65,13 +87,27 @@ class FakeRcon {
               socket.destroy();
               return;
             }
-            socket.add(_packet(id, 0, response));
+            _reply(socket, id, response);
+          } else {
+            _reply(socket, id, 'Unknown request ${type.toRadixString(16)}');
           }
         }
       },
       onError: (Object _) {},
       onDone: () => _clients.remove(socket),
     );
+  }
+
+  static void _reply(Socket socket, int id, String response) {
+    final List<int> bytes = utf8.encode(response);
+    int offset = 0;
+    do {
+      final int end = offset + 4096 < bytes.length
+          ? offset + 4096
+          : bytes.length;
+      socket.add(_frame(id, 0, bytes.sublist(offset, end)));
+      offset = end;
+    } while (offset < bytes.length);
   }
 
   Future<void> dropClients() async {
@@ -95,8 +131,10 @@ List<int> _int32LE(int value) => <int>[
   (value >> 24) & 0xFF,
 ];
 
-List<int> _packet(int id, int type, String body) {
-  final List<int> bytes = ascii.encode(body);
+List<int> _packet(int id, int type, String body) =>
+    _frame(id, type, utf8.encode(body));
+
+List<int> _frame(int id, int type, List<int> bytes) {
   final int length = 4 + 4 + bytes.length + 2;
   return <int>[
     ..._int32LE(length),

@@ -228,8 +228,11 @@ needs_build() {
   done
 
   # Restricted to *.dart so a stray .DS_Store cannot trigger a 20s recompile.
+  # node_modules (the Mineflayer harness, tens of thousands of entries) holds
+  # no Dart and is pruned rather than walked on every launch.
   local newer
   newer="$(find "$APP_DIR/lib" "$APP_DIR/bin" "$APP_DIR/tool" \
+    -name node_modules -prune -o \
     -name '*.dart' -newer "$EXE" -print -quit 2>/dev/null)"
   [[ -n "$newer" ]] && return 0
 

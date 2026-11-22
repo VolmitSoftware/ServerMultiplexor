@@ -196,7 +196,16 @@ List<FileSystemEntity> _snapshots(Directory root) {
   final Directory temporary = Directory(
     p.join(root.path, '.multiplexor', 'pterodactyl-transfers', 'tmp'),
   );
-  return temporary.existsSync() ? temporary.listSync() : <FileSystemEntity>[];
+  return temporary.existsSync()
+      ? temporary
+            .listSync(recursive: true)
+            .where(
+              (FileSystemEntity entity) =>
+                  p.basename(entity.path).startsWith('snapshot-') ||
+                  p.basename(entity.path).startsWith('stage-'),
+            )
+            .toList(growable: false)
+      : <FileSystemEntity>[];
 }
 
 const PterodactylTransferRemoteTarget _target = PterodactylTransferRemoteTarget(
@@ -259,6 +268,7 @@ class _Session implements PterodactylTransferBackendSession {
   Future<void> applyFrom({
     required String sourcePath,
     required PterodactylTransferMode mode,
+    List<String> deletePaths = const <String>[],
   }) async => throw UnsupportedError('unused');
   @override
   Future<void> restoreFrom(String backupPath) async =>

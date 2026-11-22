@@ -1,11 +1,15 @@
 import 'dart:io';
 
 import 'package:multiplexor/services/projects/project_deployment.dart';
+import 'package:multiplexor/services/projects/project_remote.dart';
+import 'package:multiplexor/services/pterodactyl/pterodactyl_errors.dart';
 import 'package:multiplexor/services/projects/project_files.dart';
 import 'package:multiplexor/services/projects/project_model.dart';
 import 'package:multiplexor/services/projects/project_store.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
+
+import 'support/fake_project_remote.dart';
 
 void main() {
   late Directory root;
@@ -39,9 +43,7 @@ void main() {
   }) async {
     File file = File(
       p.join(
-        store.runWork(run).path,
-        'artifacts',
-        '$project-$target',
+        store.artifactDirectory(project, target).path,
         filename ?? '$project-$target.jar',
       ),
     );
@@ -257,7 +259,7 @@ void main() {
     },
   );
 
-  test('cleared run artifacts name the keep-downloads setting', () async {
+  test('artifacts replaced by a newer build point at the newer run', () async {
     Map<String, Object?> entry = await artifact('one', 'iris', 'bukkit');
     saveRun('one', <Map<String, Object?>>[entry]);
     File(entry['file'] as String).deleteSync();
@@ -268,7 +270,7 @@ void main() {
         isA<StateError>().having(
           (StateError error) => error.message,
           'message',
-          'Build artifacts for one were cleared after delivery; rebuild the target or turn on storage keep-downloads',
+          'A newer build of iris:bukkit replaced the artifacts of one; deploy the newer run',
         ),
       ),
     );
@@ -320,7 +322,7 @@ void main() {
     },
   );
 
-  test('edited managed artifact is preserved and blocks replacement', () async {
+  test('an edited jar in a build folder is replaced and reported', () async {
     saveRun('one', <Map<String, Object?>>[
       await artifact('one', 'iris', 'bukkit'),
     ]);
@@ -328,14 +330,16 @@ void main() {
     await deployment.deploy('one', 'exports');
     File output = File(p.join(destination.path, 'iris-bukkit.jar'))
       ..writeAsStringSync('user edit');
-    saveRun('two', <Map<String, Object?>>[
-      await artifact('two', 'iris', 'bukkit', filename: 'iris-new.jar'),
-    ]);
-    await expectLater(deployment.deploy('two', 'exports'), throwsStateError);
-    expect(output.readAsStringSync(), 'user edit');
+    Map<String, Object?> result = await deployment.deploy('one', 'exports');
+    expect(output.readAsStringSync(), 'jar');
     expect(
-      File(p.join(destination.path, 'iris-new.jar')).existsSync(),
-      isFalse,
+      projectObject((result['actions'] as List<Object?>).single)['edited'],
+      isTrue,
+    );
+    Map<String, Object?> again = await deployment.deploy('one', 'exports');
+    expect(
+      projectObject((again['actions'] as List<Object?>).single)['edited'],
+      isNull,
     );
   });
 
@@ -474,7 +478,7 @@ void main() {
       );
       await configure(platform: 'plugin', minecraft: '26.11');
       await expectLater(
-        deployment.deploy('one', 'exports', target: 'iris:plugin'),
+        deployment.deploy('one', 'exports', targets: <String>['iris:plugin']),
         throwsStateError,
       );
     },
@@ -501,7 +505,7 @@ void main() {
       Map<String, Object?> result = await deployment.deploy(
         'one',
         'shared',
-        target: 'iris:first',
+        targets: <String>['iris:first'],
       );
       expect((result['actions'] as List<Object?>).length, 1);
     },
@@ -687,21 +691,40 @@ void main() {
         File(p.join(instance.path, 'plugins', 'iris-bukkit.jar')).existsSync(),
         isTrue,
       );
-      File runtimePid = File(
+      // A pending in-game restart is not stopped; no tmux server is needed.
+      File restartPending = File(
         p.join(
           root.path,
           'consumers',
           'plugin-consumers',
           'state',
           'runtime',
-          'demo.console.pid',
+          'demo.restart-pending',
         ),
       );
-      runtimePid.parent.createSync(recursive: true);
-      runtimePid.writeAsStringSync('$pid\n');
+      restartPending.parent.createSync(recursive: true);
+      restartPending.writeAsStringSync('pending\n');
       await expectLater(deployment.deploy('one', 'server'), throwsStateError);
     },
   );
+
+  test('an edited jar in a server instance blocks replacement', () async {
+    Directory instance = Directory(
+      p.join(root.path, 'consumers', 'plugin-consumers', 'instances', 'demo'),
+    )..createSync(recursive: true);
+    File(
+      p.join(instance.path, '.server-source'),
+    ).writeAsStringSync('type=paper\nmc=26.3\n');
+    await deployment.configure('server', instance: 'demo', platform: 'plugin');
+    saveRun('one', <Map<String, Object?>>[
+      await artifact('one', 'iris', 'bukkit'),
+    ]);
+    await deployment.deploy('one', 'server');
+    File output = File(p.join(instance.path, 'plugins', 'iris-bukkit.jar'))
+      ..writeAsStringSync('user edit');
+    await expectLater(deployment.deploy('one', 'server'), throwsStateError);
+    expect(output.readAsStringSync(), 'user edit');
+  });
 
   test(
     'identical filenames from different projects fail before deployment',
@@ -741,6 +764,212 @@ void main() {
       await expectLater(deployment.deploy('one', 'server'), throwsStateError);
     },
   );
+
+  test('auto delivery can be turned off and survives later edits', () async {
+    await deployment.configure('exports', path: destination.path, auto: false);
+    expect(deployment.destinations().single['auto'], isFalse);
+    await deployment.configure(
+      'exports',
+      path: destination.path,
+      minecraft: '26.3',
+    );
+    expect(deployment.destinations().single['auto'], isFalse);
+    await deployment.configure('exports', path: destination.path, auto: true);
+    expect(deployment.destinations().single['auto'], isTrue);
+  });
+
+  test('the last good jars deliver without naming a run', () async {
+    File built = File(p.join(root.path, 'built', 'iris-4.0.jar'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('kept');
+    await store.retainArtifacts(
+      'iris',
+      'bukkit',
+      runId: 'older',
+      fingerprint: 'f',
+      artifacts: <Map<String, Object?>>[
+        <String, Object?>{
+          'source': built.path,
+          'role': 'runtime',
+          'project': 'iris',
+          'target': 'bukkit',
+          'platforms': <String>['plugin'],
+          'minecraftVersions': <String>['26.3'],
+        },
+      ],
+    );
+    await configure();
+    Map<String, Object?> preview = await deployment.deploy(
+      null,
+      'exports',
+      targets: <String>['iris:bukkit'],
+      preview: true,
+    );
+    expect(destination.existsSync(), isFalse);
+    expect(
+      (preview['actions'] as List<Object?>).map(
+        (Object? item) => (item! as Map<String, Object?>)['file'],
+      ),
+      <String>['iris-4.0.jar'],
+    );
+    await deployment.deploy(null, 'exports', targets: <String>['iris:bukkit']);
+    expect(
+      File(p.join(destination.path, 'iris-4.0.jar')).readAsStringSync(),
+      'kept',
+    );
+    Map<String, Object?> manifest = projectReadJson(
+      File(p.join(destination.path, '.multiplexor-project-artifacts.json')),
+    );
+    expect(
+      projectObject((manifest['artifacts'] as List<Object?>).single)['runId'],
+      'older',
+    );
+    await expectLater(
+      deployment.deploy(null, 'exports', targets: <String>['iris:fabric']),
+      throwsStateError,
+    );
+  });
+
+  group('remote destinations', () {
+    late FakeProjectRemote remote;
+    late ProjectDeployment panel;
+    setUp(() {
+      remote = FakeProjectRemote();
+      panel = ProjectDeployment(store, remote: remote);
+    });
+
+    test(
+      'resolve the server once and default the folder by platform',
+      () async {
+        Map<String, Object?> plugin = await panel.configure(
+          'panel',
+          remoteServer: 'Survival',
+          platform: 'plugin',
+          minecraft: '26.3',
+        );
+        expect(plugin, <String, Object?>{
+          'name': 'panel',
+          'kind': 'remote',
+          'platform': 'plugin',
+          'minecraft': '26.3',
+          'connection': 'main',
+          'server': 'a1b2c3d4',
+          'serverName': 'Survival',
+          'directory': 'plugins',
+          'restart': false,
+          'auto': true,
+        });
+        Map<String, Object?> mods = await panel.configure(
+          'modded',
+          remoteServer: 'a1b2c3d4',
+          connection: 'main',
+          platform: 'fabric',
+          minecraft: '26.3',
+          restart: true,
+        );
+        expect(mods['directory'], 'mods');
+        expect(mods['restart'], isTrue);
+        expect(remote.resolved, <String>['Survival', 'a1b2c3d4']);
+        await expectLater(
+          panel.configure(
+            'nover',
+            remoteServer: 'Survival',
+            platform: 'plugin',
+          ),
+          throwsFormatException,
+        );
+      },
+    );
+
+    test('explain how to add a connection when none exists', () async {
+      remote.saved = <ProjectRemoteConnection>[];
+      await expectLater(
+        panel.configure(
+          'panel',
+          remoteServer: 'Survival',
+          platform: 'plugin',
+          minecraft: '26.3',
+        ),
+        throwsA(
+          isA<FormatException>().having(
+            (FormatException error) => error.message,
+            'message',
+            contains('remote connect'),
+          ),
+        ),
+      );
+      expect(panel.destinations(), isEmpty);
+    });
+
+    test(
+      'preview lists uploads and delivery uploads the matching jars',
+      () async {
+        await panel.configure(
+          'panel',
+          remoteServer: 'Survival',
+          platform: 'plugin',
+          minecraft: '26.3',
+          restart: true,
+        );
+        saveRun('one', <Map<String, Object?>>[
+          await artifact('one', 'iris', 'bukkit'),
+          await artifact('one', 'iris', 'fabric', platform: 'fabric'),
+        ]);
+        Map<String, Object?> preview = await panel.deploy(
+          'one',
+          'panel',
+          preview: true,
+        );
+        expect(remote.uploads, isEmpty);
+        expect(preview['actions'], <Map<String, Object?>>[
+          <String, Object?>{
+            'action': 'upload',
+            'file': 'iris-bukkit.jar',
+            'project': 'iris',
+            'target': 'bukkit',
+          },
+        ]);
+        expect(preview['server'], 'Survival');
+        expect((preview['skipped'] as List<Object?>), hasLength(1));
+        Map<String, Object?> result = await panel.deploy('one', 'panel');
+        FakeUpload upload = remote.uploads.single;
+        expect(upload.server, 'a1b2c3d4');
+        expect(upload.directory, '/plugins');
+        expect(upload.restart, isTrue);
+        expect(upload.jars.map((File jar) => p.basename(jar.path)), <String>[
+          'iris-bukkit.jar',
+        ]);
+        expect(result['uploaded'], <String>['iris-bukkit.jar']);
+        expect(result['replaced'], <String>['iris-old.jar']);
+        expect(result['restarted'], isTrue);
+      },
+    );
+
+    test('upload failures read as plain panel summaries', () async {
+      await panel.configure(
+        'panel',
+        remoteServer: 'Survival',
+        platform: 'plugin',
+        minecraft: '26.3',
+      );
+      saveRun('one', <Map<String, Object?>>[
+        await artifact('one', 'iris', 'bukkit'),
+      ]);
+      remote.failure = const PterodactylNotConnectedException(
+        'No API key is saved for main.',
+      );
+      await expectLater(
+        panel.deploy('one', 'panel'),
+        throwsA(
+          isA<StateError>().having(
+            (StateError error) => error.message,
+            'message',
+            'Upload to Survival failed: no API key saved',
+          ),
+        ),
+      );
+    });
+  });
 }
 
 class _TestStore extends ProjectStore {
@@ -748,4 +977,8 @@ class _TestStore extends ProjectStore {
 
   @override
   Directory runWork(String id) => Directory(p.join(workspace, 'work', id));
+
+  @override
+  Directory artifactDirectory(String project, String target) =>
+      Directory(p.join(workspace, 'work', 'artifacts', project, target));
 }

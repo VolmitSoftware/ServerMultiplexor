@@ -8,6 +8,7 @@ import '../../services/pterodactyl/pterodactyl_console_session.dart';
 import '../../services/pterodactyl/pterodactyl_console_terminal.dart';
 import '../../services/pterodactyl/pterodactyl_credential.dart';
 import '../../services/pterodactyl/pterodactyl_create_push.dart';
+import '../../services/pterodactyl/pterodactyl_errors.dart';
 import '../../services/pterodactyl/pterodactyl_history_service.dart';
 import '../../services/pterodactyl/pterodactyl_models.dart';
 import '../../services/pterodactyl/pterodactyl_profile.dart';
@@ -71,9 +72,9 @@ Future<int> handleRemote(List<String> args) async {
         if (parsed.flag('all')) {
           return await _printFleetStats(_profileId(parsed));
         }
-        final String server = _server(parsed);
+        final String profileId = _profileId(parsed);
         final PterodactylResourceUsage usage = await pterodactylService
-            .resources(_profileId(parsed), server);
+            .resources(profileId, await _resolvedServer(parsed, profileId));
         stdout.writeln('state:       ${_safe(usage.currentState)}');
         stdout.writeln('cpu:         ${usage.cpuAbsolute.toStringAsFixed(2)}%');
         stdout.writeln('memory:      ${usage.memoryBytes} bytes');
@@ -190,12 +191,17 @@ Future<int> handleRemote(List<String> args) async {
       case 'kill':
         final PterodactylPowerSignal signal = PterodactylPowerSignal.values
             .byName(subcommand);
+        final String profileId = _profileId(parsed);
         await pterodactylService.power(
-          _profileId(parsed),
-          _server(parsed),
+          profileId,
+          await _resolvedServer(parsed, profileId),
           signal,
         );
-        stdout.writeln('[OK] ${signal.name} signal sent');
+        stdout.writeln(
+          signal == PterodactylPowerSignal.stop
+              ? '[OK] Server stopped'
+              : '[OK] ${signal.name} signal sent',
+        );
         return 0;
       case 'command':
         final String command =
@@ -205,9 +211,10 @@ Future<int> handleRemote(List<String> args) async {
           stderr.writeln('Usage: remote command <server> <command>');
           return 2;
         }
+        final String commandProfileId = _profileId(parsed);
         await pterodactylService.command(
-          _profileId(parsed),
-          _server(parsed),
+          commandProfileId,
+          await _resolvedServer(parsed, commandProfileId),
           command,
         );
         stdout.writeln('[OK] Command sent');
@@ -219,9 +226,13 @@ Future<int> handleRemote(List<String> args) async {
           );
           return 2;
         }
-        final String identifier = _server(parsed);
+        final String consoleProfileId = _profileId(parsed);
+        final String identifier = await _resolvedServer(
+          parsed,
+          consoleProfileId,
+        );
         final PterodactylConsoleConnection connection = await pterodactylService
-            .openConsole(_profileId(parsed), identifier);
+            .openConsole(consoleProfileId, identifier);
         stdout.writeln(
           'Attaching to $identifier. Tab completes; Esc, Ctrl-C, or :exit detaches.',
         );
@@ -264,9 +275,11 @@ Future<int> handleRemote(List<String> args) async {
         return 0;
       case 'create-many':
         return await _createMany(parsed);
+      case 'upload':
+        return await _upload(parsed);
       default:
         stderr.writeln(
-          'Usage: remote <account|connect|profiles|verify|list|nodes|catalog|stats|history|drive|pull|push|permissions|activity|settings|start|stop|restart|kill|bulk|console|command|create|create-many|rename|reinstall|delete|variable|image|limits|startup>',
+          'Usage: remote <account|connect|profiles|verify|list|nodes|catalog|stats|history|drive|pull|push|upload|permissions|activity|settings|start|stop|restart|kill|bulk|console|command|create|create-many|rename|reinstall|delete|variable|image|limits|startup>',
         );
         return 2;
     }
@@ -1592,16 +1605,24 @@ int _printBulkResult(PterodactylBulkResult result) {
 Future<int> _connect(_RemoteArguments parsed) async {
   final String? rawUrl = parsed.option('url');
   if (rawUrl == null || rawUrl.isEmpty) {
-    stderr.writeln('Usage: remote connect --url <https://panel> [--id <id>]');
+    stderr.writeln(
+      'Usage: remote connect --url <https://panel> [--id <id>] '
+      '[--name <name>] [--ca <pem>] [--application] [--replace]',
+    );
     return 2;
   }
-  final String id = parsed.option('id') ?? 'remote';
-  final PterodactylProfile candidate = PterodactylProfile(
-    id: id,
-    name: parsed.option('name') ?? id,
-    panelUri: Uri.parse(rawUrl),
+  final PterodactylPanelAddress address = PterodactylPanelAddress.parse(rawUrl);
+  final String? certificate = parsed.option('ca');
+  final PterodactylProfile candidate = PterodactylProfile.forConnect(
+    existing: pterodactylService.listProfiles(),
+    origin: address.origin,
+    id: parsed.option('id'),
+    name: parsed.option('name'),
+    trustedCertificatePath: certificate == null
+        ? null
+        : _certificatePath(certificate),
   );
-  final PterodactylProfile? existing = pterodactylService.profile(id);
+  final PterodactylProfile? existing = pterodactylService.profile(candidate.id);
   final bool replace = parsed.flag('replace');
   final bool enrollApplication = parsed.flag('application');
   final bool hasClient = await pterodactylService.hasClientCredential(
@@ -1647,9 +1668,7 @@ Future<int> _connect(_RemoteArguments parsed) async {
   bool profileCommitted = false;
   try {
     if (needsClientEnrollment) {
-      stdout.writeln(
-        'Create a Client API key at ${candidate.origin}/account/api.',
-      );
+      stdout.writeln(remoteClientKeyGuidance(candidate.origin));
       await _saveMaskedCredential(candidate, PterodactylCredentialRole.client);
       if (!hasClient) {
         newlyEnrolled.add(PterodactylCredentialRole.client);
@@ -1888,12 +1907,18 @@ String _accountId(_RemoteArguments parsed, {required int position}) {
 
 Future<int> _printHistory(_RemoteArguments parsed) async {
   final String profileId = _profileId(parsed);
-  final String server = _server(parsed);
+  String server = _server(parsed);
   final Duration window = parsePterodactylHistoryWindow(
     parsed.option('since') ?? '24h',
   );
   final int limit =
       _integerInRange(parsed, 'limit', minimum: 1, maximum: 10000) ?? 500;
+  try {
+    server = await _resolvedServer(parsed, profileId);
+  } on PterodactylException {
+    // History is stored locally: an unreachable panel, or a server removed
+    // from it, still allows an exact ID.
+  }
   final List<MetricSample> stored = await pterodactylHistoryService.read(
     profileId,
     server,
@@ -2335,10 +2360,22 @@ String _profileId(_RemoteArguments parsed) {
   if (active != null) return active.id;
   final List<PterodactylProfile> profiles = pterodactylService.listProfiles();
   if (profiles.isEmpty) {
-    throw StateError('No Pterodactyl connection. Run remote connect.');
+    throw const PterodactylNotConnectedException(remoteNotConnectedMessage);
   }
   return profiles.single.id;
 }
+
+const String remoteNotConnectedMessage =
+    'No remote panel is connected. Connect one with:\n'
+    '  ./start.sh remote connect --url https://your.panel\n'
+    'It asks for a Client API key, created in the panel under '
+    'Account > API Credentials (https://your.panel/account/api).';
+
+/// Shown before every Client key prompt, in the CLI and the dashboard.
+String remoteClientKeyGuidance(String origin) =>
+    'Create a Client API key at $origin/account/api (Account > API '
+    'Credentials). Admin Application keys (ptla_) are only needed for '
+    'creating servers.';
 
 String _server(_RemoteArguments parsed) {
   final String? server =
@@ -2348,6 +2385,58 @@ String _server(_RemoteArguments parsed) {
   }
   return server;
 }
+
+/// The server's short identifier for a name, UUID, or identifier selector.
+Future<String> _resolvedServer(
+  _RemoteArguments parsed,
+  String profileId,
+) async => (await pterodactylService.resolveServer(
+  profileId,
+  _server(parsed),
+)).identifier;
+
+String _certificatePath(String raw) {
+  final File file = File(raw.trim()).absolute;
+  if (!file.existsSync()) {
+    throw FormatException('--ca ${file.path} does not exist.');
+  }
+  return file.path;
+}
+
+const String _uploadUsage =
+    'Usage: remote upload <server> <jar...> [--dir <plugins|mods|path>] '
+    '[--restart] [--profile <id>]';
+
+Future<int> _upload(_RemoteArguments parsed) async {
+  if (parsed.positionals.length < 2 ||
+      parsed.flag('dir') ||
+      parsed.flag('profile')) {
+    stderr.writeln(_uploadUsage);
+    return 2;
+  }
+  final PterodactylUploadResult result = await pterodactylService.uploadPlugins(
+    profileId: _profileId(parsed),
+    server: parsed.positionals.first,
+    jars: <File>[
+      for (final String path in parsed.positionals.skip(1)) File(path),
+    ],
+    directory: parsed.option('dir') ?? '/plugins',
+    restart: parsed.flag('restart'),
+  );
+  for (final String line in remoteUploadLines(result)) {
+    stdout.writeln(line);
+  }
+  return 0;
+}
+
+List<String> remoteUploadLines(PterodactylUploadResult result) => <String>[
+  '[OK] Uploaded ${result.uploaded.map(_safe).join(', ')} to '
+      '${_safe(result.directory)} on ${_safe(result.serverName)} '
+      '(${_safe(result.serverIdentifier)})',
+  if (result.replaced.isNotEmpty)
+    'replaced:    ${result.replaced.map(_safe).join(', ')}',
+  if (result.restarted) 'restarted:   ${_safe(result.serverName)}',
+];
 
 int? _nonNegativeInteger(
   _RemoteArguments parsed,
@@ -2404,8 +2493,8 @@ void _printVerification(PterodactylVerification result) {
   stdout.writeln(
     'capabilities: ${result.capabilities.map((PterodactylCapability item) => item.name).join(', ')}',
   );
-  for (final String warning in result.warnings) {
-    stdout.writeln('[WARN] ${_safe(warning)}');
+  for (final String warning in result.creationWarnings) {
+    stdout.writeln('[NOTE] creation: ${_safe(warning)}');
   }
 }
 
@@ -2546,6 +2635,7 @@ final class _RemoteArguments {
     'oom-disabled',
     'oom-enabled',
     'replace',
+    'restart',
     'link',
     'mirror',
     'no-restart',

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'pterodactyl_console_protocol.dart';
 import 'pterodactyl_errors.dart';
 import 'pterodactyl_models.dart';
 
@@ -12,12 +13,20 @@ final class PterodactylTransportRequest {
     required this.uri,
     required this.headers,
     this.body,
+    this.bytes,
+    this.timeout,
   });
 
   final String method;
   final Uri uri;
   final Map<String, String> headers;
   final String? body;
+
+  /// Binary body for uploads; mutually exclusive with [body].
+  final List<int>? bytes;
+
+  /// Overrides the transport's per-step timeout, for large uploads.
+  final Duration? timeout;
 }
 
 final class PterodactylTransportResponse {
@@ -36,6 +45,39 @@ abstract interface class PterodactylTransport {
   );
 
   void close();
+}
+
+/// Why [path] cannot serve as a trusted CA file, or null when it is a usable
+/// PEM certificate. Keychain Access exports DER `.cer` files by default, so
+/// that case names the conversion command.
+String? pterodactylCertificateFileProblem(String path) {
+  final File file = File(path);
+  if (!file.existsSync()) return 'CA certificate $path does not exist.';
+  final List<int> bytes;
+  try {
+    bytes = file.readAsBytesSync();
+  } on FileSystemException {
+    return 'Cannot read CA certificate $path.';
+  }
+  if (!latin1
+      .decode(bytes, allowInvalid: true)
+      .contains('-----BEGIN CERTIFICATE-----')) {
+    // 0x30 opens the ASN.1 SEQUENCE every DER certificate starts with.
+    if (bytes.isNotEmpty && bytes.first == 0x30) {
+      final String pem = path.toLowerCase().endsWith('.pem')
+          ? '$path.converted.pem'
+          : '${path.replaceFirst(RegExp(r'\.(cer|crt|der)$', caseSensitive: false), '')}.pem';
+      return '$path is a DER certificate; Multiplexor needs PEM. Convert it '
+          'with: openssl x509 -inform der -in $path -out $pem';
+    }
+    return '$path is not a PEM certificate.';
+  }
+  try {
+    SecurityContext(withTrustedRoots: false).setTrustedCertificates(path);
+  } on Exception {
+    return 'Cannot read a PEM certificate from $path.';
+  }
+  return null;
 }
 
 /// A strict-TLS transport. Redirects are never followed and certificate
@@ -58,6 +100,15 @@ final class DartIoPterodactylTransport implements PterodactylTransport {
   ) {
     final SecurityContext context = SecurityContext(withTrustedRoots: true);
     if (trustedCertificatePath != null) {
+      final String? problem = pterodactylCertificateFileProblem(
+        trustedCertificatePath,
+      );
+      if (problem != null) {
+        throw PterodactylConfigurationException(
+          problem,
+          certificatePath: trustedCertificatePath,
+        );
+      }
       context.setTrustedCertificates(trustedCertificatePath);
     }
     return clientFactory?.call(context) ?? HttpClient(context: context);
@@ -67,24 +118,29 @@ final class DartIoPterodactylTransport implements PterodactylTransport {
   Future<PterodactylTransportResponse> send(
     PterodactylTransportRequest request,
   ) async {
+    final Duration stepTimeout = request.timeout ?? timeout;
     try {
       final HttpClientRequest outgoing = await _client
           .openUrl(request.method, request.uri)
-          .timeout(timeout);
+          .timeout(stepTimeout);
       outgoing.followRedirects = false;
       outgoing.maxRedirects = 0;
       request.headers.forEach(outgoing.headers.set);
       final String? body = request.body;
+      final List<int>? bytes = request.bytes;
       if (body != null) {
         outgoing.add(utf8.encode(body));
+      } else if (bytes != null) {
+        outgoing.contentLength = bytes.length;
+        outgoing.add(bytes);
       }
       final HttpClientResponse incoming = await outgoing.close().timeout(
-        timeout,
+        stepTimeout,
       );
-      final BytesBuilder bytes = BytesBuilder(copy: false);
-      await for (final List<int> chunk in incoming.timeout(timeout)) {
-        bytes.add(chunk);
-        if (bytes.length > maximumResponseBytes) {
+      final BytesBuilder received = BytesBuilder(copy: false);
+      await for (final List<int> chunk in incoming.timeout(stepTimeout)) {
+        received.add(chunk);
+        if (received.length > maximumResponseBytes) {
           throw const PterodactylProtocolException(
             'Panel response exceeded the permitted size.',
           );
@@ -92,25 +148,110 @@ final class DartIoPterodactylTransport implements PterodactylTransport {
       }
       return PterodactylTransportResponse(
         statusCode: incoming.statusCode,
-        body: utf8.decode(bytes.takeBytes(), allowMalformed: true),
+        body: utf8.decode(received.takeBytes(), allowMalformed: true),
       );
     } on PterodactylException {
       rethrow;
     } on TimeoutException catch (error) {
       throw PterodactylConnectionException(
-        'The panel request timed out.',
+        'The panel did not answer in ${_seconds(stepTimeout)}s '
+        '(${request.uri.host}).',
+        failure: PterodactylConnectionFailure.timeout,
+        host: request.uri.host,
         cause: error,
       );
+    } on TlsException catch (error) {
+      if (pterodactylCertificateRejected(error)) {
+        throw PterodactylConnectionException(
+          'Certificate not trusted for ${request.uri.host}; use --ca <pem> '
+          'with the certificate that signs it.',
+          failure: PterodactylConnectionFailure.certificate,
+          host: request.uri.host,
+          cause: error,
+        );
+      }
+      throw PterodactylConnectionException(
+        'TLS handshake with ${request.uri.host} failed: '
+        '${pterodactylTlsReason(error)}; is this the panel\'s HTTPS port?',
+        failure: PterodactylConnectionFailure.tls,
+        host: request.uri.host,
+        cause: error,
+      );
+    } on SocketException catch (error) {
+      throw _socketFailure(request.uri, error);
     } on IOException catch (error) {
       throw PterodactylConnectionException(
-        'The panel connection failed.',
+        'Cannot reach ${request.uri.host}.',
+        host: request.uri.host,
         cause: error,
       );
     }
   }
 
+  static int _seconds(Duration value) {
+    final int seconds = (value.inMilliseconds / 1000).ceil();
+    return seconds < 1 ? 1 : seconds;
+  }
+
+  static PterodactylConnectionException _socketFailure(
+    Uri uri,
+    SocketException error,
+  ) {
+    final String text = '${error.message} ${error.osError?.message ?? ''}'
+        .toLowerCase();
+    final int? code = error.osError?.errorCode;
+    if (text.contains('host lookup') ||
+        text.contains('nodename nor servname') ||
+        text.contains('name or service not known')) {
+      return PterodactylConnectionException(
+        'Cannot resolve ${uri.host}.',
+        failure: PterodactylConnectionFailure.dns,
+        host: uri.host,
+        cause: error,
+      );
+    }
+    // ECONNREFUSED on macOS, Linux, and Windows respectively.
+    if (code == 61 ||
+        code == 111 ||
+        code == 10061 ||
+        text.contains('refused')) {
+      return PterodactylConnectionException(
+        'Cannot reach ${uri.host}:${uri.port} (connection refused).',
+        failure: PterodactylConnectionFailure.refused,
+        host: uri.host,
+        cause: error,
+      );
+    }
+    return PterodactylConnectionException(
+      'Cannot reach ${uri.host}:${uri.port}.',
+      host: uri.host,
+      cause: error,
+    );
+  }
+
   @override
   void close() => _client.close(force: true);
+}
+
+/// A named file body for [PterodactylClient.uploadFiles].
+final class PterodactylUploadFile {
+  PterodactylUploadFile({required this.name, required this.bytes}) {
+    requirePlainName(name);
+  }
+
+  final String name;
+  final List<int> bytes;
+
+  /// Rejects names that would break the multipart header or leave the
+  /// target folder; callers check a whole batch before sending any of it.
+  static void requirePlainName(String name) {
+    if (name.isEmpty ||
+        name == '.' ||
+        name == '..' ||
+        RegExp(r'[\x00-\x1f\x7f"/\\]').hasMatch(name)) {
+      throw ArgumentError.value(name, 'name', 'is not a plain file name');
+    }
+  }
 }
 
 enum PterodactylClientServerScope {
@@ -417,6 +558,115 @@ final class PterodactylClient {
     );
   }
 
+  Future<List<PterodactylFileEntry>> listFiles(
+    String identifier, {
+    required String directory,
+  }) async => (await _getPage<PterodactylFileEntry>(
+    'api/client/servers/${_segment(identifier, 'identifier')}/files/list',
+    key: _requireClientKey(),
+    query: <String, String>{'directory': directory},
+    parser: PterodactylFileEntry.fromJson,
+    paginationOptional: true,
+  )).items;
+
+  Future<void> deleteFiles(
+    String identifier, {
+    required String root,
+    required List<String> files,
+  }) {
+    if (files.isEmpty) {
+      throw ArgumentError.value(files, 'files', 'must not be empty');
+    }
+    return _sendNoContent(
+      'POST',
+      'api/client/servers/${_segment(identifier, 'identifier')}/files/delete',
+      key: _requireClientKey(),
+      body: <String, Object?>{'root': root, 'files': files},
+    );
+  }
+
+  /// A short-lived Wings URL that accepts one multipart upload.
+  Future<Uri> getFileUploadUrl(String identifier) async {
+    final String path =
+        'api/client/servers/${_segment(identifier, 'identifier')}/files/upload';
+    final PterodactylTransportResponse response = await _request(
+      'GET',
+      path,
+      key: _requireClientKey(),
+    );
+    final Uri? url;
+    try {
+      final Object? raw = _resourceAttributes(
+        _decodeObject(response.body),
+      )['url'];
+      url = raw is String ? Uri.tryParse(raw) : null;
+    } on FormatException {
+      throw PterodactylProtocolException(
+        'Unexpected response shape for GET /$path.',
+      );
+    }
+    if (url == null ||
+        url.scheme != 'https' ||
+        url.host.isEmpty ||
+        url.userInfo.isNotEmpty) {
+      throw const PterodactylProtocolException(
+        'The panel returned an upload URL that is not HTTPS.',
+      );
+    }
+    return url;
+  }
+
+  /// Posts [files] to a signed Wings URL. The URL's token is the only
+  /// credential, so the panel API key is never sent to the node.
+  Future<void> uploadFiles(
+    Uri signedUrl, {
+    required String directory,
+    required List<PterodactylUploadFile> files,
+  }) async {
+    if (files.isEmpty) {
+      throw ArgumentError.value(files, 'files', 'must not be empty');
+    }
+    final String boundary =
+        'multiplexor-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
+    final BytesBuilder body = BytesBuilder(copy: false);
+    int payloadBytes = 0;
+    for (final PterodactylUploadFile file in files) {
+      // RFC 7578 sends the file name as raw UTF-8; Wings decodes it as such.
+      body.add(
+        utf8.encode(
+          '--$boundary\r\n'
+          'Content-Disposition: form-data; name="files"; '
+          'filename="${file.name}"\r\n'
+          'Content-Type: application/java-archive\r\n\r\n',
+        ),
+      );
+      body.add(file.bytes);
+      body.add(ascii.encode('\r\n'));
+      payloadBytes += file.bytes.length;
+    }
+    body.add(ascii.encode('--$boundary--\r\n'));
+    final Uri uri = signedUrl.replace(
+      queryParameters: <String, String>{
+        ...signedUrl.queryParameters,
+        'directory': directory,
+      },
+    );
+    final PterodactylTransportResponse response = await _transport.send(
+      PterodactylTransportRequest(
+        method: 'POST',
+        uri: uri,
+        headers: <String, String>{
+          HttpHeaders.contentTypeHeader:
+              'multipart/form-data; boundary=$boundary',
+        },
+        bytes: body.takeBytes(),
+        // One minute plus a second per 256 KiB tolerates slow uplinks.
+        timeout: Duration(seconds: 60 + payloadBytes ~/ (256 * 1024)),
+      ),
+    );
+    _requireSuccess(response, 'POST', uri);
+  }
+
   Future<PterodactylPage<PterodactylApplicationServer>> listApplicationServers({
     int page = 1,
     int perPage = 100,
@@ -656,16 +906,36 @@ final class PterodactylClient {
         body: body == null ? null : jsonEncode(body),
       ),
     );
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw PterodactylApiException(
-        statusCode: response.statusCode,
-        method: method,
-        uri: uri,
-        message: 'Pterodactyl request failed with HTTP ${response.statusCode}.',
-        errorCode: _safeErrorCode(response.body),
-      );
-    }
+    _requireSuccess(response, method, uri);
     return response;
+  }
+
+  static void _requireSuccess(
+    PterodactylTransportResponse response,
+    String method,
+    Uri uri,
+  ) {
+    final int status = response.statusCode;
+    if (status >= 200 && status < 300) return;
+    // 4xx details explain the refusal (IP allow-lists, missing permissions);
+    // 5xx details can carry stack or configuration text and are dropped.
+    final String? detail = status >= 400 && status < 500
+        ? _safeErrorDetail(response.body)
+        : null;
+    throw PterodactylApiException(
+      statusCode: status,
+      method: method,
+      // Signed node URLs carry their token in the query string.
+      uri: Uri(
+        scheme: uri.scheme,
+        host: uri.host,
+        port: uri.port,
+        path: uri.path,
+      ),
+      message: pterodactylApiErrorMessage(status, detail),
+      errorCode: _safeErrorCode(response.body),
+      detail: detail,
+    );
   }
 
   PterodactylPage<T> _parsePage<T>(
@@ -852,6 +1122,29 @@ int _number(JsonObject json, String key) {
   final Object? value = json[key];
   if (value is! num) throw const FormatException();
   return value.toInt();
+}
+
+String? _safeErrorDetail(String body) {
+  try {
+    final JsonObject root = _decodeObject(body);
+    Object? detail = root['error'];
+    final Object? errors = root['errors'];
+    if (errors is List<Object?> && errors.isNotEmpty) {
+      final Object? first = errors.first;
+      if (first is Map<Object?, Object?>) detail = first['detail'];
+    }
+    if (detail is! String) return null;
+    String text = PterodactylConsoleSanitizer.text(
+      detail,
+    ).replaceAll(RegExp(r'\s+'), ' ').trim();
+    while (text.endsWith('.')) {
+      text = text.substring(0, text.length - 1);
+    }
+    if (text.isEmpty) return null;
+    return text.length <= 200 ? '$text.' : '${text.substring(0, 199)}…';
+  } on FormatException {
+    return null;
+  }
 }
 
 String? _safeErrorCode(String body) {

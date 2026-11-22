@@ -11,6 +11,7 @@
 /// thin IO wrapper around them.
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -251,7 +252,8 @@ class TrendStore {
 
   /// All samples recorded for [instance], sorted by `ts` ascending.
   ///
-  /// A missing file yields an empty list. Malformed lines are skipped. When
+  /// A missing file yields an empty list. Malformed lines are skipped,
+  /// including a last line a crash cut off mid-character. When
   /// [window] is given, only samples with `ts >= now - window` are
   /// returned.
   Future<List<MetricSample>> read(
@@ -263,7 +265,10 @@ class TrendStore {
     if (!await file.exists()) {
       return <MetricSample>[];
     }
-    final String content = await file.readAsString();
+    final String content = utf8.decode(
+      await file.readAsBytes(),
+      allowMalformed: true,
+    );
     final List<MetricSample> samples = <MetricSample>[];
     for (final String line in content.split('\n')) {
       if (line.trim().isEmpty) {
@@ -310,11 +315,12 @@ class TrendStore {
     }
   }
 
-  /// Rewrites [instance]'s file to only its [planCompaction] survivors, but
-  /// only once the file exceeds [TrendRetention.compactAfterBytes]. Writes
-  /// to a `.tmp` sibling and atomically renames it over the original so a
-  /// concurrent reader never sees a partially-written file. No-ops silently
-  /// once [writeFailed].
+  /// Rewrites [instance]'s file to only its [planCompaction] survivors once
+  /// the file exceeds [TrendRetention.compactAfterBytes] or its oldest
+  /// sample has passed [TrendRetention.totalWindow], and deletes it when
+  /// nothing survives. Writes to a `.tmp` sibling and atomically renames it
+  /// over the original so a concurrent reader never sees a partially-written
+  /// file. No-ops silently once [writeFailed].
   Future<void> compactIfNeeded(String instance, DateTime now) async {
     if (_writeFailed) {
       return;
@@ -324,7 +330,8 @@ class TrendStore {
       if (!await file.exists()) {
         return;
       }
-      if (await file.length() <= retention.compactAfterBytes) {
+      if (await file.length() <= retention.compactAfterBytes &&
+          !await _holdsExpired(file, now)) {
         return;
       }
       final List<MetricSample> samples = await read(instance, now: now);
@@ -333,6 +340,10 @@ class TrendStore {
         now,
         retention,
       );
+      if (survivors.isEmpty) {
+        await file.delete();
+        return;
+      }
       final StringBuffer buffer = StringBuffer();
       for (final MetricSample sample in survivors) {
         buffer.writeln(sample.toJsonLine());
@@ -342,6 +353,54 @@ class TrendStore {
       await tmp.rename(file.path);
     } on IOException catch (error) {
       _disableWrites(error);
+    }
+  }
+
+  /// Whether [file]'s first sample is older than the total window. Lines
+  /// are appended in time order and compaction writes them sorted, so the
+  /// first one is the oldest; only its head is read.
+  Future<bool> _holdsExpired(File file, DateTime now) async {
+    final List<int> head = <int>[];
+    await for (final List<int> chunk in file.openRead(0, 4096)) {
+      head.addAll(chunk);
+    }
+    final String text = utf8.decode(head, allowMalformed: true);
+    final int end = text.indexOf('\n');
+    final MetricSample? first = MetricSample.fromJsonLine(
+      end < 0 ? text : text.substring(0, end),
+    );
+    return first != null && now.difference(first.ts) > retention.totalWindow;
+  }
+
+  /// Deletes [instance]'s file, for an instance that no longer exists.
+  Future<void> delete(String instance) async {
+    try {
+      await fileFor(instance).delete();
+    } on IOException {
+      // Already gone, or unwritable: either way there is nothing to keep.
+    }
+  }
+
+  /// Deletes every `.jsonl` file in [directory] that belongs to none of
+  /// [instances]. Other files are left alone.
+  Future<void> deleteOrphans(Iterable<String> instances) async {
+    final Set<String> kept = <String>{
+      for (final String instance in instances)
+        p.basename(fileFor(instance).path),
+    };
+    try {
+      if (!await directory.exists()) {
+        return;
+      }
+      await for (final FileSystemEntity entity in directory.list()) {
+        final String name = p.basename(entity.path);
+        if (entity is File && name.endsWith('.jsonl') && !kept.contains(name)) {
+          await entity.delete();
+        }
+      }
+    } on IOException {
+      // Pruning is housekeeping; a directory that cannot be listed keeps
+      // its files until a later session can.
     }
   }
 

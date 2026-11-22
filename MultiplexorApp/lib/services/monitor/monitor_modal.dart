@@ -54,6 +54,7 @@ enum InstanceModalAction {
   pullToLocal,
   profile,
   pushToRemote,
+  uploadJar,
   addons,
   backups,
   settings,
@@ -177,7 +178,8 @@ String instanceModalActionHotkey(InstanceModalAction action) =>
       InstanceModalAction.isolated || InstanceModalAction.shared => 'i',
       InstanceModalAction.copyDropins => 'y',
       InstanceModalAction.folder => 'f',
-      InstanceModalAction.update => 'u',
+      // Never on one card: update is Local-only, upload is Remote-only.
+      InstanceModalAction.update || InstanceModalAction.uploadJar => 'u',
       InstanceModalAction.factoryReset => 'x',
       InstanceModalAction.delete => 'd',
     };
@@ -624,6 +626,7 @@ List<_ModalSection> _remoteInstanceSections({
       _instanceButton(InstanceModalAction.history, 'History'),
       _instanceButton(InstanceModalAction.profile, 'Profile'),
       _instanceButton(InstanceModalAction.folder, 'Open folder'),
+      _instanceButton(InstanceModalAction.uploadJar, 'Upload jar'),
       _instanceButton(
         InstanceModalAction.pullToLocal,
         'Pull to local',
@@ -643,6 +646,10 @@ List<_ModalSection> _remoteWorkspaceSections() => <_ModalSection>[
     _workspaceButton(WorkspaceModalAction.files, 'Files'),
     _workspaceButton(WorkspaceModalAction.createMany, 'Create many'),
     _workspaceButton(WorkspaceModalAction.bulkActions, 'Bulk actions'),
+  ]),
+  // Builds are local, but they deliver to remote servers too.
+  _ModalSection('BUILD', <ButtonSpec>[
+    _workspaceButton(WorkspaceModalAction.projects, 'Projects'),
   ]),
 ];
 
@@ -841,7 +848,11 @@ MonitorFrame overlayModal({
       : enabledIds.isEmpty
       ? null
       : enabledIds.first;
-  final String? effectiveHoveredId = hoveredId ?? keyboardFocusId;
+  // The scrim and the card body are hover targets too, and a press on
+  // either must not hide which button Enter would run.
+  final String? effectiveHoveredId = enabledIds.contains(hoveredId)
+      ? hoveredId
+      : keyboardFocusId;
 
   final List<String> content = <String>[];
   final Map<int, List<ButtonSpan>> spansByRow = <int, List<ButtonSpan>>{};

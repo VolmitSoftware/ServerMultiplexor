@@ -191,31 +191,27 @@ void main() {
     },
   );
 
-  test(
-    'installs the exact archive format produced by system tar',
-    () async {
-      final File executable = File(p.join(root.path, 'multiplexor'));
-      await executable.writeAsString(script);
-      final File payload = File(p.join(root.path, 'system.tar.gz'));
-      final ProcessResult result = await Process.run(
-        'tar',
-        <String>[
-          '--format=ustar',
-          '--no-xattrs',
-          '-czf',
-          payload.path,
-          '-C',
-          root.path,
-          'multiplexor',
-        ],
-        environment: <String, String>{'COPYFILE_DISABLE': '1'},
-      );
-      expect(result.exitCode, 0, reason: '${result.stderr}');
-      expect(await install(payload), isFalse);
-      expect(await target.readAsString(), script);
-    },
-    skip: Platform.isWindows,
-  );
+  test('installs the exact archive format produced by system tar', () async {
+    final File executable = File(p.join(root.path, 'multiplexor'));
+    await executable.writeAsString(script);
+    final File payload = File(p.join(root.path, 'system.tar.gz'));
+    final ProcessResult result = await Process.run(
+      'tar',
+      <String>[
+        '--format=ustar',
+        '--no-xattrs',
+        '-czf',
+        payload.path,
+        '-C',
+        root.path,
+        'multiplexor',
+      ],
+      environment: <String, String>{'COPYFILE_DISABLE': '1'},
+    );
+    expect(result.exitCode, 0, reason: '${result.stderr}');
+    expect(await install(payload), isFalse);
+    expect(await target.readAsString(), script);
+  }, skip: Platform.isWindows);
 
   test(
     'rejects an incorrect version before replacing the executable',
@@ -256,23 +252,19 @@ void main() {
     );
   }
 
-  test(
-    'requires the exact first version line and successful exit',
-    () async {
-      for (final String contents in <String>[
-        '#!/bin/sh\nprintf "warning\\nMultiplexor CLI v0.3.0\\n"\n',
-        '#!/bin/sh\nprintf "Multiplexor CLI v0.3.0\\n"\nexit 1\n',
-        '#!/bin/sh\nprintf "Multiplexor CLI v0.3.0 extra\\n"\n',
-      ]) {
-        final File payload = await archive(<ArchiveFile>[
-          ArchiveFile.string('multiplexor', contents),
-        ], 'tar.gz');
-        await expectLater(install(payload), throwsStateError);
-        await unchanged();
-      }
-    },
-    skip: Platform.isWindows,
-  );
+  test('requires the exact first version line and successful exit', () async {
+    for (final String contents in <String>[
+      '#!/bin/sh\nprintf "warning\\nMultiplexor CLI v0.3.0\\n"\n',
+      '#!/bin/sh\nprintf "Multiplexor CLI v0.3.0\\n"\nexit 1\n',
+      '#!/bin/sh\nprintf "Multiplexor CLI v0.3.0 extra\\n"\n',
+    ]) {
+      final File payload = await archive(<ArchiveFile>[
+        ArchiveFile.string('multiplexor', contents),
+      ], 'tar.gz');
+      await expectLater(install(payload), throwsStateError);
+      await unchanged();
+    }
+  }, skip: Platform.isWindows);
 
   test(
     'kills an unresponsive version check and keeps the original',
@@ -295,35 +287,27 @@ void main() {
     await unchanged();
   }, skip: Platform.isWindows);
 
-  test(
-    'rejects changed target during candidate verification',
-    () async {
-      final File payload = await archive(<ArchiveFile>[
-        ArchiveFile.string(
-          'multiplexor',
-          '#!/bin/sh\nprintf changed > ../"installed executable"\nprintf "Multiplexor CLI v0.3.0\\n"\n',
-        ),
-      ], 'tar.gz');
-      await expectLater(install(payload), throwsStateError);
-      expect(await target.readAsString(), 'changed');
-    },
-    skip: Platform.isWindows,
-  );
+  test('rejects changed target during candidate verification', () async {
+    final File payload = await archive(<ArchiveFile>[
+      ArchiveFile.string(
+        'multiplexor',
+        '#!/bin/sh\nprintf changed > ../"installed executable"\nprintf "Multiplexor CLI v0.3.0\\n"\n',
+      ),
+    ], 'tar.gz');
+    await expectLater(install(payload), throwsStateError);
+    expect(await target.readAsString(), 'changed');
+  }, skip: Platform.isWindows);
 
-  test(
-    'keeps the old executable if the staged file disappears',
-    () async {
-      final File payload = await archive(<ArchiveFile>[
-        ArchiveFile.string(
-          'multiplexor',
-          '#!/bin/sh\nrm -- "\$0"\nprintf "Multiplexor CLI v0.3.0\\n"\n',
-        ),
-      ], 'tar.gz');
-      await expectLater(install(payload), throwsA(isA<FileSystemException>()));
-      await unchanged();
-    },
-    skip: Platform.isWindows,
-  );
+  test('keeps the old executable if the staged file disappears', () async {
+    final File payload = await archive(<ArchiveFile>[
+      ArchiveFile.string(
+        'multiplexor',
+        '#!/bin/sh\nrm -- "\$0"\nprintf "Multiplexor CLI v0.3.0\\n"\n',
+      ),
+    ], 'tar.gz');
+    await expectLater(install(payload), throwsA(isA<FileSystemException>()));
+    await unchanged();
+  }, skip: Platform.isWindows);
 
   test('serializes two updates in the same process', () async {
     final File validating = File(p.join(root.path, 'validating'));

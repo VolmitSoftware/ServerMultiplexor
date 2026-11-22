@@ -1,15 +1,22 @@
 import 'dart:io';
 import 'dart:math';
 
+const int projectDefaultCacheGiB = 40;
+
+/// Workspaces are evicted until this much disk stays free, whatever the cap.
+const int projectFreeSpaceFloorGiB = 20;
+
 class ProjectBuildLimits {
   ProjectBuildLimits({
     required this.jobs,
     required this.memoryMiB,
     required this.workers,
+    this.cacheGiB = projectDefaultCacheGiB,
   }) {
     _positive('jobs', jobs);
     _positive('memoryMiB', memoryMiB);
     _positive('workers', workers);
+    _positive('cacheGiB', cacheGiB);
   }
 
   factory ProjectBuildLimits.defaults() => _defaults;
@@ -22,6 +29,9 @@ class ProjectBuildLimits {
       jobs: _positive('jobs', json['jobs']),
       memoryMiB: _positive('memoryMiB', json['memoryMiB']),
       workers: _positive('workers', json['workers']),
+      cacheGiB: json['cacheGiB'] == null
+          ? projectDefaultCacheGiB
+          : _positive('cacheGiB', json['cacheGiB']),
     );
   }
 
@@ -34,12 +44,14 @@ class ProjectBuildLimits {
   final int jobs;
   final int memoryMiB;
   final int workers;
+  final int cacheGiB;
 
   Map<String, Object?> toJson() => <String, Object?>{
     'schema': 1,
     'jobs': jobs,
     'memoryMiB': memoryMiB,
     'workers': workers,
+    'cacheGiB': cacheGiB,
   };
 
   static int _positive(String name, Object? value) {

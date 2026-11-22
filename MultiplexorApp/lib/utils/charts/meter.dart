@@ -52,7 +52,7 @@ String renderMeter({
     return '';
   }
   final MonitorGlyphs glyphs = theme.glyphs;
-  if (fraction == null) {
+  if (fraction == null || !fraction.isFinite) {
     return theme.paint(glyphs.dash * width, theme.faint);
   }
   final ({String ink, String track}) fill = meterFillGlyphs(

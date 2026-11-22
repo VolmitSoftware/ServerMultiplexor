@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:path/path.dart' as p;
 
 import '../models/build_cache.dart';
+import '../cli/handlers/remote_handler.dart';
 import '../cli/handlers/remote_profile_handler.dart';
 import '../cli/remote_profile_command.dart';
 import '../cli/command_help.dart'
@@ -39,6 +40,7 @@ import 'projects/project_build_service.dart';
 import 'projects/project_dashboard.dart';
 import 'storage_settings.dart';
 import 'profiling/remote_profiler_models.dart';
+import 'pterodactyl/pterodactyl_client.dart';
 import 'pterodactyl/pterodactyl_console_protocol.dart';
 import 'pterodactyl/pterodactyl_console_session.dart';
 import 'pterodactyl/pterodactyl_console_terminal.dart';
@@ -47,11 +49,13 @@ import 'pterodactyl/pterodactyl_credential.dart';
 import 'pterodactyl/pterodactyl_errors.dart';
 import 'pterodactyl/pterodactyl_models.dart';
 import 'pterodactyl/pterodactyl_monitor_feed.dart';
+import 'pterodactyl/pterodactyl_plugin_jar.dart';
 import 'pterodactyl/pterodactyl_profile.dart';
 import 'pterodactyl/pterodactyl_service.dart';
 import 'pterodactyl/pterodactyl_smb_models.dart';
 import 'pterodactyl/pterodactyl_smb_service.dart';
 import 'pterodactyl/pterodactyl_transfer_models.dart';
+import 'pterodactyl/pterodactyl_transfer_recovery_prompt.dart';
 import 'pterodactyl/pterodactyl_transfer_service.dart';
 import 'runtime_state.dart';
 import 'self_update_release.dart';
@@ -453,6 +457,13 @@ final class _RemotePushEggSelection extends _RemotePushCreateSelection {
   final _RemoteEggPlanSelection selection;
 }
 
+final class _RemoteConnectKeys {
+  const _RemoteConnectKeys({required this.client, this.application});
+
+  final PterodactylCredential client;
+  final PterodactylCredential? application;
+}
+
 enum _RemoteAccountAction {
   verify,
   switchAccount,
@@ -503,10 +514,108 @@ RemoteQuickActionEffect remoteQuickActionEffect({
       offline ? RemoteQuickActionEffect.none : RemoteQuickActionEffect.stop,
     MonitorAction.kill =>
       offline ? RemoteQuickActionEffect.none : RemoteQuickActionEffect.kill,
-    MonitorAction.console =>
-      offline ? RemoteQuickActionEffect.none : RemoteQuickActionEffect.console,
+    // Offline still attaches: the log history explains why it stopped.
+    MonitorAction.console => RemoteQuickActionEffect.console,
     _ => RemoteQuickActionEffect.none,
   };
+}
+
+/// Where the CONNECTION button leads.
+enum RemoteConnectionEntry { addConnection, replaceClientKey, accountMenu }
+
+RemoteConnectionEntry remoteConnectionEntry({
+  required bool hasProfiles,
+  required bool keyRejected,
+}) => !hasProfiles
+    ? RemoteConnectionEntry.addConnection
+    : keyRejected
+    ? RemoteConnectionEntry.replaceClientKey
+    : RemoteConnectionEntry.accountMenu;
+
+/// Choices after a failed connect attempt; the most likely fix comes first.
+enum RemoteConnectRetry {
+  editUrl,
+  reenterKey,
+  trustCertificate,
+  clearCertificate,
+  cancel,
+}
+
+List<RemoteConnectRetry> remoteConnectRetryOptions(Object error) =>
+    switch (error) {
+      PterodactylConnectionException(
+        failure: PterodactylConnectionFailure.certificate,
+      ) =>
+        const <RemoteConnectRetry>[
+          RemoteConnectRetry.trustCertificate,
+          RemoteConnectRetry.editUrl,
+          RemoteConnectRetry.reenterKey,
+          RemoteConnectRetry.cancel,
+        ],
+      // A missing, stale, or DER CA file: another key or URL keeps failing.
+      PterodactylConfigurationException(certificatePath: String()) =>
+        const <RemoteConnectRetry>[
+          RemoteConnectRetry.trustCertificate,
+          RemoteConnectRetry.clearCertificate,
+          RemoteConnectRetry.editUrl,
+          RemoteConnectRetry.cancel,
+        ],
+      PterodactylApiException(isKeyRejected: true) =>
+        const <RemoteConnectRetry>[
+          RemoteConnectRetry.reenterKey,
+          RemoteConnectRetry.editUrl,
+          RemoteConnectRetry.cancel,
+        ],
+      _ => const <RemoteConnectRetry>[
+        RemoteConnectRetry.editUrl,
+        RemoteConnectRetry.reenterKey,
+        RemoteConnectRetry.cancel,
+      ],
+    };
+
+String remoteConnectedReport(PterodactylVerification verification) {
+  final int count = verification.serverCount;
+  return 'Connected to ${verification.profile.panelUri.host}, '
+      '$count server${count == 1 ? '' : 's'}';
+}
+
+/// Splits typed or dragged-in paths. Terminals quote paths or escape their
+/// spaces with a backslash when a file is dropped on them; on Windows the
+/// backslash is the path separator, so only quotes group there.
+List<String> remoteUploadPaths(String input, {bool? backslashEscapes}) {
+  final bool escapes = backslashEscapes ?? !Platform.isWindows;
+  final List<String> paths = <String>[];
+  final StringBuffer current = StringBuffer();
+  String? quote;
+  bool escaped = false;
+  bool inToken = false;
+  for (final String char in input.split('')) {
+    if (escaped) {
+      current.write(char);
+      escaped = false;
+    } else if (quote != null) {
+      if (char == quote) {
+        quote = null;
+      } else {
+        current.write(char);
+      }
+    } else if (escapes && char == r'\') {
+      escaped = true;
+      inToken = true;
+    } else if (char == '"' || char == "'") {
+      quote = char;
+      inToken = true;
+    } else if (char.trim().isEmpty) {
+      if (inToken) paths.add(current.toString());
+      current.clear();
+      inToken = false;
+    } else {
+      current.write(char);
+      inToken = true;
+    }
+  }
+  if (inToken) paths.add(current.toString());
+  return paths;
 }
 
 /// Whether [action] requires a typed, count-bound confirmation phrase.
@@ -654,6 +763,11 @@ class InteractiveWizard {
   String? _lastPlatform;
   String? _remoteProfileId;
   bool _remoteConnectionChanged = false;
+  PterodactylMonitorFeed? _remoteFeed;
+
+  /// A server ID from a pasted panel link, selected when the dashboard
+  /// rebuilds after connecting.
+  String? _remoteInitialServer;
   MonitorUpdate? _appUpdate;
 
   MonitorUpdate get _updater => _appUpdate ??= _createUpdater();
@@ -751,6 +865,7 @@ class InteractiveWizard {
           for (final ConsumerProfile profile in ConsumerProfile.values)
             profile: _commandsForConsumer(profile),
         };
+    MonitorScreen? screen;
     try {
       final Map<ConsumerProfile, TrendStore> stores =
           <ConsumerProfile, TrendStore>{};
@@ -802,7 +917,7 @@ class InteractiveWizard {
         () => feed.initialize(window: _trendSeedWindow),
       );
       List<WizardNetwork> networks = const <WizardNetwork>[];
-      final MonitorScreen screen = MonitorScreen(
+      screen = MonitorScreen(
         update: _updater,
         sampler: feed,
         theme: MonitorTheme.detect(),
@@ -861,6 +976,7 @@ class InteractiveWizard {
         }
       }
     } finally {
+      await screen?.settle();
       for (final PassthroughService source in sources.values) {
         source.disposeRcon();
       }
@@ -873,6 +989,7 @@ class InteractiveWizard {
     final PterodactylMonitorFeed? feed = profile == null
         ? null
         : PterodactylMonitorFeed(service: pterodactyl, profileId: profile.id);
+    _remoteFeed = feed;
 
     final TrendStore? store = profile == null
         ? null
@@ -905,6 +1022,8 @@ class InteractiveWizard {
           ? const <String>[]
           : feed?.instances ?? const <String>[];
       return MonitorSnapshot(
+        captureError: feed?.failureReason,
+        lastSuccessfulCapture: sampler.lastSuccessfulSweep,
         instances: instances,
         history: <String, List<MetricSample>>{
           for (final String instance in instances)
@@ -952,7 +1071,9 @@ class InteractiveWizard {
       ),
       refreshImmediately: false,
       sessionInvalidated: () => _remoteConnectionChanged,
+      initialInstance: _remoteInitialServer,
     );
+    _remoteInitialServer = null;
 
     while (true) {
       final MonitorResult result = await screen.run();
@@ -968,7 +1089,10 @@ class InteractiveWizard {
           if (_remoteConnectionChanged) {
             return true;
           }
-          if (await _monitorFlowChanged(_connectPterodactyl)) {
+          // A flow can save a key or switch panels and then be escaped out
+          // of, so the change flag is checked even when it reports nothing.
+          if (await _monitorFlowChanged(_openRemoteConnection) ||
+              _remoteConnectionChanged) {
             return true;
           }
           continue;
@@ -1202,6 +1326,7 @@ class InteractiveWizard {
         await _instanceBackups(name);
       case InstanceModalAction.pullToLocal:
       case InstanceModalAction.profile:
+      case InstanceModalAction.uploadJar:
         Ui.report('That action is Remote-only');
       case InstanceModalAction.settings:
         await _instanceRuntimeSettings(name);
@@ -1340,9 +1465,7 @@ class InteractiveWizard {
         );
         switch (effect) {
           case RemoteQuickActionEffect.none:
-            if (action == MonitorAction.console) {
-              Ui.report('No console: $identifier is offline');
-            }
+            break;
           case RemoteQuickActionEffect.start:
             await _remotePower(identifier, PterodactylPowerSignal.start);
           case RemoteQuickActionEffect.stop:
@@ -1408,6 +1531,8 @@ class InteractiveWizard {
         await _remoteReinstall(identifier);
       case InstanceModalAction.folder:
         await _remoteOpenFolder(identifier);
+      case InstanceModalAction.uploadJar:
+        await _remoteUploadJar(identifier);
       case InstanceModalAction.delete:
         await _remoteDelete(identifier);
       case InstanceModalAction.setPort:
@@ -1432,7 +1557,7 @@ class InteractiveWizard {
   ) async {
     switch (action) {
       case WorkspaceModalAction.connect:
-        await _connectPterodactyl();
+        await _openRemoteConnection();
       case WorkspaceModalAction.newInstance:
         await _createRemoteInstance();
       case WorkspaceModalAction.startAll:
@@ -1450,8 +1575,9 @@ class InteractiveWizard {
         await _remoteBulkActions(selectedIdentifier);
       case WorkspaceModalAction.createMany:
         await _remoteCreateMany();
-      case WorkspaceModalAction.buildTuning:
       case WorkspaceModalAction.projects:
+        await _projectsDashboard();
+      case WorkspaceModalAction.buildTuning:
       case WorkspaceModalAction.diagnostics:
       case WorkspaceModalAction.networks:
       case WorkspaceModalAction.pullBuilds:
@@ -1465,11 +1591,76 @@ class InteractiveWizard {
     PterodactylPowerSignal signal,
   ) async {
     final PterodactylProfile profile = _requireRemoteProfile();
+    final bool stopping = signal == PterodactylPowerSignal.stop;
     await Ui.spin(
-      '${signal.name} remote server',
+      stopping
+          ? 'Stopping $identifier (waits up to '
+                '${pterodactyl.stopTimeout.inSeconds}s, never kills)'
+          : '${signal.name} remote server',
       () => pterodactyl.power(profile.id, identifier, signal),
     );
-    Ui.report('Sent ${signal.name} to $identifier');
+    Ui.report(
+      stopping ? 'Stopped $identifier' : 'Sent ${signal.name} to $identifier',
+    );
+  }
+
+  Future<void> _remoteUploadJar(String identifier) async {
+    final PterodactylProfile profile = _requireRemoteProfile();
+    final String input = await Ui.input(
+      'Jar path (drop files here; several allowed)',
+      validator: (String value) => remoteUploadPaths(value).isNotEmpty,
+      validationMessage: 'Enter or drop at least one .jar file',
+    );
+    final String home = Platform.environment['HOME'] ?? '';
+    final List<File> jars = <File>[
+      for (final String path in remoteUploadPaths(input))
+        File(_expandHome(path, home)),
+    ];
+    final List<PterodactylPluginJar> plugins = <PterodactylPluginJar>[
+      for (final File jar in jars) await PterodactylPluginJar.read(jar),
+    ];
+    final String directory =
+        plugins.every((PterodactylPluginJar plugin) => plugin.isMod)
+        ? '/mods'
+        : '/plugins';
+    final String names = plugins
+        .map((PterodactylPluginJar plugin) => plugin.fileName)
+        .join(', ');
+    final PterodactylResourceUsage resources = await Ui.spin(
+      'Checking remote server',
+      () => pterodactyl.resources(profile.id, identifier),
+    );
+    final bool running =
+        resources.currentState.trim().toLowerCase() != 'offline';
+    final bool restart;
+    if (running) {
+      final int choice = await Ui.choose(
+        'Upload $names to $directory on $identifier',
+        <String>['Upload and restart', 'Upload only', 'Cancel'],
+      );
+      if (choice == 2) return;
+      restart = choice == 0;
+    } else {
+      if (!await Ui.confirm('Upload $names to $directory on $identifier?')) {
+        return;
+      }
+      restart = false;
+    }
+    final PterodactylUploadResult result = await Ui.spin(
+      'Uploading to $identifier',
+      () => pterodactyl.uploadPlugins(
+        profileId: profile.id,
+        server: identifier,
+        jars: jars,
+        directory: directory,
+        restart: restart,
+      ),
+    );
+    Ui.report(
+      'Uploaded ${result.uploaded.length} jar(s) to ${result.directory}'
+      '${result.replaced.isEmpty ? '' : ', replaced ${result.replaced.join(', ')}'}'
+      '${result.restarted ? ', restarting' : ''}',
+    );
   }
 
   Future<void> _remoteConsole(String identifier) async {
@@ -1550,7 +1741,7 @@ class InteractiveWizard {
           defaultValue: true,
         );
         if (connect) {
-          await _connectPterodactyl();
+          await _openRemoteConnection();
           continue;
         }
         return;
@@ -1727,6 +1918,9 @@ class InteractiveWizard {
         await _ensureApplicationCredential(profile);
     if (!remoteCreationCatalogAccessAvailable(verification)) {
       Ui.warn('Remote creation inventory is unavailable for this connection.');
+      for (final String warning in verification.creationWarnings) {
+        Ui.note(warning);
+      }
       _showRemoteCreationPermissionHelp();
       await Ui.pause();
       return;
@@ -2317,7 +2511,12 @@ class InteractiveWizard {
           serverIdentifier: serverIdentifier,
         ),
       );
-      return true;
+      return await offerPterodactylTransferRecovery(
+        transfer,
+        profileId: normalizedProfile,
+        serverIdentifier: serverIdentifier,
+        pauseOnFailure: pauseOnFailure,
+      );
     } on PromptBackNavigation {
       rethrow;
     } on PromptInputUnavailable {
@@ -3378,6 +3577,9 @@ class InteractiveWizard {
         await _ensureApplicationCredential(profile);
     if (!remoteCreationCatalogAccessAvailable(verification)) {
       Ui.warn('Remote creation inventory is unavailable for this connection.');
+      for (final String warning in verification.creationWarnings) {
+        Ui.note(warning);
+      }
       _showRemoteCreationPermissionHelp();
       await Ui.pause();
       return;
@@ -3957,8 +4159,35 @@ class InteractiveWizard {
     await Ui.pause();
   }
 
+  /// The CONNECTION button: the form when nothing is saved, key replacement
+  /// when the panel rejects the saved key, otherwise the account menu.
+  Future<bool> _openRemoteConnection() async {
+    final PterodactylProfile? active = _selectedRemoteProfile();
+    switch (remoteConnectionEntry(
+      hasProfiles: active != null,
+      keyRejected: _remoteFeed?.keyRejected == true,
+    )) {
+      case RemoteConnectionEntry.addConnection:
+        return _addPterodactylConnection();
+      case RemoteConnectionEntry.replaceClientKey:
+        Ui.warn('${active!.origin} rejected the saved Client API key.');
+        final PterodactylVerification verification =
+            await _replaceCredentialAndVerify(
+              active,
+              PterodactylCredentialRole.client,
+              progressLabel: 'Verifying replacement Client key',
+            );
+        _remoteConnectionChanged = true;
+        Ui.report(remoteConnectedReport(verification));
+        return true;
+      case RemoteConnectionEntry.accountMenu:
+        return _connectPterodactyl();
+    }
+  }
+
+  /// The account menu. Every completed change reports in the dashboard
+  /// footer and returns; only Verify, which shows details, pauses.
   Future<bool> _connectPterodactyl() async {
-    bool changed = false;
     while (true) {
       final List<PterodactylProfile> profiles = pterodactyl.listProfiles();
       final PterodactylProfile? active = pterodactyl.activeProfile();
@@ -3994,14 +4223,13 @@ class InteractiveWizard {
             _RemoteAccountAction.done => 'Return to dashboard',
           },
       ]);
-      final _RemoteAccountAction action = actions[selected];
-      switch (action) {
+      switch (actions[selected]) {
         case _RemoteAccountAction.verify:
           final PterodactylVerification verification =
               await _verifyRemoteWithRepair(active!);
-          _showRemoteVerification(verification);
-          changed = true;
+          // Repair may have replaced the key, so the dashboard reloads.
           _remoteConnectionChanged = true;
+          _showRemoteVerification(verification);
           await Ui.pause();
         case _RemoteAccountAction.switchAccount:
           final PterodactylProfile selectedProfile = await _pickRemoteProfile(
@@ -4010,13 +4238,11 @@ class InteractiveWizard {
           );
           pterodactyl.selectProfile(selectedProfile.id);
           _remoteProfileId = selectedProfile.id;
-          changed = true;
           _remoteConnectionChanged = true;
-          Ui.success('Using ${selectedProfile.name}');
+          Ui.report('Using ${selectedProfile.name}');
+          return true;
         case _RemoteAccountAction.add:
-          await _addPterodactylConnection(profiles);
-          changed = true;
-          _remoteConnectionChanged = true;
+          if (await _addPterodactylConnection()) return true;
         case _RemoteAccountAction.rename:
           final String name = await Ui.input(
             'Connection display name',
@@ -4032,31 +4258,29 @@ class InteractiveWizard {
               trustedCertificatePath: active.trustedCertificatePath,
             ),
           );
-          changed = true;
           _remoteConnectionChanged = true;
-          Ui.success('Renamed connection to $name');
+          Ui.report('Renamed connection to $name');
+          return true;
         case _RemoteAccountAction.replaceClientKey:
-          final PterodactylVerification verification =
-              await _replaceCredentialAndVerify(
-                active!,
-                PterodactylCredentialRole.client,
-                progressLabel: 'Verifying replacement Client key',
-              );
-          _showRemoteVerification(verification);
-          changed = true;
-          _remoteConnectionChanged = true;
-          await Ui.pause();
         case _RemoteAccountAction.replaceApplicationKey:
+          final bool client =
+              actions[selected] == _RemoteAccountAction.replaceClientKey;
           final PterodactylVerification verification =
               await _replaceCredentialAndVerify(
                 active!,
-                PterodactylCredentialRole.application,
-                progressLabel: 'Verifying replacement Application key',
+                client
+                    ? PterodactylCredentialRole.client
+                    : PterodactylCredentialRole.application,
+                progressLabel: client
+                    ? 'Verifying replacement Client key'
+                    : 'Verifying replacement Application key',
               );
-          _showRemoteVerification(verification);
-          changed = true;
           _remoteConnectionChanged = true;
-          await Ui.pause();
+          Ui.report(
+            '${client ? 'Client' : 'Application'} key replaced · '
+            '${remoteConnectedReport(verification)}',
+          );
+          return true;
         case _RemoteAccountAction.remove:
           final bool confirmed = await Ui.confirm(
             'Remove ${active!.name} and its stored API credentials?',
@@ -4064,94 +4288,154 @@ class InteractiveWizard {
           );
           if (confirmed) {
             await pterodactyl.removeProfile(active.id);
-            final PterodactylProfile? next = pterodactyl.activeProfile();
-            _remoteProfileId = next?.id;
-            changed = true;
+            _remoteProfileId = pterodactyl.activeProfile()?.id;
             _remoteConnectionChanged = true;
-            Ui.success('Removed ${active.name}');
+            Ui.report('Removed ${active.name}');
+            return true;
           }
         case _RemoteAccountAction.done:
-          _remoteConnectionChanged = _remoteConnectionChanged || changed;
-          return changed;
+          return false;
       }
     }
   }
 
-  Future<void> _addPterodactylConnection(
-    List<PterodactylProfile> existing,
-  ) async {
-    final String id = await Ui.input(
-      'Connection ID',
-      defaultValue: 'remote',
-      validator: (String value) =>
-          PterodactylProfile.isValidId(value) &&
-          !existing.any(
-            (PterodactylProfile item) =>
-                item.id == PterodactylProfile.normalizeId(value),
+  /// URL, key, verify. Values survive a failure so only the wrong part is
+  /// retyped; the CA field appears only after a certificate failure.
+  Future<bool> _addPterodactylConnection() async {
+    String typedUrl = '';
+    PterodactylPanelAddress? address;
+    String? certificate;
+    // False once the operator drops the CA saved with an existing profile.
+    bool keepSavedCertificate = true;
+    _RemoteConnectKeys? keys;
+    while (true) {
+      if (address == null) {
+        (typedUrl, address) = await _promptPanelAddress(typedUrl);
+      }
+      final PterodactylProfile profile = PterodactylProfile.forConnect(
+        existing: pterodactyl.listProfiles(),
+        origin: address.origin,
+        trustedCertificatePath: certificate,
+        keepTrustedCertificate: keepSavedCertificate,
+      );
+      if (keys == null) {
+        Ui.info(remoteClientKeyGuidance(profile.origin));
+        keys = await _promptConnectKeys();
+      }
+      final _RemoteConnectKeys entered = keys;
+      try {
+        final PterodactylVerification verification = await Ui.spin(
+          'Connecting to ${profile.panelUri.host}',
+          () => pterodactyl.connectProfile(
+            profile,
+            clientCredential: entered.client,
+            applicationCredential: entered.application,
           ),
-      validationMessage:
-          'Use a unique ID with lowercase letters, digits, - or _',
-    );
-    final String name = await Ui.input('Connection name', defaultValue: id);
-    final String url = await Ui.input(
-      'Pterodactyl panel URL',
-      validator: _validPanelUrl,
-      validationMessage:
-          'Enter an HTTPS origin such as https://panel.example.com',
-    );
-    final PterodactylProfile profile = PterodactylProfile(
-      id: id,
-      name: name,
-      panelUri: Uri.parse(url),
-    );
-    try {
-      final PterodactylCredentialRole firstRole =
-          await _promptAnyPterodactylCredential(profile);
-      if (firstRole == PterodactylCredentialRole.application) {
-        Ui.warn(
-          'Application keys cannot open Client server, console, or activity '
-          'routes. Add a Client key for day-to-day access.',
         );
-        await _enrollPterodactylCredential(
-          profile,
-          PterodactylCredentialRole.client,
+        _remoteProfileId = profile.id;
+        _remoteInitialServer = address.serverIdentifier;
+        _remoteConnectionChanged = true;
+        Ui.report(remoteConnectedReport(verification));
+        return true;
+      } on PromptBackNavigation {
+        rethrow;
+      } on PromptInputUnavailable {
+        rethrow;
+      } catch (error) {
+        Ui.error('$error');
+        final List<RemoteConnectRetry> options = remoteConnectRetryOptions(
+          error,
         );
-        await pterodactyl.verifyCredential(
-          profile,
-          PterodactylCredentialRole.application,
-        );
+        final int choice = await Ui.choose('Connection failed', <String>[
+          for (final RemoteConnectRetry option in options)
+            switch (option) {
+              RemoteConnectRetry.editUrl => 'Edit URL',
+              RemoteConnectRetry.reenterKey => 'Re-enter key',
+              RemoteConnectRetry.trustCertificate =>
+                'Trust a CA certificate (PEM file)',
+              RemoteConnectRetry.clearCertificate =>
+                'Connect without a CA certificate',
+              RemoteConnectRetry.cancel => 'Cancel',
+            },
+        ]);
+        switch (options[choice]) {
+          case RemoteConnectRetry.editUrl:
+            address = null;
+          case RemoteConnectRetry.reenterKey:
+            keys = null;
+          case RemoteConnectRetry.trustCertificate:
+            certificate = await _promptCertificatePath(
+              profile.trustedCertificatePath,
+            );
+            keepSavedCertificate = certificate != null;
+          case RemoteConnectRetry.clearCertificate:
+            certificate = null;
+            keepSavedCertificate = false;
+          case RemoteConnectRetry.cancel:
+            return false;
+        }
       }
-      final PterodactylVerification verification =
-          await _verifyRemoteWithRepair(profile);
-      pterodactyl.saveProfile(profile);
-      pterodactyl.selectProfile(profile.id);
-      _remoteProfileId = profile.id;
-      _showRemoteVerification(verification);
-    } catch (_) {
-      await pterodactyl.removeCredential(
-        profile,
-        PterodactylCredentialRole.client,
-      );
-      await pterodactyl.removeCredential(
-        profile,
-        PterodactylCredentialRole.application,
-      );
-      rethrow;
     }
-    _remoteConnectionChanged = true;
-    await Ui.pause();
   }
 
-  Future<PterodactylCredentialRole> _promptAnyPterodactylCredential(
-    PterodactylProfile profile,
+  Future<(String, PterodactylPanelAddress)> _promptPanelAddress(
+    String previous,
   ) async {
-    Ui.info(
-      'Paste a Client (ptlc_) or Application (ptla_) API key. Unknown '
-      'prefixes are accepted after you identify the key type.',
+    String typed = previous;
+    while (true) {
+      typed = await Ui.input(
+        'Panel URL',
+        defaultValue: typed.isEmpty ? null : typed,
+      );
+      try {
+        return (typed, PterodactylPanelAddress.parse(typed));
+      } on FormatException catch (error) {
+        Ui.warn(error.message);
+      }
+    }
+  }
+
+  /// The PEM CA file to trust, or null to connect without one.
+  Future<String?> _promptCertificatePath(String? previous) async {
+    Ui.note(
+      'Point to the PEM file of the CA that signs the panel certificate, or '
+      'leave it empty to connect without one.',
     );
-    final PterodactylCredential credential = await _promptCredential('API key');
+    final String home = Platform.environment['HOME'] ?? '';
+    // A broken saved path is not offered again, so Enter clears it.
+    final String? suggestion =
+        previous != null && pterodactylCertificateFileProblem(previous) == null
+        ? previous
+        : null;
+    while (true) {
+      final String raw = await Ui.input(
+        'CA certificate (PEM)',
+        defaultValue: suggestion,
+      );
+      if (raw.isEmpty) return null;
+      final List<String> paths = remoteUploadPaths(raw);
+      if (paths.length != 1) {
+        Ui.warn('Enter the path of one .pem file.');
+        continue;
+      }
+      final String path = File(_expandHome(paths.single, home)).absolute.path;
+      final String? problem = pterodactylCertificateFileProblem(path);
+      if (problem == null) return path;
+      Ui.warn(problem);
+    }
+  }
+
+  static String _expandHome(String path, String home) =>
+      path.startsWith('~/') && home.isNotEmpty
+      ? '$home${path.substring(1)}'
+      : path;
+
+  /// One key normally; an Application key alone cannot open servers, so a
+  /// Client key is asked for after it.
+  Future<_RemoteConnectKeys> _promptConnectKeys() async {
+    final PterodactylCredential first = await _promptCredential('API key');
     PterodactylCredentialRole? role = inferPterodactylCredentialRole(
-      credential.value,
+      first.value,
     );
     if (role == null) {
       final int choice = await Ui.choose('API key type', <String>[
@@ -4162,8 +4446,23 @@ class InteractiveWizard {
           ? PterodactylCredentialRole.client
           : PterodactylCredentialRole.application;
     }
-    await pterodactyl.saveCredential(profile, role, credential);
-    return role;
+    if (role == PterodactylCredentialRole.client) {
+      return _RemoteConnectKeys(client: first);
+    }
+    Ui.warn(
+      'Application keys cannot open servers or consoles. Paste a Client API '
+      'key (ptlc_) as well.',
+    );
+    while (true) {
+      final PterodactylCredential client = await _promptCredential(
+        'Client API key',
+      );
+      if (inferPterodactylCredentialRole(client.value) !=
+          PterodactylCredentialRole.application) {
+        return _RemoteConnectKeys(client: client, application: first);
+      }
+      Ui.warn('That is another Application key; paste the ptlc_ Client key.');
+    }
   }
 
   Future<PterodactylProfile> _pickRemoteProfile(
@@ -4187,9 +4486,6 @@ class InteractiveWizard {
           .map((PterodactylCapability item) => item.name)
           .join(', '),
     );
-    for (final String warning in verification.warnings) {
-      Ui.warn(warning);
-    }
   }
 
   Future<void> _enrollPterodactylCredential(
@@ -4198,7 +4494,7 @@ class InteractiveWizard {
   ) async {
     switch (role) {
       case PterodactylCredentialRole.client:
-        Ui.info('Create a Client API key at ${profile.origin}/account/api');
+        Ui.info(remoteClientKeyGuidance(profile.origin));
       case PterodactylCredentialRole.application:
         Ui.info(
           'Create an Application API key at ${profile.origin}/admin/api/new',
@@ -4243,7 +4539,9 @@ class InteractiveWizard {
         () => pterodactyl.verifyProfile(profile),
       );
     } on PterodactylApiException catch (error) {
-      if (!error.isUnauthorized) rethrow;
+      // A 403 is an IP allow-list or permission refusal; a new key would not
+      // help, so only a 401 offers replacement.
+      if (!error.isKeyRejected) rethrow;
       Ui.warn('The stored Client API key was rejected by the panel.');
       final bool replace = await Ui.confirm(
         'Replace the stored Client API key now?',
@@ -4324,19 +4622,6 @@ class InteractiveWizard {
     return profile;
   }
 
-  static bool _validPanelUrl(String value) {
-    try {
-      PterodactylProfile(
-        id: 'validation',
-        name: 'Validation',
-        panelUri: Uri.parse(value),
-      );
-      return true;
-    } on FormatException {
-      return false;
-    }
-  }
-
   // ─── Instance actions ────────────────────────────────────────────────
 
   Future<void> _quickRestart(String name) async {
@@ -4354,9 +4639,9 @@ class InteractiveWizard {
     if (row == null || row.state == RuntimeState.stopped) {
       return;
     }
-    Ui.doing('Stopping $name (force after 5 seconds)');
+    Ui.doing('Stopping $name (force after 60 seconds)');
     await _settle(
-      await _shellRun(<String>['runtime', 'stop', name, '--graceful']),
+      await _shellRun(<String>['runtime', 'stop', name]),
       'Stopped $name',
     );
   }

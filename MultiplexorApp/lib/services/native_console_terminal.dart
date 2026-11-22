@@ -79,6 +79,7 @@ final class NativeConsoleTerminal {
     Future<List<String>> Function(String, int)? logReader,
     Duration refreshInterval = const Duration(milliseconds: 500),
     Duration yieldInterval = const Duration(milliseconds: 10),
+    DateTime Function()? clock,
   }) : _targets = List<NativeConsoleTarget>.unmodifiable(targets),
        _sendCommand = sendCommand,
        _lateral = lateral,
@@ -87,6 +88,7 @@ final class NativeConsoleTerminal {
        _logReader = logReader ?? readLogTail,
        _refreshInterval = refreshInterval,
        _yieldInterval = yieldInterval,
+       _clock = clock ?? DateTime.now,
        _panes = List<_ConsolePane>.generate(
          targets.length,
          (_) => _ConsolePane(),
@@ -101,6 +103,7 @@ final class NativeConsoleTerminal {
   final Future<List<String>> Function(String, int) _logReader;
   final Duration _refreshInterval;
   final Duration _yieldInterval;
+  final DateTime Function() _clock;
   final List<_ConsolePane> _panes;
   final List<String> _buffer = <String>[];
   final List<String> _history = <String>[];
@@ -111,6 +114,7 @@ final class NativeConsoleTerminal {
   int _lastColumns = 0;
   int _lastLines = 0;
   int _patchCharacters = 0;
+  DateTime? _lastFullFrame;
   String? _previousFrame;
   DateTime? _lastRead;
   bool _reading = false;
@@ -321,6 +325,7 @@ final class NativeConsoleTerminal {
   void _render() {
     final int columns = _terminal.columns.clamp(1, 400);
     final int lines = _terminal.lines.clamp(1, 150);
+    final DateTime now = _clock();
     final bool resized = columns != _lastColumns || lines != _lastLines;
     _lastColumns = columns;
     _lastLines = lines;
@@ -333,16 +338,25 @@ final class NativeConsoleTerminal {
       next: next,
       forceFull: resized,
     );
-    final bool checkpoint = terminalFullFrameCheckpointDue(
-      charactersSinceFullFrame: _patchCharacters,
-      nextPatchCharacters: patch.length,
-    );
+    final bool full = resized || _previousFrame == null;
+    final bool checkpoint =
+        !full &&
+        terminalFullFrameCheckpointDue(
+          charactersSinceFullFrame: _patchCharacters,
+          nextPatchCharacters: patch.length,
+          elapsedSinceFullFrame: _lastFullFrame == null
+              ? Duration.zero
+              : now.difference(_lastFullFrame!),
+        );
     if (checkpoint) {
       patch = renderTerminalPatch(previous: null, next: next);
     }
-    _patchCharacters = resized || _previousFrame == null || checkpoint
-        ? 0
-        : _patchCharacters + patch.length;
+    if (full || checkpoint) {
+      _patchCharacters = 0;
+      _lastFullFrame = now;
+    } else {
+      _patchCharacters += patch.length;
+    }
     _previousFrame = next;
     if (patch.isNotEmpty) {
       _terminal.write(synchronizeTerminalPatch(patch.replaceAll('\n', '\r\n')));
@@ -402,13 +416,20 @@ final class NativeConsoleTerminal {
       frame.add('');
     }
     final String prompt = '${_safeLine(_targets[_selected].name)}> ';
-    final int available = math.max(1, width - Ansi.visibleLength(prompt));
-    final int inputStart = math.max(0, _cursor - available + 1);
-    final String before = _buffer
-        .skip(inputStart)
-        .take(_cursor - inputStart)
-        .join();
     final String caret = _cursor < _buffer.length ? _buffer[_cursor] : ' ';
+    // Scroll by columns so the caret cell stays inside the row; the row clip
+    // below trims whatever follows it.
+    final int room =
+        width - Ansi.visibleLength(prompt) - Ansi.visibleLength(caret);
+    int inputStart = _cursor;
+    int used = 0;
+    while (inputStart > 0) {
+      final int columns = Ansi.visibleLength(_buffer[inputStart - 1]);
+      if (used + columns > room) break;
+      used += columns;
+      inputStart--;
+    }
+    final String before = _buffer.sublist(inputStart, _cursor).join();
     final String after = _buffer.skip(_cursor + 1).join();
     frame
       ..add('$prompt$before${Ansi.inverse}$caret${Ansi.reset}$after')
@@ -428,21 +449,33 @@ final class NativeConsoleTerminal {
     final NativeConsoleTarget target = _targets[index];
     final _ConsolePane pane = _panes[index];
     final int contentHeight = height - 2;
+    final int innerWidth = width - 4;
     final int noticeCount = math.min(pane.notice.length, contentHeight ~/ 2);
     final int logHeight = contentHeight - noticeCount;
     final List<String> logs = pane.logs.isEmpty
         ? const <String>['Waiting for server output...']
         : pane.logs;
-    final int end = (logs.length - pane.scroll).clamp(1, logs.length);
+    // Scrolled no further than a full page from the top, so the next PgDn
+    // moves the view at once.
+    pane.scroll = pane.scroll.clamp(0, math.max(0, logs.length - logHeight));
+    final int end = logs.length - pane.scroll;
     final int start = math.max(0, end - logHeight);
-    final List<String> content = <String>[...logs.sublist(start, end)];
+    final List<String> content = <String>[
+      for (final String line in logs.sublist(start, end))
+        Ansi.ellipsize(line, innerWidth, _theme.glyphs.ellipsis),
+    ];
     while (content.length < logHeight) {
       content.add('');
     }
     content.addAll(
       pane.notice
           .take(noticeCount)
-          .map((String line) => _theme.paint(line, _theme.accent)),
+          .map(
+            (String line) => _theme.paint(
+              Ansi.ellipsize(line, innerWidth, _theme.glyphs.ellipsis),
+              _theme.accent,
+            ),
+          ),
     );
     return renderPanel(
       title: '${_safeLine(target.name)} :${target.port}',

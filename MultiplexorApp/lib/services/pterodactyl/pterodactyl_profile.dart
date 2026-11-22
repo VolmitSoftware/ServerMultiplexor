@@ -18,6 +18,46 @@ final class PterodactylProfile {
          trustedCertificatePath,
        );
 
+  /// The profile a connect request should write. Without an explicit [id],
+  /// a profile already pointing at [origin] is reused, otherwise an ID is
+  /// derived from the host. Name and trusted certificate carry over from the
+  /// profile being replaced unless given; [keepTrustedCertificate] false
+  /// drops a saved certificate the operator no longer wants.
+  factory PterodactylProfile.forConnect({
+    required Iterable<PterodactylProfile> existing,
+    required Uri origin,
+    String? id,
+    String? name,
+    String? trustedCertificatePath,
+    bool keepTrustedCertificate = true,
+  }) {
+    final List<PterodactylProfile> profiles = existing.toList(growable: false);
+    final String targetOrigin = _normalizePanelUri(origin).origin;
+    final String targetId = id != null
+        ? normalizeId(id)
+        : profiles
+                  .where(
+                    (PterodactylProfile item) => item.origin == targetOrigin,
+                  )
+                  .firstOrNull
+                  ?.id ??
+              suggestId(
+                origin,
+                profiles.map((PterodactylProfile item) => item.id),
+              );
+    final PterodactylProfile? previous = profiles
+        .where((PterodactylProfile item) => item.id == targetId)
+        .firstOrNull;
+    return PterodactylProfile(
+      id: targetId,
+      name: name ?? previous?.name ?? origin.host.toLowerCase(),
+      panelUri: origin,
+      trustedCertificatePath:
+          trustedCertificatePath ??
+          (keepTrustedCertificate ? previous?.trustedCertificatePath : null),
+    );
+  }
+
   static final RegExp _idPattern = RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$');
   static final RegExp _controlCharacterPattern = RegExp(r'[\x00-\x1f\x7f]');
 
@@ -40,6 +80,26 @@ final class PterodactylProfile {
       );
     }
     return normalized;
+  }
+
+  /// A readable, unused ID derived from the panel host, such as
+  /// `panel-example-com`, so connecting never asks for one.
+  static String suggestId(Uri panelUri, Iterable<String> takenIds) {
+    final Set<String> taken = takenIds.toSet();
+    String base = panelUri.host
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    if (base.isEmpty) base = 'remote';
+    // Leave room for a "-NN" suffix inside the 64-character limit.
+    if (base.length > 60) {
+      base = base.substring(0, 60).replaceAll(RegExp(r'-+$'), '');
+    }
+    if (!taken.contains(base)) return base;
+    for (int suffix = 2; ; suffix++) {
+      final String candidate = '$base-$suffix';
+      if (!taken.contains(candidate)) return candidate;
+    }
   }
 
   static bool isValidId(String value) {
@@ -116,4 +176,55 @@ final class PterodactylProfile {
 
   @override
   String toString() => 'PterodactylProfile($id, $origin)';
+}
+
+/// A panel address typed or pasted by the operator, reduced to the HTTPS
+/// origin that API keys may be sent to.
+final class PterodactylPanelAddress {
+  const PterodactylPanelAddress._(this.origin, this.serverIdentifier);
+
+  /// Accepts a bare host, a full URL with any path, or a copied
+  /// `/server/<id>` link, whose server ID is kept so it can be selected.
+  factory PterodactylPanelAddress.parse(String input) {
+    final String trimmed = input.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException(
+        'Enter the panel address, for example panel.example.com.',
+      );
+    }
+    final String withScheme = trimmed.contains('://')
+        ? trimmed
+        : 'https://$trimmed';
+    final Uri? parsed = Uri.tryParse(withScheme);
+    if (parsed == null) {
+      throw FormatException('$trimmed is not a valid address.');
+    }
+    final String scheme = parsed.scheme.toLowerCase();
+    if (scheme == 'http') {
+      throw const FormatException(
+        'Use https://. Multiplexor sends your API key with every request, '
+        'and plain http would expose it on the network.',
+      );
+    }
+    if (scheme != 'https') {
+      throw FormatException('Use an https:// panel address, not $scheme://.');
+    }
+    if (parsed.host.isEmpty) {
+      throw FormatException('$trimmed has no host name.');
+    }
+    final RegExpMatch? server = RegExp(
+      r'^/server/([A-Za-z0-9-]{1,64})(?:/|$)',
+    ).firstMatch(parsed.path);
+    return PterodactylPanelAddress._(
+      Uri(
+        scheme: 'https',
+        host: parsed.host.toLowerCase(),
+        port: parsed.hasPort && parsed.port != 443 ? parsed.port : null,
+      ),
+      server?.group(1),
+    );
+  }
+
+  final Uri origin;
+  final String? serverIdentifier;
 }

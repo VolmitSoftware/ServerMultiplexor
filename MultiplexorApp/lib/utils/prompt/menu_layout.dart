@@ -59,19 +59,108 @@ int staleBandBottom({
   return tail > terminalLines ? terminalLines : tail;
 }
 
+/// The run of entries a menu frame shows: entries `[start, end)`, below a
+/// "more above" row and above a "more below" row when those are set.
+class MenuWindow {
+  const MenuWindow({
+    required this.start,
+    required this.end,
+    this.moreAbove = false,
+    this.moreBelow = false,
+  });
+
+  /// Every one of [entryCount] entries, nothing scrolled away.
+  const MenuWindow.all(int entryCount) : this(start: 0, end: entryCount);
+
+  final int start;
+  final int end;
+  final bool moreAbove;
+  final bool moreBelow;
+
+  /// Frame rows the window takes between the top border and the footer.
+  int get rows => end - start + (moreAbove ? 1 : 0) + (moreBelow ? 1 : 0);
+}
+
+/// The window of a menu with [entryCount] entries that fits [slots] rows and
+/// shows [selected].
+///
+/// The window scrolls only as far as it must from [previousStart], so the
+/// selection walks to an edge before the list moves under it. It always takes
+/// exactly `min(entryCount, slots)` rows (one when [slots] is below one), so
+/// repaints keep the frame's height. Scrolled-away entries get a marker row
+/// at that edge once there are at least three slots. Selecting
+/// [firstSelectable] or [lastSelectable] scrolls all the way, so leading or
+/// trailing separators are not left hidden behind a marker.
+MenuWindow menuWindow({
+  required int entryCount,
+  required int slots,
+  required int selected,
+  required int previousStart,
+  int firstSelectable = 0,
+  int? lastSelectable,
+}) {
+  if (entryCount <= slots) {
+    return MenuWindow.all(entryCount);
+  }
+  if (slots < 3) {
+    final int size = slots < 1 ? 1 : slots;
+    int start = previousStart.clamp(0, entryCount - size);
+    if (selected < start) {
+      start = selected;
+    } else if (selected >= start + size) {
+      start = selected - size + 1;
+    }
+    return MenuWindow(start: start, end: start + size);
+  }
+  final int bottomStart = entryCount - slots + 1;
+  MenuWindow at(int start) {
+    if (start <= 0) {
+      return MenuWindow(start: 0, end: slots - 1, moreBelow: true);
+    }
+    if (start >= bottomStart) {
+      return MenuWindow(start: bottomStart, end: entryCount, moreAbove: true);
+    }
+    return MenuWindow(
+      start: start,
+      end: start + slots - 2,
+      moreAbove: true,
+      moreBelow: true,
+    );
+  }
+
+  if (selected <= firstSelectable && selected < slots - 1) {
+    return at(0);
+  }
+  if (selected >= (lastSelectable ?? entryCount - 1) &&
+      selected >= bottomStart) {
+    return at(bottomStart);
+  }
+  final MenuWindow current = at(previousStart);
+  if (selected < current.start) {
+    return at(selected);
+  }
+  if (selected >= current.end) {
+    // A middle window holds slots - 2 entries; end it on the selection.
+    return at(selected - slots + 3);
+  }
+  return current;
+}
+
 /// Index of the entry drawn on screen row [row], or null when that row is not
-/// an entry row: the frame's first row is its top border, and its last rows are
-/// the footer and the bottom border.
+/// an entry row: the frame's first row is its top border, the "more" markers
+/// of [window] are not entries, and its last rows are the footer and the
+/// bottom border.
 ///
 /// [frameTop] is the screen row the top border occupies, as the last draw
 /// measured it.
 int? menuEntryAtRow({
   required int row,
   required int frameTop,
-  required int entryCount,
+  required MenuWindow window,
 }) {
-  final int index = row - frameTop - 1;
-  if (index < 0 || index >= entryCount) {
+  final int slot = row - frameTop - 1 - (window.moreAbove ? 1 : 0);
+  final int index = window.start + slot;
+  if (slot < 0 || index >= window.end) {
     return null;
   }
   return index;
@@ -239,9 +328,12 @@ String renderPromptResult({
     '${theme.paint(value, valueTone ?? theme.ok)}';
 
 /// The terminal rows of one menu frame, in draw order: the top border with
-/// [title] inlaid, one row per entry, the footer row when [footer] is set, and
-/// the bottom border with [hint] inlaid. `entries.length + 2` rows, one more
-/// with a footer.
+/// [title] inlaid, one row per entry in [window] (all of them by default) and
+/// its "more" markers, the footer row when [footer] is set, and the bottom
+/// border with [hint] inlaid. `window.rows + 2` rows, one more with a footer.
+///
+/// The box is sized for every entry, not only the visible ones, so it keeps
+/// its width while the window scrolls.
 ///
 /// The box is sized to its widest content and never wider than one column
 /// short of [columns]. A row that reaches the last column soft-wraps into a
@@ -256,18 +348,23 @@ List<String> renderMenuRows<T>(
   required String? footer,
   required int columns,
   required MonitorTheme theme,
+  MenuWindow? window,
 }) {
+  final MenuWindow shown = window ?? MenuWindow.all(entries.length);
   final int maxWidth = columns > 1 ? columns - 1 : 1;
-  final int labelWidth = entries
-      .where((MenuEntry<T> e) => e.selectable)
-      .fold(
-        0,
-        (int w, MenuEntry<T> e) => e.label.length > w ? e.label.length : w,
-      );
-  final int badgeWidth = entries.fold(
-    0,
-    (int w, MenuEntry<T> e) => (e.badge?.length ?? 0) > w ? e.badge!.length : w,
-  );
+  int labelWidth = 0;
+  int badgeWidth = 0;
+  for (final MenuEntry<T> entry in entries) {
+    if (entry.selectable) {
+      final int label = Ansi.visibleLength(entry.label);
+      if (label > labelWidth) labelWidth = label;
+    }
+    final String? badge = entry.badge;
+    if (badge != null) {
+      final int columns = Ansi.visibleLength(badge);
+      if (columns > badgeWidth) badgeWidth = columns;
+    }
+  }
   final bool hasShortcuts = entries.any(
     (MenuEntry<T> e) => e.selectable && e.shortcut != null,
   );
@@ -298,6 +395,24 @@ List<String> renderMenuRows<T>(
       entry.isSeparator ? entry.label.toUpperCase() : '',
   ];
   final String upperTitle = title.toUpperCase();
+  int hidden(int from, int to) {
+    int count = 0;
+    for (int i = from; i < to; i++) {
+      if (entries[i].selectable) count++;
+    }
+    return count;
+  }
+
+  final String? above = shown.moreAbove
+      ? _menuMoreRow(theme.glyphs.moreAbove, hidden(0, shown.start), theme)
+      : null;
+  final String? below = shown.moreBelow
+      ? _menuMoreRow(
+          theme.glyphs.moreBelow,
+          hidden(shown.end, entries.length),
+          theme,
+        )
+      : null;
 
   int contentWidth = 0;
   void demand(int width) {
@@ -329,6 +444,8 @@ List<String> renderMenuRows<T>(
   if (footer != null) {
     demand(Ansi.visibleLength(styledFooter));
   }
+  if (above != null) demand(Ansi.visibleLength(above));
+  if (below != null) demand(Ansi.visibleLength(below));
   demand(inlayDemand(upperTitle));
   demand(inlayDemand(hint));
 
@@ -344,7 +461,9 @@ List<String> renderMenuRows<T>(
       width: width,
       theme: theme,
     ),
-    for (int i = 0; i < entries.length; i++)
+    if (above != null)
+      _menuFramedRow(above, isSelected: false, width: width, theme: theme),
+    for (int i = shown.start; i < shown.end; i++)
       _menuFramedRow(
         contents[i] ??
             _menuSeparatorRow(headings[i], inner: inner, theme: theme),
@@ -352,6 +471,8 @@ List<String> renderMenuRows<T>(
         width: width,
         theme: theme,
       ),
+    if (below != null)
+      _menuFramedRow(below, isSelected: false, width: width, theme: theme),
     if (footer != null)
       _menuFramedRow(
         styledFooter,
@@ -367,6 +488,12 @@ List<String> renderMenuRows<T>(
       theme: theme,
     ),
   ];
+}
+
+/// A faint marker row for entries scrolled out of view: `↓ 12 more`.
+String _menuMoreRow(String glyph, int count, MonitorTheme theme) {
+  final String text = count > 0 ? '$glyph $count more' : glyph;
+  return _isColorless(theme) ? text : theme.paint(text, theme.faint);
 }
 
 /// One entry's content, without the frame around it: marker, hotkey chip,

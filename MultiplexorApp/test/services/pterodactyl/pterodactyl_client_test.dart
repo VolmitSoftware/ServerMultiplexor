@@ -6,6 +6,8 @@ import 'package:multiplexor/services/pterodactyl/pterodactyl_errors.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_models.dart';
 import 'package:test/test.dart';
 
+import '../../support/test_certificates.dart';
+
 void main() {
   test('lists typed Client servers and public allocations', () async {
     final _FakeTransport transport = _FakeTransport(<_Reply>[
@@ -674,6 +676,502 @@ void main() {
 
     expect(response.statusCode, HttpStatus.found);
     expect(destinationHits, 0);
+  });
+
+  group('Dart IO transport failures', () {
+    late final TestCertificates certificates;
+
+    setUpAll(() async {
+      certificates = await TestCertificates.create();
+    });
+    tearDownAll(() => certificates.delete());
+
+    Future<HttpServer> secureServer() async {
+      final SecurityContext context = SecurityContext()
+        ..useCertificateChain(certificates.leafCertificate)
+        ..usePrivateKey(certificates.leafKey);
+      final HttpServer server = await HttpServer.bindSecure(
+        InternetAddress.loopbackIPv4,
+        0,
+        context,
+      );
+      server.listen((HttpRequest request) async {
+        request.response.write('{}');
+        await request.response.close();
+      });
+      addTearDown(() => server.close(force: true));
+      return server;
+    }
+
+    PterodactylTransportRequest get(Uri uri) => PterodactylTransportRequest(
+      method: 'GET',
+      uri: uri,
+      headers: const <String, String>{},
+    );
+
+    test('names an untrusted certificate and the --ca remedy', () async {
+      final HttpServer server = await secureServer();
+      final DartIoPterodactylTransport transport = DartIoPterodactylTransport();
+      addTearDown(transport.close);
+
+      await expectLater(
+        transport.send(get(Uri.parse('https://127.0.0.1:${server.port}/'))),
+        throwsA(
+          isA<PterodactylConnectionException>()
+              .having(
+                (PterodactylConnectionException error) => error.failure,
+                'failure',
+                PterodactylConnectionFailure.certificate,
+              )
+              .having(
+                (PterodactylConnectionException error) => error.message,
+                'message',
+                allOf(contains('not trusted'), contains('--ca <pem>')),
+              ),
+        ),
+      );
+    });
+
+    test('a plain HTTP port is a TLS failure, not a certificate', () async {
+      final HttpServer plain = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      plain.listen((HttpRequest request) => request.response.close());
+      addTearDown(() => plain.close(force: true));
+      final DartIoPterodactylTransport transport = DartIoPterodactylTransport();
+      addTearDown(transport.close);
+
+      await expectLater(
+        transport.send(get(Uri.parse('https://127.0.0.1:${plain.port}/'))),
+        throwsA(
+          isA<PterodactylConnectionException>()
+              .having(
+                (PterodactylConnectionException error) => error.failure,
+                'failure',
+                PterodactylConnectionFailure.tls,
+              )
+              .having(
+                (PterodactylConnectionException error) => error.message,
+                'message',
+                allOf(
+                  contains('TLS handshake with 127.0.0.1 failed'),
+                  contains('HTTPS port'),
+                  isNot(contains('--ca')),
+                ),
+              ),
+        ),
+      );
+    });
+
+    test('trusts a private CA passed as a PEM file', () async {
+      final HttpServer server = await secureServer();
+      final DartIoPterodactylTransport transport = DartIoPterodactylTransport(
+        trustedCertificatePath: certificates.authorityCertificate,
+      );
+      addTearDown(transport.close);
+
+      final PterodactylTransportResponse response = await transport.send(
+        get(Uri.parse('https://127.0.0.1:${server.port}/')),
+      );
+
+      expect(response.statusCode, HttpStatus.ok);
+    });
+
+    test('rejects an unreadable CA file as configuration', () {
+      expect(
+        () => DartIoPterodactylTransport(
+          trustedCertificatePath: '/nonexistent/multiplexor-ca.pem',
+        ),
+        throwsA(
+          isA<PterodactylConfigurationException>().having(
+            (PterodactylConfigurationException error) => error.message,
+            'message',
+            contains('/nonexistent/multiplexor-ca.pem'),
+          ),
+        ),
+      );
+    });
+
+    test('a DER CA file names the file and the PEM conversion', () {
+      final String pem = File(
+        certificates.authorityCertificate,
+      ).readAsStringSync();
+      final String body = pem
+          .split('\n')
+          .where((String line) => !line.startsWith('-----'))
+          .join();
+      final Directory directory = Directory.systemTemp.createTempSync(
+        'multiplexor-der-ca-',
+      );
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final File der = File('${directory.path}/panel-ca.cer')
+        ..writeAsBytesSync(base64.decode(body));
+
+      expect(
+        pterodactylCertificateFileProblem(certificates.authorityCertificate),
+        isNull,
+      );
+      expect(
+        pterodactylCertificateFileProblem('${directory.path}/missing.pem'),
+        contains('does not exist'),
+      );
+      expect(
+        pterodactylCertificateFileProblem(der.path),
+        allOf(
+          contains('DER'),
+          contains('openssl x509 -inform der -in ${der.path} -out'),
+        ),
+      );
+      expect(
+        () => DartIoPterodactylTransport(trustedCertificatePath: der.path),
+        throwsA(
+          isA<PterodactylConfigurationException>()
+              .having(
+                (PterodactylConfigurationException error) =>
+                    error.certificatePath,
+                'certificatePath',
+                der.path,
+              )
+              .having(
+                (PterodactylConfigurationException error) => error.message,
+                'message',
+                contains('openssl x509'),
+              ),
+        ),
+      );
+    });
+
+    test('names a host that does not resolve', () async {
+      final DartIoPterodactylTransport transport = DartIoPterodactylTransport();
+      addTearDown(transport.close);
+
+      await expectLater(
+        transport.send(get(Uri.parse('https://multiplexor-test.invalid/'))),
+        throwsA(
+          isA<PterodactylConnectionException>()
+              .having(
+                (PterodactylConnectionException error) => error.failure,
+                'failure',
+                PterodactylConnectionFailure.dns,
+              )
+              .having(
+                (PterodactylConnectionException error) => error.message,
+                'message',
+                'Cannot resolve multiplexor-test.invalid.',
+              ),
+        ),
+      );
+    });
+
+    test('reports how long a silent panel was given', () async {
+      final ServerSocket silent = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      final List<Socket> held = <Socket>[];
+      silent.listen(held.add);
+      addTearDown(() async {
+        for (final Socket socket in held) {
+          socket.destroy();
+        }
+        await silent.close();
+      });
+      final DartIoPterodactylTransport transport = DartIoPterodactylTransport(
+        timeout: const Duration(seconds: 1),
+      );
+      addTearDown(transport.close);
+
+      await expectLater(
+        transport.send(get(Uri.parse('https://127.0.0.1:${silent.port}/'))),
+        throwsA(
+          isA<PterodactylConnectionException>()
+              .having(
+                (PterodactylConnectionException error) => error.failure,
+                'failure',
+                PterodactylConnectionFailure.timeout,
+              )
+              .having(
+                (PterodactylConnectionException error) => error.message,
+                'message',
+                contains('did not answer in 1s'),
+              ),
+        ),
+      );
+    });
+
+    test('reports a refused connection', () async {
+      final ServerSocket probe = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      final int port = probe.port;
+      await probe.close();
+      final DartIoPterodactylTransport transport = DartIoPterodactylTransport();
+      addTearDown(transport.close);
+
+      await expectLater(
+        transport.send(get(Uri.parse('https://127.0.0.1:$port/'))),
+        throwsA(
+          isA<PterodactylConnectionException>().having(
+            (PterodactylConnectionException error) => error.failure,
+            'failure',
+            PterodactylConnectionFailure.refused,
+          ),
+        ),
+      );
+    });
+  });
+
+  group('panel error detail', () {
+    test('keeps a sanitized 403 detail and does not call it a bad key', () {
+      final _FakeTransport transport = _FakeTransport(<_Reply>[
+        _Reply(
+          403,
+          jsonEncode(<String, Object?>{
+            'errors': <Object?>[
+              <String, Object?>{
+                'code': 'AccessDeniedHttpException',
+                'status': '403',
+                'detail':
+                    'This IP address (203.0.113.9) does not have permission '
+                    'to access the API using these credentials.\u001b[31m',
+              },
+            ],
+          }),
+        ),
+      ]);
+
+      expect(
+        () => _client(transport).getAccount(),
+        throwsA(
+          isA<PterodactylApiException>()
+              .having(
+                (PterodactylApiException error) => error.isForbidden,
+                'isForbidden',
+                isTrue,
+              )
+              .having(
+                (PterodactylApiException error) => error.isKeyRejected,
+                'isKeyRejected',
+                isFalse,
+              )
+              .having(
+                (PterodactylApiException error) => error.detail,
+                'detail',
+                'This IP address (203.0.113.9) does not have permission to '
+                    'access the API using these credentials.',
+              )
+              .having(
+                (PterodactylApiException error) => error.toString(),
+                'text',
+                allOf(contains('HTTP 403'), contains('203.0.113.9')),
+              ),
+        ),
+      );
+    });
+
+    test('drops server-error detail that may echo configuration', () {
+      final _FakeTransport transport = _FakeTransport(<_Reply>[
+        _Reply(
+          500,
+          jsonEncode(<String, Object?>{
+            'errors': <Object?>[
+              <String, Object?>{'detail': 'DB_PASSWORD=do-not-leak'},
+            ],
+          }),
+        ),
+      ]);
+
+      expect(
+        () => _client(transport).getAccount(),
+        throwsA(
+          isA<PterodactylApiException>()
+              .having(
+                (PterodactylApiException error) => error.detail,
+                'detail',
+                isNull,
+              )
+              .having(
+                (PterodactylApiException error) => error.toString(),
+                'text',
+                isNot(contains('do-not-leak')),
+              ),
+        ),
+      );
+    });
+  });
+
+  group('server files', () {
+    test('lists a directory and deletes files by root', () async {
+      final _FakeTransport transport = _FakeTransport(<_Reply>[
+        _Reply(
+          200,
+          jsonEncode(<String, Object?>{
+            'object': 'list',
+            'data': <Object?>[
+              <String, Object?>{
+                'object': 'file_object',
+                'attributes': <String, Object?>{
+                  'name': 'Iris-3.9.jar',
+                  'size': 1024,
+                  'is_file': true,
+                },
+              },
+              <String, Object?>{
+                'object': 'file_object',
+                'attributes': <String, Object?>{
+                  'name': 'Iris',
+                  'size': 0,
+                  'is_file': false,
+                },
+              },
+            ],
+          }),
+        ),
+        const _Reply(204, ''),
+      ]);
+      final PterodactylClient client = _client(transport);
+
+      final List<PterodactylFileEntry> entries = await client.listFiles(
+        'abc123',
+        directory: '/plugins',
+      );
+      await client.deleteFiles(
+        'abc123',
+        root: '/plugins',
+        files: <String>['Iris-3.9.jar'],
+      );
+
+      expect(entries.map((PterodactylFileEntry entry) => entry.name), <String>[
+        'Iris-3.9.jar',
+        'Iris',
+      ]);
+      expect(entries.first.isFile, isTrue);
+      expect(entries.last.isFile, isFalse);
+      expect(
+        transport.requests.first.uri.path,
+        '/control/api/client/servers/abc123/files/list',
+      );
+      expect(transport.requests.first.uri.queryParameters, <String, String>{
+        'directory': '/plugins',
+      });
+      expect(transport.requests[1].method, 'POST');
+      expect(
+        transport.requests[1].uri.path,
+        '/control/api/client/servers/abc123/files/delete',
+      );
+      expect(jsonDecode(transport.requests[1].body!), <String, Object?>{
+        'root': '/plugins',
+        'files': <Object?>['Iris-3.9.jar'],
+      });
+    });
+
+    test('uploads multipart files to the signed node URL only', () async {
+      final _FakeTransport transport = _FakeTransport(<_Reply>[
+        _Reply(
+          200,
+          jsonEncode(<String, Object?>{
+            'object': 'signed_url',
+            'attributes': <String, Object?>{
+              'url': 'https://node.example.test:8080/upload/file?token=jwt',
+            },
+          }),
+        ),
+        const _Reply(200, ''),
+      ]);
+      final PterodactylClient client = _client(transport);
+
+      final Uri signed = await client.getFileUploadUrl('abc123');
+      await client.uploadFiles(
+        signed,
+        directory: '/plugins',
+        files: <PterodactylUploadFile>[
+          PterodactylUploadFile(
+            name: 'Iris-4.0.jar',
+            bytes: utf8.encode('jar-bytes'),
+          ),
+        ],
+      );
+
+      final PterodactylTransportRequest upload = transport.requests.last;
+      expect(upload.method, 'POST');
+      expect(upload.uri.host, 'node.example.test');
+      expect(upload.uri.queryParameters, <String, String>{
+        'token': 'jwt',
+        'directory': '/plugins',
+      });
+      expect(
+        upload.headers.keys,
+        isNot(contains(HttpHeaders.authorizationHeader)),
+      );
+      expect(
+        upload.headers[HttpHeaders.contentTypeHeader],
+        startsWith('multipart/form-data; boundary='),
+      );
+      final String body = latin1.decode(upload.bytes!);
+      expect(
+        body,
+        contains(
+          'Content-Disposition: form-data; name="files"; '
+          'filename="Iris-4.0.jar"',
+        ),
+      );
+      expect(body, contains('jar-bytes'));
+    });
+
+    test('refuses a signed upload URL that is not HTTPS', () async {
+      final _FakeTransport transport = _FakeTransport(<_Reply>[
+        _Reply(
+          200,
+          jsonEncode(<String, Object?>{
+            'object': 'signed_url',
+            'attributes': <String, Object?>{
+              'url': 'http://node.example.test:8080/upload/file?token=jwt',
+            },
+          }),
+        ),
+      ]);
+
+      await expectLater(
+        _client(transport).getFileUploadUrl('abc123'),
+        throwsA(isA<PterodactylProtocolException>()),
+      );
+    });
+
+    test('sends non-ASCII file names as UTF-8', () async {
+      final _FakeTransport transport = _FakeTransport(<_Reply>[
+        const _Reply(200, ''),
+      ]);
+      final PterodactylClient client = _client(transport);
+
+      await client.uploadFiles(
+        Uri.parse('https://node.example.test:8080/upload/file?token=jwt'),
+        directory: '/plugins',
+        files: <PterodactylUploadFile>[
+          PterodactylUploadFile(name: 'Café-ü.jar', bytes: <int>[1]),
+          PterodactylUploadFile(name: '名前.jar', bytes: <int>[2]),
+        ],
+      );
+
+      final String body = utf8.decode(
+        transport.requests.single.bytes!,
+        allowMalformed: true,
+      );
+      expect(body, contains('filename="Café-ü.jar"'));
+      expect(body, contains('filename="名前.jar"'));
+    });
+
+    test('rejects file names that would break the multipart header', () {
+      expect(
+        () => PterodactylUploadFile(name: 'bad"name.jar', bytes: <int>[1]),
+        throwsArgumentError,
+      );
+      expect(
+        () => PterodactylUploadFile(name: '../escape.jar', bytes: <int>[1]),
+        throwsArgumentError,
+      );
+    });
   });
 }
 

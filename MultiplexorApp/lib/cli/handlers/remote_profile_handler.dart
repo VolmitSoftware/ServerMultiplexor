@@ -7,6 +7,7 @@ import '../../services/profiling/remote_profiler_models.dart';
 import '../../services/profiling/remote_profiler_service.dart';
 import '../../services/pterodactyl/pterodactyl_console_protocol.dart';
 import '../remote_profile_command.dart';
+import 'remote_handler.dart';
 
 Future<int> handleRemoteProfile(
   List<String> args, {
@@ -17,6 +18,10 @@ Future<int> handleRemoteProfile(
     final String? profileId =
         command.option('profile') ?? pterodactylService.activeProfile()?.id;
     if (profileId == null) {
+      if (pterodactylService.listProfiles().isEmpty) {
+        stderr.writeln('[ERROR] $remoteNotConnectedMessage');
+        return 1;
+      }
       throw StateError(
         'Select a Pterodactyl account with remote account use <id>.',
       );

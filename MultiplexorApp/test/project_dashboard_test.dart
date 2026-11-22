@@ -137,10 +137,10 @@ void main() {
     ).run();
     terminal.input.add(const TermEvent(TermEventKind.arrowRight));
     terminal.input.add(
-      const TermEvent(TermEventKind.mouseDown, row: 8, col: 110),
+      const TermEvent(TermEventKind.mouseDown, row: 11, col: 110),
     );
     terminal.input.add(
-      const TermEvent(TermEventKind.mouseDown, row: 8, col: 15),
+      const TermEvent(TermEventKind.mouseDown, row: 11, col: 15),
     );
     terminal.input.add(const TermEvent(TermEventKind.enter));
     await _until(() => selections.isNotEmpty);
@@ -365,6 +365,7 @@ void main() {
         'jobs': 3,
         'memoryMiB': 12288,
         'workers': 6,
+        'cacheGiB': 40,
       });
       terminal.input.add(const TermEvent(TermEventKind.escape));
       await running;
@@ -817,18 +818,18 @@ void main() {
     );
     terminal.input.add(const TermEvent(TermEventKind.arrowRight));
     for (List<TermEvent> gesture in <List<TermEvent>>[
-      <TermEvent>[const TermEvent(TermEventKind.mouseUp, row: 7, col: 10)],
+      <TermEvent>[const TermEvent(TermEventKind.mouseUp, row: 10, col: 10)],
       <TermEvent>[
-        const TermEvent(TermEventKind.mouseDown, row: 7, col: 10),
-        const TermEvent(TermEventKind.mouseUp, row: 8, col: 10),
+        const TermEvent(TermEventKind.mouseDown, row: 10, col: 10),
+        const TermEvent(TermEventKind.mouseUp, row: 11, col: 10),
       ],
       <TermEvent>[
-        const TermEvent(TermEventKind.mouseDown, row: 7, col: 10),
-        const TermEvent(TermEventKind.mouseUp, row: 7, col: 16),
+        const TermEvent(TermEventKind.mouseDown, row: 10, col: 10),
+        const TermEvent(TermEventKind.mouseUp, row: 10, col: 16),
       ],
       <TermEvent>[
-        const TermEvent(TermEventKind.mouseDown, row: 7, col: 10, button: 2),
-        const TermEvent(TermEventKind.mouseUp, row: 7, col: 10, button: 2),
+        const TermEvent(TermEventKind.mouseDown, row: 10, col: 10, button: 2),
+        const TermEvent(TermEventKind.mouseUp, row: 10, col: 10, button: 2),
       ],
     ]) {
       ProjectDashboardSelection selection = await _capture(
@@ -840,27 +841,27 @@ void main() {
     }
     ProjectDashboardSelection target =
         await _capture(terminal, selections, <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 7, col: 10),
-          const TermEvent(TermEventKind.mouseUp, row: 7, col: 10),
+          const TermEvent(TermEventKind.mouseDown, row: 10, col: 10),
+          const TermEvent(TermEventKind.mouseUp, row: 10, col: 10),
         ]);
     expect(target.checkedTargets, <String>['iris:bukkit']);
     expect(target.row!.key, 'iris:bukkit');
     ProjectDashboardSelection parent =
         await _capture(terminal, selections, <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 6, col: 7),
-          const TermEvent(TermEventKind.mouseUp, row: 6, col: 7),
+          const TermEvent(TermEventKind.mouseDown, row: 9, col: 7),
+          const TermEvent(TermEventKind.mouseUp, row: 9, col: 7),
         ]);
     expect(parent.checkedTargets, <String>['iris:bukkit', 'iris:fabric']);
     ProjectDashboardSelection cleared =
         await _capture(terminal, selections, <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 5, col: 7),
-          const TermEvent(TermEventKind.mouseUp, row: 5, col: 7),
+          const TermEvent(TermEventKind.mouseDown, row: 8, col: 7),
+          const TermEvent(TermEventKind.mouseUp, row: 8, col: 7),
         ]);
     expect(cleared.checkedTargets, isEmpty);
     ProjectDashboardSelection all =
         await _capture(terminal, selections, <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 5, col: 7),
-          const TermEvent(TermEventKind.mouseUp, row: 5, col: 7),
+          const TermEvent(TermEventKind.mouseDown, row: 8, col: 7),
+          const TermEvent(TermEventKind.mouseUp, row: 8, col: 7),
         ]);
     expect(all.checkedTargets, <String>['iris:bukkit', 'iris:fabric']);
     terminal.input.add(const TermEvent(TermEventKind.escape));
@@ -891,8 +892,8 @@ void main() {
       terminal.input.add(const TermEvent(TermEventKind.arrowRight));
       ProjectDashboardSelection collapsed =
           await _capture(terminal, selections, <TermEvent>[
-            const TermEvent(TermEventKind.mouseDown, row: 6, col: 5),
-            const TermEvent(TermEventKind.mouseUp, row: 6, col: 5),
+            const TermEvent(TermEventKind.mouseDown, row: 9, col: 5),
+            const TermEvent(TermEventKind.mouseUp, row: 9, col: 5),
           ]);
       expect(collapsed.node!.expanded, isFalse);
       expect(collapsed.checkedTargets, isEmpty);
@@ -1408,6 +1409,423 @@ void main() {
       await running;
     },
   );
+
+  test('checks, cursor, open branches and build switches come back', () async {
+    _Terminal terminal = _Terminal();
+    Map<String, Object?> saved = <String, Object?>{};
+    List<ProjectDashboardSelection> selections = <ProjectDashboardSelection>[];
+    Future<void> first = _screen(
+      terminal,
+      loadStatus: () => <String, Object?>{'runs': <Object?>[]},
+      saveState: (Map<String, Object?> state) => saved = state,
+      prompt:
+          (
+            ProjectDashboardAction action,
+            ProjectDashboardSelection selection,
+          ) async {
+            selection.options!.packaging = 'local';
+            return null;
+          },
+    ).run();
+    terminal.input.addAll(<TermEvent>[
+      const TermEvent(TermEventKind.arrowRight),
+      const TermEvent(TermEventKind.arrowDown),
+      const TermEvent(TermEventKind.arrowDown),
+      const TermEvent(TermEventKind.char, char: ' '),
+      const TermEvent(TermEventKind.char, char: 'b'),
+      const TermEvent(TermEventKind.char, char: 'q'),
+    ]);
+    await first;
+    expect(saved['checked'], <String>['iris:fabric']);
+    expect(saved['selected'], 'iris:fabric');
+    expect(saved['expanded'], <String>['iris:']);
+    expect(saved['packaging'], 'local');
+    _Terminal again = _Terminal();
+    Future<void> second = _start(
+      _screen(
+        again,
+        loadStatus: () => <String, Object?>{'runs': <Object?>[]},
+        loadState: () => saved,
+        prompt:
+            (
+              ProjectDashboardAction action,
+              ProjectDashboardSelection selection,
+            ) async {
+              selections.add(selection);
+              return null;
+            },
+      ),
+      again,
+    );
+    ProjectDashboardSelection restored = await _capture(
+      again,
+      selections,
+      <TermEvent>[],
+    );
+    expect(restored.row!.key, 'iris:fabric');
+    expect(restored.checkedTargets, <String>['iris:fabric']);
+    expect(restored.options!.packaging, 'local');
+    again.input.add(const TermEvent(TermEventKind.escape));
+    await second;
+  });
+
+  test('u switches reuse, shows it and saves it', () async {
+    _Terminal terminal = _Terminal();
+    Map<String, Object?> saved = <String, Object?>{};
+    Future<void> running = _start(
+      _screen(
+        terminal,
+        loadStatus: () => <String, Object?>{'runs': <Object?>[]},
+        saveState: (Map<String, Object?> state) => saved = state,
+      ),
+      terminal,
+    );
+    await _until(() => terminal.output.contains('u Reuse: off'));
+    terminal.input.add(const TermEvent(TermEventKind.char, char: 'u'));
+    await _until(
+      () => terminal.output.contains(
+        'u Reuse: ON, unchanged targets skip Gradle',
+      ),
+    );
+    expect(terminal.output, contains('Reuse on: a target with unchanged'));
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+    expect(saved['reuseUnchanged'], isTrue);
+  });
+
+  test('the footer reads command results as sentences, not JSON', () async {
+    _Terminal terminal = _Terminal();
+    Future<void> running = _start(
+      _screen(
+        terminal,
+        command:
+            (
+              List<String> args, {
+              required void Function(String) output,
+              required void Function(String) error,
+            }) async {
+              output('{\n  "id": "run-9",\n  "status": "queued"\n}');
+              return 0;
+            },
+        prompt:
+            (
+              ProjectDashboardAction action,
+              ProjectDashboardSelection selection,
+            ) async => <String>['build', 'iris', '--target', 'bukkit'],
+      ),
+      terminal,
+    );
+    terminal.input.add(const TermEvent(TermEventKind.char, char: 'b'));
+    await _until(
+      () => terminal.output.contains(
+        'Queued Iris bukkit; starts after the running build',
+      ),
+    );
+    expect(terminal.output, isNot(contains('"status"')));
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('prompts can answer with a footer notice', () async {
+    _Terminal terminal = _Terminal();
+    Future<void> running = _start(
+      _screen(
+        terminal,
+        prompt:
+            (
+              ProjectDashboardAction action,
+              ProjectDashboardSelection selection,
+            ) async => <String>['notice', 'No failed targets to rebuild.'],
+      ),
+      terminal,
+    );
+    terminal.input.add(const TermEvent(TermEventKind.char, char: 'r'));
+    await _until(
+      () => terminal.output.contains('No failed targets to rebuild.'),
+    );
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('a failed target shows what went wrong above its log', () async {
+    _Terminal terminal = _Terminal()..columns = 140;
+    Future<void> running = _start(
+      _screen(
+        terminal,
+        loadStatus: () => <String, Object?>{
+          'runs': <Object?>[
+            <String, Object?>{
+              'id': 'run-1',
+              'status': 'failed',
+              'createdAt': '2026-01-01T00:00:00Z',
+              'jobs': <Object?>[
+                <String, Object?>{
+                  'key': 'iris:bukkit',
+                  'project': 'iris',
+                  'target': 'bukkit',
+                  'status': 'failed',
+                  'logPath': '/bukkit.log',
+                  'error': "Execution failed for task ':compileJava'.",
+                },
+              ],
+            },
+          ],
+        },
+      ),
+      terminal,
+    );
+    terminal.input.addAll(const <TermEvent>[
+      TermEvent(TermEventKind.arrowRight),
+      TermEvent(TermEventKind.arrowDown),
+    ]);
+    await _until(() => terminal.output.contains('What went wrong:'));
+    await _until(
+      () =>
+          terminal.output.contains("Execution failed for task ':compileJava'."),
+    );
+    await _until(() => terminal.output.contains('Build output'));
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('rows keep each target\'s newest result from older runs', () async {
+    _Terminal terminal = _Terminal()..columns = 140;
+    List<ProjectDashboardSelection> selections = <ProjectDashboardSelection>[];
+    Future<void> running = _start(
+      _screen(
+        terminal,
+        loadStatus: () => <String, Object?>{
+          'runs': <Object?>[
+            <String, Object?>{
+              'id': 'run-new',
+              'status': 'succeeded',
+              'createdAt': '2026-01-02T00:00:00Z',
+              'jobs': <Object?>[
+                <String, Object?>{
+                  'key': 'iris:bukkit',
+                  'project': 'iris',
+                  'target': 'bukkit',
+                  'status': 'succeeded',
+                },
+              ],
+            },
+            <String, Object?>{
+              'id': 'run-old',
+              'status': 'failed',
+              'createdAt': '2026-01-01T00:00:00Z',
+              'jobs': <Object?>[
+                <String, Object?>{
+                  'key': 'iris:fabric',
+                  'project': 'iris',
+                  'target': 'fabric',
+                  'status': 'failed',
+                },
+              ],
+            },
+          ],
+        },
+        prompt:
+            (
+              ProjectDashboardAction action,
+              ProjectDashboardSelection selection,
+            ) async {
+              selections.add(selection);
+              return null;
+            },
+      ),
+      terminal,
+    );
+    ProjectDashboardSelection selection = await _capture(
+      terminal,
+      selections,
+      <TermEvent>[],
+    );
+    expect(
+      selection.rows.map((row) => '${row.key}=${row.status}=${row.runId}'),
+      <String>['iris:bukkit=succeeded=run-new', 'iris:fabric=failed=run-old'],
+    );
+    expect(selection.pinned, isFalse);
+    expect(
+      terminal.output,
+      contains('FINISHED  1 built; 1 not delivered / iris'),
+    );
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('a finished run reports its outcome and delivery warnings', () async {
+    _Terminal terminal = _Terminal()..columns = 160;
+    Map<String, Object?> job = <String, Object?>{
+      'key': 'iris:bukkit',
+      'project': 'iris',
+      'target': 'bukkit',
+      'status': 'running',
+    };
+    Map<String, Object?> run = <String, Object?>{
+      'id': 'run-1',
+      'status': 'running',
+      'createdAt': '2026-01-01T00:00:00Z',
+      'projects': <Object?>[
+        <String, Object?>{'id': 'iris', 'name': 'Iris'},
+      ],
+      'jobs': <Object?>[job],
+    };
+    Future<void> running = _start(
+      _screen(
+        terminal,
+        loadStatus: () => <String, Object?>{
+          'runs': <Object?>[Map<String, Object?>.from(run)],
+        },
+      ),
+      terminal,
+    );
+    await _until(() => terminal.output.contains('RUNNING'));
+    job['status'] = 'succeeded';
+    job['deliveryWarning'] =
+        'Delivery to dropins failed: Instance must be stopped';
+    run['status'] = 'succeeded';
+    await _until(
+      () => terminal.output.contains(
+        'Build finished: 1 built; 1 delivery failed. '
+        'Delivery to dropins failed: Instance must be stopped',
+      ),
+    );
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('a checkbox released after its row vanished is ignored', () async {
+    _Terminal terminal = _Terminal()..columns = 140;
+    List<Map<String, Object?>> catalog = <Map<String, Object?>>[
+      ..._catalog,
+      _wormholes,
+    ];
+    Future<void> running = _start(
+      _screen(terminal, loadCatalog: () => catalog),
+      terminal,
+    );
+    await _until(() => terminal.output.contains('Wormholes'));
+    terminal.input.add(
+      const TermEvent(TermEventKind.mouseDown, row: 6, col: 8),
+    );
+    await _until(() => terminal.input.isEmpty);
+    catalog = <Map<String, Object?>>[..._catalog];
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    terminal.input.add(const TermEvent(TermEventKind.mouseUp, row: 6, col: 8));
+    await _until(() => terminal.input.isEmpty);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('an unchanged screen is not redrawn', () async {
+    _Terminal terminal = _Terminal();
+    Map<String, Object?> status = <String, Object?>{
+      'runs': <Object?>[
+        <String, Object?>{
+          'id': 'run-1',
+          'status': 'succeeded',
+          'createdAt': '2026-01-01T00:00:00Z',
+          'jobs': <Object?>[],
+        },
+      ],
+    };
+    Future<void> running = _start(
+      _screen(terminal, loadCatalog: () => _catalog, loadStatus: () => status),
+      terminal,
+    );
+    await _until(() => terminal.output.contains('Iris'));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    int writes = terminal.writes;
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(terminal.writes, writes);
+    terminal.input.add(const TermEvent(TermEventKind.arrowDown));
+    await _until(() => terminal.writes > writes);
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test(
+    'a finished target\'s log is read once, a running one keeps updating',
+    () async {
+      _Terminal terminal = _Terminal();
+      Map<String, int> reads = <String, int>{};
+      Future<void> running = _start(
+        _screen(
+          terminal,
+          loadStatus: () => <String, Object?>{
+            'runs': <Object?>[
+              <String, Object?>{
+                'id': 'run-1',
+                'status': 'running',
+                'createdAt': '2026-01-01T00:00:00Z',
+                'jobs': <Object?>[
+                  <String, Object?>{
+                    'key': 'iris:bukkit',
+                    'project': 'iris',
+                    'target': 'bukkit',
+                    'status': 'succeeded',
+                    'logPath': '/bukkit.log',
+                  },
+                  <String, Object?>{
+                    'key': 'iris:fabric',
+                    'project': 'iris',
+                    'target': 'fabric',
+                    'status': 'running',
+                    'logPath': '/fabric.log',
+                  },
+                ],
+              },
+            ],
+          },
+          logReader: (String path, int count) async {
+            reads[path] = (reads[path] ?? 0) + 1;
+            return <String>['output of $path'];
+          },
+        ),
+        terminal,
+      );
+      terminal.input.addAll(const <TermEvent>[
+        TermEvent(TermEventKind.arrowRight),
+        TermEvent(TermEventKind.arrowDown),
+      ]);
+      await _until(() => terminal.output.contains('output of /bukkit.log'));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(reads['/bukkit.log'], 1);
+      terminal.input.add(const TermEvent(TermEventKind.arrowDown));
+      await _until(() => (reads['/fabric.log'] ?? 0) > 3);
+      terminal.input.add(const TermEvent(TermEventKind.escape));
+      await running;
+    },
+  );
+
+  test('leaving during an in-process scan says why the prompt waits', () async {
+    _Terminal terminal = _Terminal();
+    Completer<int> scan = Completer<int>();
+    Future<void> running = _screen(
+      terminal,
+      command:
+          (
+            List<String> args, {
+            required void Function(String) output,
+            required void Function(String) error,
+          }) => scan.future,
+      prompt:
+          (
+            ProjectDashboardAction action,
+            ProjectDashboardSelection selection,
+          ) async => <String>['scan', '/sources'],
+    ).run();
+    terminal.input.add(const TermEvent(TermEventKind.char, char: 's'));
+    await _until(() => terminal.output.contains('Submitting scan'));
+    terminal.input.add(const TermEvent(TermEventKind.char, char: 'q'));
+    await running;
+    expect(
+      terminal.output,
+      contains('Finishing the scan; this exits when it is done.'),
+    );
+    scan.complete(0);
+  });
 }
 
 ProjectDashboard _screen(
@@ -1418,6 +1836,8 @@ ProjectDashboard _screen(
   List<Map<String, Object?>> Function()? loadCatalog,
   ProjectBuildLimits Function()? loadLimits,
   Future<List<String>> Function(String, int)? logReader,
+  Map<String, Object?> Function()? loadState,
+  void Function(Map<String, Object?>)? saveState,
 }) => ProjectDashboard.withCallbacks(
   loadCatalog: loadCatalog ?? () => _catalog,
   loadLimits:
@@ -1443,6 +1863,8 @@ ProjectDashboard _screen(
       logReader ?? (String path, int count) async => <String>['Build output'],
   refreshInterval: const Duration(milliseconds: 2),
   yieldInterval: const Duration(milliseconds: 1),
+  loadState: loadState,
+  saveState: saveState,
 );
 
 final List<Map<String, Object?>> _catalog = <Map<String, Object?>>[
@@ -1479,6 +1901,7 @@ class _Terminal implements ProjectTerminal {
   final Queue<TermEvent> input = Queue<TermEvent>();
   final StringBuffer _output = StringBuffer();
   int restores = 0;
+  int writes = 0;
   String get output => _output.toString();
 
   @override
@@ -1493,7 +1916,11 @@ class _Terminal implements ProjectTerminal {
   TermEvent? readEventTimeout(Duration timeout) =>
       input.isEmpty ? null : input.removeFirst();
   @override
-  void write(String text) => _output.write(text);
+  void write(String text) {
+    writes++;
+    _output.write(text);
+  }
+
   @override
   void restore() => restores++;
 }

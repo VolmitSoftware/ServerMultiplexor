@@ -3,6 +3,7 @@ import 'dart:io';
 import '../runtime_state.dart';
 import '../monitor/metric_sample.dart';
 import 'pterodactyl_console_protocol.dart';
+import 'pterodactyl_errors.dart';
 import 'pterodactyl_models.dart';
 import 'pterodactyl_service.dart';
 
@@ -49,26 +50,43 @@ final class PterodactylMonitorFeed {
   Map<String, String> _advertisedEndpoints = const <String, String>{};
   Map<String, String> _bindEndpoints = const <String, String>{};
   Map<String, String> _operationBlockReasons = const <String, String>{};
-  bool _connectionFailed = false;
+  Object? _failure;
+  bool _hasSucceeded = false;
 
   List<String> get instances => _instances;
   Map<String, String> get displayNames => _displayNames;
   Map<String, String> get advertisedEndpoints => _advertisedEndpoints;
   Map<String, String> get bindEndpoints => _bindEndpoints;
   Map<String, String> get operationBlockReasons => _operationBlockReasons;
-  bool get connectionFailed => _connectionFailed;
+
+  /// The dashboard shows the Connection repair surface only when no fleet
+  /// was ever loaded or the key is rejected; other failures keep the last
+  /// fleet on screen as [stale].
+  bool get connectionFailed =>
+      _failure != null && (!_hasSucceeded || keyRejected);
+
+  bool get stale => _failure != null && !connectionFailed;
+
+  bool get keyRejected =>
+      _failure is PterodactylApiException &&
+      (_failure! as PterodactylApiException).isKeyRejected;
+
+  /// A few words for the dashboard, or null after a successful capture.
+  String? get failureReason {
+    final Object? failure = _failure;
+    return failure == null ? null : pterodactylFailureSummary(failure);
+  }
 
   Future<String> captureMetrics() async {
     final List<PterodactylFleetSample> fleet;
     try {
       fleet = await _captureFleet(profileId);
-      _connectionFailed = false;
-    } on Object {
-      // MetricsSampler deliberately retains the last good snapshot when a
-      // capture throws. Remember the failure separately so a first-run auth
-      // or connectivity problem renders the Connection repair surface rather
-      // than pretending the remote panel contains no servers.
-      _connectionFailed = true;
+      _failure = null;
+      _hasSucceeded = true;
+    } on Object catch (error) {
+      // MetricsSampler retains the last good snapshot when a capture throws;
+      // the failure is kept here so the dashboard can say why.
+      _failure = error;
       rethrow;
     }
     _instances = List<String>.unmodifiable(

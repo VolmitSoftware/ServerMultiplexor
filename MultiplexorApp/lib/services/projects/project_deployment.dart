@@ -9,16 +9,31 @@ import '../../utils/process_runner.dart';
 import '../consumer_service.dart';
 import '../manager_context.dart';
 import '../native_command_service.dart';
+import '../pterodactyl/pterodactyl_models.dart';
 import 'project_files.dart';
 import 'project_model.dart';
+import 'project_remote.dart';
 import 'project_store.dart';
 
+/// Whether builds deliver to [destination] on their own; on unless turned off.
+bool projectDestinationAuto(Map<String, Object?> destination) =>
+    destination['auto'] != false;
+
 class ProjectDeployment {
-  ProjectDeployment(this.store, {void Function(File, String)? moveFile})
-    : _moveFile = moveFile ?? moveProjectFile;
+  ProjectDeployment(
+    this.store, {
+    void Function(File, String)? moveFile,
+    ProjectRemote? remote,
+  }) : _moveFile = moveFile ?? moveProjectFile,
+       _remoteOverride = remote;
 
   final ProjectStore store;
   final void Function(File, String) _moveFile;
+  final ProjectRemote? _remoteOverride;
+  ProjectRemote? _workspaceRemote;
+  ProjectRemote get _remote =>
+      _remoteOverride ??
+      (_workspaceRemote ??= PterodactylProjectRemote(store.workspace));
   static final Map<String, AsyncGate> _gates = <String, AsyncGate>{};
   static const String _manifestName = '.multiplexor-project-artifacts.json';
   static const Set<String> _platforms = <String>{
@@ -37,35 +52,67 @@ class ProjectDeployment {
     String? minecraft,
     String? instance,
     bool dropins = false,
+    String? remoteServer,
+    String? connection,
+    String? remoteDirectory,
+    bool restart = false,
+    bool? auto,
   }) async {
     projectIdentifier(name);
     if ((path != null ? 1 : 0) +
             (instance != null ? 1 : 0) +
-            (dropins ? 1 : 0) !=
+            (dropins ? 1 : 0) +
+            (remoteServer != null ? 1 : 0) !=
         1) {
       throw const FormatException(
-        'Choose one destination path, instance or dropins',
+        'Choose one destination path, instance, dropins or remote server',
+      );
+    }
+    if (remoteServer == null &&
+        (connection != null || remoteDirectory != null || restart)) {
+      throw const FormatException(
+        'Connection, folder and restart apply only to remote destinations',
       );
     }
     if (platform != null && !_platforms.contains(platform)) {
       throw FormatException('Unknown destination platform: $platform');
     }
-    if (minecraft != null) _version(minecraft);
+    if (minecraft != null) projectMinecraftVersion(minecraft);
     Map<String, Object?> destination = <String, Object?>{
       'name': name,
       'kind': instance != null
           ? 'instance'
           : dropins
           ? 'dropins'
+          : remoteServer != null
+          ? 'remote'
           : 'directory',
       if (path != null) 'path': _safePath(path),
       'platform': ?platform,
       'minecraft': ?minecraft,
       'instance': ?instance,
+      if (remoteServer != null)
+        ...await _configureRemote(
+          remoteServer,
+          connection: connection,
+          directory: remoteDirectory,
+          restart: restart,
+          platform: platform,
+          minecraft: minecraft,
+        ),
     };
     destination = await _resolve(destination, checkRuntime: false);
     return store.locked(() async {
-      List<Map<String, Object?>> configured = destinations()
+      List<Map<String, Object?>> saved = destinations();
+      destination['auto'] =
+          auto ??
+          projectDestinationAuto(
+            saved
+                    .where((Map<String, Object?> item) => item['name'] == name)
+                    .firstOrNull ??
+                const <String, Object?>{},
+          );
+      List<Map<String, Object?>> configured = saved
         ..removeWhere((Map<String, Object?> item) => item['name'] == name)
         ..add(destination)
         ..sort(
@@ -79,6 +126,57 @@ class ProjectDeployment {
       });
       return destination;
     });
+  }
+
+  /// The remote half of a destination: the server is resolved once here so
+  /// deliveries upload by identifier without listing the panel again.
+  Future<Map<String, Object?>> _configureRemote(
+    String selector, {
+    required String? connection,
+    required String? directory,
+    required bool restart,
+    required String? platform,
+    required String? minecraft,
+  }) async {
+    if (platform == null) {
+      throw const FormatException(
+        'Remote destinations need a platform: plugin, fabric, forge, '
+        'neoforge, velocity or bungee',
+      );
+    }
+    bool plugins = <String>{'plugin', 'velocity', 'bungee'}.contains(platform);
+    if (minecraft == null && platform != 'velocity' && platform != 'bungee') {
+      throw const FormatException(
+        "Remote destinations need the server's Minecraft version, e.g. 26.3",
+      );
+    }
+    String folder = directory ?? (plugins ? 'plugins' : 'mods');
+    if (folder != 'plugins' && folder != 'mods') {
+      throw const FormatException('Remote folder must be plugins or mods');
+    }
+    List<ProjectRemoteConnection> saved = _remote.connections();
+    String? chosen = connection ?? _remote.activeConnection();
+    if (saved.isEmpty || chosen == null) {
+      throw const FormatException(projectNoRemoteConnection);
+    }
+    if (!saved.any((ProjectRemoteConnection item) => item.id == chosen)) {
+      throw FormatException('Unknown Remote connection: $chosen');
+    }
+    ProjectRemoteServer server;
+    try {
+      server = await _remote.resolveServer(chosen, selector);
+    } catch (error) {
+      throw StateError(
+        'Cannot find server $selector: ${projectRemoteFailure(error)}',
+      );
+    }
+    return <String, Object?>{
+      'connection': chosen,
+      'server': server.identifier,
+      'serverName': server.name,
+      'directory': folder,
+      'restart': restart,
+    };
   }
 
   Future<Map<String, Object?>> remove(String name) async {
@@ -99,26 +197,44 @@ class ProjectDeployment {
     });
   }
 
+  /// Delivers the successful jars of run [runId], or with no run the last
+  /// good jars kept for each target, to [destination]. [targets] narrows
+  /// either to those `project:target` keys.
   Future<Map<String, Object?>> deploy(
-    String runId,
+    String? runId,
     String destination, {
-    String? target,
+    List<String>? targets,
     bool preview = false,
     bool automatic = false,
   }) async {
-    projectIdentifier(runId);
+    if (runId != null) projectIdentifier(runId);
     Map<String, Object?> configured = destinations().firstWhere(
       (Map<String, Object?> item) => item['name'] == destination,
       orElse: () => throw FormatException('Unknown destination: $destination'),
     );
-    if (automatic && !_selectAutomatic(runId, configured, target)) {
-      return <String, Object?>{
-        'runId': runId,
-        'destination': destination,
-        'status': 'skipped',
-        'reason': 'No compatible runtime artifacts',
-        'actions': <Object?>[],
-      };
+    if (automatic) {
+      if (runId == null || targets == null || targets.length != 1) {
+        throw const FormatException(
+          'Automatic delivery requires a run and one target',
+        );
+      }
+      if (!_selectAutomatic(runId, configured, targets.single)) {
+        return <String, Object?>{
+          'runId': runId,
+          'destination': destination,
+          'status': 'skipped',
+          'reason': 'No compatible runtime artifacts',
+          'actions': <Object?>[],
+        };
+      }
+    }
+    if (configured['kind'] == 'remote') {
+      return _gates
+          .putIfAbsent(
+            'remote:${configured['connection']}:${configured['server']}',
+            AsyncGate.new,
+          )
+          .run(() => _deployRemote(runId, configured, targets, preview));
     }
     Map<String, Object?> resolved = await _resolve(
       configured,
@@ -128,7 +244,7 @@ class ProjectDeployment {
     return _gates.putIfAbsent(directory, AsyncGate.new).run(() async {
       _safePath(directory);
       if (preview) {
-        return _prepare(runId, resolved, target, null, preview: true);
+        return _prepare(runId, resolved, targets, null, preview: true);
       }
       Directory(directory).createSync(recursive: true);
       String lockPath = p.join(directory, '$_manifestName.lock');
@@ -145,7 +261,7 @@ class ProjectDeployment {
           throw StateError('Destination changed while deployment was starting');
         }
         stage = Directory.systemTemp.createTempSync('multiplexor-stage-');
-        return await _prepare(runId, resolved, target, stage, preview: false);
+        return await _prepare(runId, resolved, targets, stage, preview: false);
       } on _DeploymentRecoveryFailure {
         preserveStage = true;
         rethrow;
@@ -175,17 +291,8 @@ class ProjectDeployment {
   bool _selectAutomatic(
     String runId,
     Map<String, Object?> destination,
-    String? target,
+    String target,
   ) {
-    if (destination['kind'] != 'directory' &&
-        destination['kind'] != 'dropins') {
-      throw StateError(
-        'Automatic delivery requires an export directory or dropins',
-      );
-    }
-    if (target == null) {
-      throw const FormatException('Automatic delivery requires one target');
-    }
     File runFile = store.runFile(runId);
     _regularFileOrMissing(runFile.path);
     Map<String, Object?> run = projectReadJson(runFile);
@@ -197,11 +304,11 @@ class ProjectDeployment {
             .map(projectObject)
             .any(
               (Map<String, Object?> artifact) =>
-                  _matches(destination, artifact),
+                  projectArtifactMatches(destination, artifact),
             )) {
       return false;
     }
-    if (destination['kind'] == 'dropins') {
+    if (destination['kind'] != 'directory') {
       Set<String> selected = projectStrings(run['targets']).toSet();
       for (Object? raw in run['projects'] as List<Object?>) {
         BuildProject project = BuildProject.fromJson(projectObject(raw));
@@ -212,7 +319,7 @@ class ProjectDeployment {
               selected.contains(key) &&
               candidate.artifacts.any(
                 (ProjectArtifact artifact) =>
-                    _matches(destination, artifact.toJson()),
+                    projectArtifactMatches(destination, artifact.toJson()),
               )) {
             throw StateError(
               'Multiple compatible targets for ${project.id}; deliver one project:target manually',
@@ -222,22 +329,6 @@ class ProjectDeployment {
       }
     }
     return true;
-  }
-
-  bool _matches(
-    Map<String, Object?> destination,
-    Map<String, Object?> artifact,
-  ) {
-    String? platform = destination['platform'] as String?;
-    String? minecraft = destination['minecraft'] as String?;
-    return artifact['role'] == 'runtime' &&
-        (platform == null ||
-            projectStrings(artifact['platforms']).contains(platform)) &&
-        (minecraft == null ||
-            _compatible(
-              minecraft,
-              projectStrings(artifact['minecraftVersions']),
-            ));
   }
 
   Future<Map<String, Object?>> _resolve(
@@ -259,6 +350,7 @@ class ProjectDeployment {
       result['path'] = path;
       return result;
     }
+    if (kind == 'remote') return result;
     if (kind != 'instance' && kind != 'dropins') {
       throw FormatException('Unknown destination kind: $kind');
     }
@@ -292,7 +384,7 @@ class ProjectDeployment {
             'Dropins require an exact Minecraft version',
           );
         }
-        _version(minecraft);
+        projectMinecraftVersion(minecraft);
         String directory = await _command(commands, <String>[
           consumer == ConsumerProfile.plugin ? 'plugins' : 'mods',
           'show-source',
@@ -345,7 +437,7 @@ class ProjectDeployment {
         if (actualMinecraft == null) {
           throw StateError('Instance has no Minecraft version: $instance');
         }
-        _version(actualMinecraft);
+        projectMinecraftVersion(actualMinecraft);
       }
       String? requestedMinecraft = result['minecraft'] as String?;
       if (requestedMinecraft != null && requestedMinecraft != actualMinecraft) {
@@ -385,39 +477,73 @@ class ProjectDeployment {
     }
   }
 
-  Future<Map<String, Object?>> _prepare(
-    String runId,
-    Map<String, Object?> destination,
-    String? selectedTarget,
-    Directory? stage, {
-    required bool preview,
-  }) async {
-    File runFile = store.runFile(runId);
-    _regularFileOrMissing(runFile.path);
-    if (!runFile.existsSync()) {
-      throw FormatException('Unknown build run: $runId');
+  /// The run [runId], or with none a run of the last good jars kept for
+  /// [targets] (every catalog target when null).
+  Map<String, Object?> _source(String? runId, List<String>? targets) {
+    if (runId != null) {
+      File runFile = store.runFile(runId);
+      _regularFileOrMissing(runFile.path);
+      if (!runFile.existsSync()) {
+        throw FormatException('Unknown build run: $runId');
+      }
+      return projectReadJson(runFile);
     }
-    Map<String, Object?> run = projectReadJson(runFile);
-    String directory = destination['path'] as String;
-    bool runtime = destination['kind'] != 'directory';
-    File manifest = File(p.join(directory, _manifestName));
-    _regularFileOrMissing(manifest.path);
-    String? originalManifest = manifest.existsSync()
-        ? manifest.readAsStringSync()
-        : null;
-    List<Map<String, Object?>> previous = _readManifest(manifest);
+    List<String> keys =
+        targets ??
+        <String>[
+          for (BuildProject project in store.projects())
+            for (ProjectTarget target in project.targets)
+              '${project.id}:${target.id}',
+        ];
+    List<Map<String, Object?>> jobs = <Map<String, Object?>>[];
+    for (String key in keys) {
+      List<String> parts = key.split(':');
+      if (parts.length != 2) {
+        throw FormatException('Expected project:target: $key');
+      }
+      Map<String, Object?>? record = store.retainedRecord(
+        projectIdentifier(parts.first),
+        projectIdentifier(parts.last),
+      );
+      if (record == null) continue;
+      jobs.add(<String, Object?>{
+        'key': key,
+        'status': 'succeeded',
+        'runId': record['runId'],
+        'artifacts': record['artifacts'],
+      });
+    }
+    if (jobs.isEmpty) {
+      throw StateError(
+        targets == null
+            ? 'No target has a successful build to deliver'
+            : 'No successful build is kept for ${keys.join(', ')}',
+      );
+    }
+    return <String, Object?>{'jobs': jobs};
+  }
+
+  /// The successful runtime artifacts of [run] that [destination] accepts,
+  /// each verified against the kept build output and carrying its `source`
+  /// path and owning `runId`, plus the incompatible ones as skipped.
+  Future<(List<Map<String, Object?>>, List<Map<String, Object?>>)> _select(
+    Map<String, Object?> run,
+    String? runId,
+    Map<String, Object?> destination,
+    List<String>? targets, {
+    required bool runtime,
+  }) async {
     List<Map<String, Object?>> selected = <Map<String, Object?>>[];
     List<Map<String, Object?>> skipped = <Map<String, Object?>>[];
     Set<String> projects = <String>{};
-    Set<String> filenames = <String>{};
     for (Object? rawJob in run['jobs'] as List<Object?>) {
       Map<String, Object?> job = projectObject(rawJob);
-      if (selectedTarget != null && selectedTarget != job['key']) continue;
+      if (targets != null && !targets.contains(job['key'])) continue;
       if (job['status'] != 'succeeded') continue;
       for (Object? raw in job['artifacts'] as List<Object?>? ?? <Object?>[]) {
         Map<String, Object?> artifact = projectObject(raw);
         if (artifact['role'] != 'runtime') continue;
-        if (!_matches(destination, artifact)) {
+        if (!projectArtifactMatches(destination, artifact)) {
           skipped.add(<String, Object?>{
             'target': job['key'],
             'file': artifact['file'],
@@ -426,40 +552,29 @@ class ProjectDeployment {
           continue;
         }
         String project = projectIdentifier(artifact['project']);
-        projectIdentifier(artifact['target']);
+        String target = projectIdentifier(artifact['target']);
         String source = _safePath(artifact['file'] as String);
         if (!p.isWithin(
-          p.normalize(p.absolute(store.runWork(runId).path)),
+          p.normalize(
+            p.absolute(store.artifactDirectory(project, target).path),
+          ),
           source,
         )) {
-          throw FileSystemException('Artifact leaves its build run', source);
+          throw FileSystemException(
+            'Artifact is outside the retained build outputs',
+            source,
+          );
         }
         _regularFileOrMissing(source);
         File file = File(source);
-        if (!file.existsSync()) {
-          throw StateError(
-            'Build artifacts for $runId were cleared after delivery; rebuild the target or turn on storage keep-downloads',
-          );
-        }
-        if (file.lengthSync() != artifact['size'] ||
+        if (!file.existsSync() ||
+            file.lengthSync() != artifact['size'] ||
             await projectFileHash(file) != _hash(artifact['sha256'])) {
-          throw StateError('Build artifact changed: $source');
-        }
-        String filename = p.basename(source);
-        if (destination['kind'] == 'dropins') {
-          filename =
-              previous
-                      .where(
-                        (Map<String, Object?> entry) =>
-                            entry['project'] == project,
-                      )
-                      .firstOrNull?['file']
-                  as String? ??
-              '$project.jar';
-        }
-        filename = _filename(filename);
-        if (!filenames.add(filename.toLowerCase())) {
-          throw StateError('Deployment filename collision: $filename');
+          throw StateError(
+            runId == null
+                ? 'A newer build of ${job['key']} replaced its kept jars; deliver again'
+                : 'A newer build of ${job['key']} replaced the artifacts of $runId; deploy the newer run',
+          );
         }
         if (runtime && !projects.add(project)) {
           throw StateError(
@@ -468,13 +583,118 @@ class ProjectDeployment {
         }
         selected.add(<String, Object?>{
           ...artifact,
-          'file': filename,
+          'file': p.basename(source),
           'source': source,
+          'runId': job['runId'] ?? runId,
         });
       }
     }
     if (selected.isEmpty) {
       throw StateError('No successful compatible runtime artifacts selected');
+    }
+    return (selected, skipped);
+  }
+
+  Future<Map<String, Object?>> _deployRemote(
+    String? runId,
+    Map<String, Object?> destination,
+    List<String>? targets,
+    bool preview,
+  ) async {
+    (List<Map<String, Object?>>, List<Map<String, Object?>>) chosen =
+        await _select(
+          _source(runId, targets),
+          runId,
+          destination,
+          targets,
+          runtime: true,
+        );
+    String server = destination['server'] as String;
+    String serverName = destination['serverName'] as String? ?? server;
+    String directory = '/${destination['directory'] ?? 'plugins'}';
+    Map<String, Object?> result = <String, Object?>{
+      'runId': runId,
+      'destination': destination['name'],
+      'kind': 'remote',
+      'preview': preview,
+      'server': serverName,
+      'directory': directory,
+      'actions': <Map<String, Object?>>[
+        for (Map<String, Object?> artifact in chosen.$1)
+          <String, Object?>{
+            'action': 'upload',
+            'file': artifact['file'],
+            'project': artifact['project'],
+            'target': artifact['target'],
+          },
+      ],
+      'skipped': chosen.$2,
+    };
+    if (preview) return result;
+    PterodactylUploadResult uploaded;
+    try {
+      uploaded = await _remote.upload(
+        connection: destination['connection'] as String,
+        server: server,
+        jars: <File>[
+          for (Map<String, Object?> artifact in chosen.$1)
+            File(artifact['source'] as String),
+        ],
+        directory: directory,
+        restart: destination['restart'] == true,
+      );
+    } catch (error) {
+      throw StateError(
+        'Upload to $serverName failed: ${projectRemoteFailure(error)}',
+      );
+    }
+    return <String, Object?>{
+      ...result,
+      'uploaded': uploaded.uploaded,
+      'replaced': uploaded.replaced,
+      'restarted': uploaded.restarted,
+    };
+  }
+
+  Future<Map<String, Object?>> _prepare(
+    String? runId,
+    Map<String, Object?> destination,
+    List<String>? targets,
+    Directory? stage, {
+    required bool preview,
+  }) async {
+    Map<String, Object?> run = _source(runId, targets);
+    String directory = destination['path'] as String;
+    bool runtime = destination['kind'] != 'directory';
+    File manifest = File(p.join(directory, _manifestName));
+    _regularFileOrMissing(manifest.path);
+    String? originalManifest = manifest.existsSync()
+        ? manifest.readAsStringSync()
+        : null;
+    List<Map<String, Object?>> previous = _readManifest(manifest);
+    (List<Map<String, Object?>>, List<Map<String, Object?>>) chosen =
+        await _select(run, runId, destination, targets, runtime: runtime);
+    List<Map<String, Object?>> skipped = chosen.$2;
+    List<Map<String, Object?>> selected = <Map<String, Object?>>[];
+    Set<String> filenames = <String>{};
+    for (Map<String, Object?> artifact in chosen.$1) {
+      String filename = artifact['file'] as String;
+      if (destination['kind'] == 'dropins') {
+        filename =
+            previous
+                    .where(
+                      (Map<String, Object?> entry) =>
+                          entry['project'] == artifact['project'],
+                    )
+                    .firstOrNull?['file']
+                as String? ??
+            '${artifact['project']}.jar';
+      }
+      filename = _filename(filename);
+      if (!filenames.add(filename.toLowerCase())) {
+        throw StateError('Deployment filename collision: $filename');
+      }
+      selected.add(<String, Object?>{...artifact, 'file': filename});
     }
     Map<String, Map<String, Object?>> owned = <String, Map<String, Object?>>{
       for (Map<String, Object?> entry in previous)
@@ -495,8 +715,15 @@ class ProjectDeployment {
               replacing.contains(_identity(entry, runtime)),
         )
         .toList();
+    // Build output folders are overwritten even when a jar was edited by
+    // hand; a server instance keeps the guard.
+    bool overwrite =
+        destination['kind'] == 'directory' || destination['kind'] == 'dropins';
+    Set<String> edited = <String>{};
     for (Map<String, Object?> entry in affected) {
-      await _verifyOwned(directory, entry);
+      if (await _editedOwned(directory, entry, allow: overwrite)) {
+        edited.add((entry['file'] as String).toLowerCase());
+      }
     }
     for (Map<String, Object?> artifact in selected) {
       String filename = artifact['file'] as String;
@@ -526,6 +753,8 @@ class ProjectDeployment {
               ? 'replace'
               : 'install',
           'file': entry['file'],
+          if (edited.contains((entry['file'] as String).toLowerCase()))
+            'edited': true,
           'project': entry['project'],
           'target': entry['target'],
           'sha256': entry['sha256'],
@@ -552,7 +781,7 @@ class ProjectDeployment {
             'target',
           ])
             key: artifact[key],
-          'runId': runId,
+          'runId': artifact['runId'],
         });
       }
       File pending = File(p.join(stage!.path, 'manifest.json'));
@@ -568,7 +797,7 @@ class ProjectDeployment {
         throw StateError('Destination changed while artifacts were staged');
       }
       for (Map<String, Object?> entry in affected) {
-        await _verifyOwned(directory, entry);
+        await _editedOwned(directory, entry, allow: overwrite);
       }
       _regularFileOrMissing(manifest.path);
       if ((manifest.existsSync() ? manifest.readAsStringSync() : null) !=
@@ -587,6 +816,14 @@ class ProjectDeployment {
         }
       }
       _commit(manifest, pending, prepared, affected, stage);
+      for (Map<String, Object?> artifact in selected) {
+        File placed = File(p.join(directory, artifact['file'] as String));
+        if (!placed.existsSync() || placed.lengthSync() != artifact['size']) {
+          throw StateError(
+            'Delivered jar is missing afterwards: ${placed.path}',
+          );
+        }
+      }
     }
     return <String, Object?>{
       'runId': runId,
@@ -619,16 +856,23 @@ class ProjectDeployment {
     return entries;
   }
 
-  Future<void> _verifyOwned(
+  /// Whether a managed jar was changed by something else since its delivery.
+  /// Unless [allow]ed, such a jar stops the delivery.
+  Future<bool> _editedOwned(
     String directory,
-    Map<String, Object?> entry,
-  ) async {
+    Map<String, Object?> entry, {
+    required bool allow,
+  }) async {
     String path = p.join(directory, entry['file'] as String);
     _regularFileOrMissing(path);
     File file = File(path);
-    if (file.existsSync() && await projectFileHash(file) != entry['sha256']) {
+    if (!file.existsSync() || await projectFileHash(file) == entry['sha256']) {
+      return false;
+    }
+    if (!allow) {
       throw StateError('Managed artifact changed outside Multiplexor: $path');
     }
+    return true;
   }
 
   void _commit(
@@ -750,43 +994,6 @@ class ProjectDeployment {
         type != FileSystemEntityType.notFound) {
       throw FileSystemException('Expected a regular deployment file', path);
     }
-  }
-
-  static List<int> _version(String value) {
-    if (!RegExp(r'^\d+(?:\.\d+)*$').hasMatch(value)) {
-      throw FormatException('Expected an exact Minecraft version: $value');
-    }
-    return value.split('.').map(int.parse).toList();
-  }
-
-  static int _compareVersion(String left, String right) {
-    List<int> a = _version(left);
-    List<int> b = _version(right);
-    int length = a.length > b.length ? a.length : b.length;
-    for (int index = 0; index < length; index++) {
-      int comparison = (index < a.length ? a[index] : 0).compareTo(
-        index < b.length ? b[index] : 0,
-      );
-      if (comparison != 0) return comparison;
-    }
-    return 0;
-  }
-
-  static bool _compatible(String minecraft, List<String> supported) {
-    _version(minecraft);
-    if (supported.isEmpty) return true;
-    for (String candidate in supported) {
-      List<String> range = candidate.split('-');
-      if (range.length == 1 && _compareVersion(minecraft, candidate) == 0) {
-        return true;
-      }
-      if (range.length == 2 &&
-          _compareVersion(minecraft, range.first) >= 0 &&
-          _compareVersion(minecraft, range.last) <= 0) {
-        return true;
-      }
-    }
-    return false;
   }
 }
 

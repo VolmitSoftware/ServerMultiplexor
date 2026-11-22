@@ -185,6 +185,7 @@ const Set<String> _internal = <String>{
   'gameplay sessions-host',
   'runtime host',
   'runtime restart-worker',
+  'runtime resume-restart',
   'plugins watch-daemon',
   'mods watch-daemon',
   'projects worker',
@@ -239,6 +240,7 @@ const Set<String> _booleanOptions = <String>{
   'dropins',
   'remove',
   'changed',
+  'restart',
 };
 
 const Map<String, List<String>> _positionalOptions = <String, List<String>>{
@@ -286,6 +288,7 @@ const Map<String, int> _maximumPositionals = <String, int>{
   'projects status': 1,
   'projects logs': 1,
   'projects cancel': 1,
+  'projects kill': 1,
   'projects retry': 1,
   'projects deploy': 1,
   'projects destination': 1,
@@ -422,8 +425,8 @@ const Map<String, int> _minimumPositionals = <String, int>{
   'projects scan': 1,
   'projects logs': 1,
   'projects cancel': 1,
+  'projects kill': 1,
   'projects retry': 1,
-  'projects deploy': 1,
   'projects destination': 1,
   'gameplay sessions validate': 1,
   'gameplay sessions start': 1,

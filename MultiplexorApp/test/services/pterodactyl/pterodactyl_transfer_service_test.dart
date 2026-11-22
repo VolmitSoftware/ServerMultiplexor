@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_transfer_files.dart';
@@ -254,7 +255,6 @@ void main() {
         source: sourceManifest,
         targetRootPath: target.path,
         changes: mirror,
-        mode: PterodactylTransferMode.mirror,
         operationId: 'empty-directories',
       );
       expect(
@@ -386,7 +386,6 @@ void main() {
           target: targetManifest,
           mode: PterodactylTransferMode.update,
         ),
-        mode: PterodactylTransferMode.update,
         operationId: 'test',
         replaceDestinationLinks: true,
       );
@@ -563,6 +562,7 @@ void main() {
       Duration remoteReadyTimeout = const Duration(milliseconds: 10),
       List<Duration>? observedDelays,
       Future<void> Function(Directory directory)? temporaryDirectoryDeleter,
+      Stream<Object?> Function()? interruptSignals,
     }) => PterodactylTransferService.withGateways(
       metadataDirectoryPath: p.join(temporary.path, '.multiplexor'),
       remoteGateway: remote,
@@ -573,6 +573,7 @@ void main() {
         observedDelays?.add(duration);
       },
       temporaryDirectoryDeleter: temporaryDirectoryDeleter,
+      interruptSignals: interruptSignals ?? () => const Stream<Object?>.empty(),
     );
 
     setUp(() {
@@ -1035,35 +1036,38 @@ void main() {
       expect(remote.startCount, 0);
     });
 
-    test('no-op approval cannot authorize a newly missing Remote file', () async {
-      final PterodactylLocalInstance instance = local.seed('local');
-      _write(instance.path, 'server.properties', 'same');
-      _write(remote.folder.path, 'server.properties', 'same');
-      final PterodactylTransferPlan plan = await service.planPush(
-        localInstanceName: 'local',
-        profileId: 'panel',
-        serverIdentifier: 'abc123',
-      );
-      expect(plan.isNoop, isTrue);
-      File(p.join(remote.folder.path, 'server.properties')).deleteSync();
-
-      await expectLater(
-        service.push(
+    test(
+      'no-op approval cannot authorize a newly missing Remote file',
+      () async {
+        final PterodactylLocalInstance instance = local.seed('local');
+        _write(instance.path, 'server.properties', 'same');
+        _write(remote.folder.path, 'server.properties', 'same');
+        final PterodactylTransferPlan plan = await service.planPush(
           localInstanceName: 'local',
           profileId: 'panel',
           serverIdentifier: 'abc123',
-          expectedPlanToken: plan.confirmationToken,
-        ),
-        throwsStateError,
-      );
+        );
+        expect(plan.isNoop, isTrue);
+        File(p.join(remote.folder.path, 'server.properties')).deleteSync();
 
-      expect(remote.applyCount, 0);
-      expect(remote.stopCount, 0);
-      expect(
-        File(p.join(remote.folder.path, 'server.properties')).existsSync(),
-        isFalse,
-      );
-    });
+        await expectLater(
+          service.push(
+            localInstanceName: 'local',
+            profileId: 'panel',
+            serverIdentifier: 'abc123',
+            expectedPlanToken: plan.confirmationToken,
+          ),
+          throwsStateError,
+        );
+
+        expect(remote.applyCount, 0);
+        expect(remote.stopCount, 0);
+        expect(
+          File(p.join(remote.folder.path, 'server.properties')).existsSync(),
+          isFalse,
+        );
+      },
+    );
 
     test('update push applies an empty-directory-only delta', () async {
       final PterodactylLocalInstance instance = local.seed('local');
@@ -1982,6 +1986,668 @@ void main() {
         'new',
       );
     });
+
+    Future<PterodactylTransferResult> pushLocal(
+      PterodactylTransferService transfers, {
+      String serverIdentifier = 'abc123',
+    }) async {
+      final PterodactylTransferPlan plan = await transfers.planPush(
+        localInstanceName: 'local',
+        profileId: 'panel',
+        serverIdentifier: serverIdentifier,
+      );
+      return transfers.push(
+        localInstanceName: 'local',
+        profileId: 'panel',
+        serverIdentifier: serverIdentifier,
+        expectedPlanToken: plan.confirmationToken,
+      );
+    }
+
+    String remoteText(String relative) => File(
+      p.joinAll(<String>[remote.folder.path, ...p.posix.split(relative)]),
+    ).readAsStringSync();
+
+    test('server selectors may contain any printable name', () async {
+      final PterodactylLocalInstance instance = local.seed('local');
+      _write(instance.path, 'server.properties', 'new');
+      _write(remote.folder.path, 'server.properties', 'old');
+
+      final PterodactylTransferPlan plan = await service.planPush(
+        localInstanceName: 'local',
+        profileId: 'panel',
+        serverIdentifier: 'Survival / Main',
+      );
+
+      expect(plan.serverIdentifier, 'abc123');
+      await expectLater(
+        service.planPush(
+          localInstanceName: 'local',
+          profileId: 'panel',
+          serverIdentifier: 'bad\nname',
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('update push deletes the older jar a new jar replaces', () async {
+      final PterodactylLocalInstance instance = local.seed('local');
+      _write(instance.path, 'plugins/Foo-1.1.jar', 'new jar');
+      _write(remote.folder.path, 'plugins/Foo-1.0.jar', 'old jar');
+      _write(remote.folder.path, 'plugins/Other-1.0.jar', 'other');
+
+      final PterodactylTransferPlan plan = await service.planPush(
+        localInstanceName: 'local',
+        profileId: 'panel',
+        serverIdentifier: 'abc123',
+      );
+      expect(plan.deleteCount, 1);
+      expect(
+        plan.warnings,
+        contains(allOf(contains('plugins/Foo-1.0.jar'), contains('Foo-1.1'))),
+      );
+      await service.push(
+        localInstanceName: 'local',
+        profileId: 'panel',
+        serverIdentifier: 'abc123',
+        expectedPlanToken: plan.confirmationToken,
+      );
+
+      expect(remote.appliedDeletes, <String>['plugins/Foo-1.0.jar']);
+      expect(
+        File(p.join(remote.folder.path, 'plugins/Foo-1.0.jar')).existsSync(),
+        isFalse,
+      );
+      expect(remoteText('plugins/Foo-1.1.jar'), 'new jar');
+      expect(remoteText('plugins/Other-1.0.jar'), 'other');
+    });
+
+    test('a push that fails before upload removes its unused backup', () async {
+      StorageSettings(
+        p.join(temporary.path, '.multiplexor'),
+      ).saveKeepDownloads(true);
+      final PterodactylLocalInstance instance = local.seed('local');
+      _write(instance.path, 'server.properties', 'new');
+      _write(remote.folder.path, 'server.properties', 'old');
+      remote.onSnapshot = (int count) async {
+        if (count == 3) _write(instance.path, 'server.properties', 'newer');
+      };
+
+      await expectLater(pushLocal(service), throwsStateError);
+
+      expect(remote.applyCount, 0);
+      expect(_backupRoots(temporary.path), isEmpty);
+    });
+
+    test('a push that fails after upload names the kept backup', () async {
+      final PterodactylLocalInstance instance = local.seed('local');
+      _write(instance.path, 'server.properties', 'new');
+      _write(remote.folder.path, 'server.properties', 'old');
+      remote.failApplyAfterMutation = true;
+
+      final Object failure = await pushLocal(service).then<Object>(
+        (_) => fail('push succeeded'),
+        onError: (Object error) => error,
+      );
+
+      final Directory backup = _backupRoots(temporary.path).single;
+      expect('$failure', contains(p.basename(backup.path)));
+      expect('$failure', contains('restore point'));
+      expect('$failure', contains('simulated synchronous upload failure'));
+    });
+
+    group('interrupted pushes', () {
+      late StreamController<Object?> interrupts;
+      late PterodactylTransferService transfers;
+
+      setUp(() {
+        interrupts = StreamController<Object?>.broadcast();
+        transfers = createService(interruptSignals: () => interrupts.stream);
+      });
+
+      tearDown(() => interrupts.close());
+
+      String backupsPath() => p.join(
+        temporary.path,
+        '.multiplexor',
+        'pterodactyl-transfers',
+        'backups',
+      );
+
+      void copyTree(String from, String to) {
+        for (final FileSystemEntity entity in Directory(
+          from,
+        ).listSync(recursive: true)) {
+          final String target = p.join(to, p.relative(entity.path, from: from));
+          if (entity is Directory) {
+            Directory(target).createSync(recursive: true);
+          } else if (entity is File) {
+            File(target).parent.createSync(recursive: true);
+            entity.copySync(target);
+          }
+        }
+      }
+
+      // Captures the backup and manifest as they stand while files upload,
+      // then lets the push finish. Restoring that capture afterwards leaves
+      // the same evidence a killed process would.
+      Future<void> freezeDuringUpload(
+        Future<PterodactylTransferResult> Function() start,
+      ) async {
+        remote.applyGate = Completer<void>();
+        final Future<PterodactylTransferResult> push = start();
+        await _waitForApply(remote, push);
+        final Directory frozen = Directory(
+          p.join(temporary.path, 'frozen-backups'),
+        );
+        copyTree(backupsPath(), frozen.path);
+        remote.applyGate!.complete();
+        remote.applyGate = null;
+        await push;
+        Directory(backupsPath()).deleteSync(recursive: true);
+        copyTree(frozen.path, backupsPath());
+        frozen.deleteSync(recursive: true);
+      }
+
+      Future<void> crashDuringUpload() async {
+        final PterodactylLocalInstance instance = local.seed('local');
+        _write(instance.path, 'server.properties', 'new');
+        _write(instance.path, 'plugins/Fresh.jar', 'fresh');
+        _write(remote.folder.path, 'server.properties', 'old');
+        remote.currentState = PterodactylTransferRemoteState.running;
+        await freezeDuringUpload(() => pushLocal(transfers));
+        _write(remote.folder.path, 'server.properties', 'ne');
+        File(p.join(remote.folder.path, 'plugins/Fresh.jar')).deleteSync();
+        remote.currentState = PterodactylTransferRemoteState.offline;
+        remote.startCount = 0;
+      }
+
+      test(
+        'Ctrl+C during upload restores the Remote from its backup',
+        () async {
+          final PterodactylLocalInstance instance = local.seed('local');
+          _write(instance.path, 'server.properties', 'new');
+          _write(remote.folder.path, 'server.properties', 'old');
+          remote.currentState = PterodactylTransferRemoteState.running;
+          remote.applyGate = Completer<void>();
+          final Future<PterodactylTransferResult> push = pushLocal(transfers);
+          await _waitForApply(remote, push);
+
+          interrupts.add(ProcessSignal.sigint);
+          await Future<void>.delayed(Duration.zero);
+          remote.failApplyAfterMutation = true;
+          remote.applyGate!.complete();
+          final Object failure = await push.then<Object>(
+            (_) => fail('push succeeded'),
+            onError: (Object error) => error,
+          );
+
+          expect('$failure', contains('interrupted'));
+          expect('$failure', contains('restored from backup'));
+          expect(remoteText('server.properties'), 'old');
+          expect(_latestRecoveryStatus(temporary.path), 'rolled_back');
+          expect(remote.startCount, 1);
+          expect(remote.currentState, PterodactylTransferRemoteState.running);
+        },
+      );
+
+      test('Ctrl+C after the upload finished completes the push', () async {
+        final PterodactylLocalInstance instance = local.seed('local');
+        _write(instance.path, 'server.properties', 'new');
+        _write(remote.folder.path, 'server.properties', 'old');
+        remote.applyGate = Completer<void>();
+        final Future<PterodactylTransferResult> push = pushLocal(transfers);
+        await _waitForApply(remote, push);
+
+        interrupts.add(ProcessSignal.sigint);
+        await Future<void>.delayed(Duration.zero);
+        remote.applyGate!.complete();
+        await push;
+
+        expect(remoteText('server.properties'), 'new');
+        expect(remote.restoreCount, 0);
+      });
+
+      test('Ctrl+C before upload stops without touching the Remote', () async {
+        final PterodactylLocalInstance instance = local.seed('local');
+        _write(instance.path, 'server.properties', 'new');
+        _write(remote.folder.path, 'server.properties', 'old');
+        remote.currentState = PterodactylTransferRemoteState.running;
+        remote.onStop = () => interrupts.add(ProcessSignal.sigint);
+
+        final Object failure = await pushLocal(transfers).then<Object>(
+          (_) => fail('push succeeded'),
+          onError: (Object error) => error,
+        );
+
+        expect('$failure', contains('interrupted'));
+        expect(remote.applyCount, 0);
+        expect(remote.startCount, 1);
+        expect(_backupRoots(temporary.path), isEmpty);
+      });
+
+      test('an unfinished upload blocks Push and Pull until handled', () async {
+        await crashDuringUpload();
+
+        final PterodactylIncompleteTransfer? unfinished = await transfers
+            .findIncompleteTransfer(
+              profileId: 'panel',
+              serverIdentifier: 'abc123',
+            );
+        expect(unfinished, isNotNull);
+        expect(unfinished!.canResume, isTrue);
+        expect(unfinished.localInstanceName, 'local');
+        expect(unfinished.remoteWasRunning, isTrue);
+        expect(
+          unfinished.backupName,
+          p.basename(_backupRoots(temporary.path).single.path),
+        );
+        await expectLater(
+          pushLocal(transfers),
+          throwsA(isA<PterodactylIncompleteTransferException>()),
+        );
+        await expectLater(
+          transfers.planPull(
+            profileId: 'panel',
+            serverIdentifier: 'abc123',
+            localInstanceName: 'copy',
+          ),
+          throwsA(isA<PterodactylIncompleteTransferException>()),
+        );
+      });
+
+      test('an unfinished upload can be restored from its backup', () async {
+        await crashDuringUpload();
+        final PterodactylIncompleteTransfer unfinished = (await transfers
+            .findIncompleteTransfer(
+              profileId: 'panel',
+              serverIdentifier: 'abc123',
+            ))!;
+        // An earlier crash between metadata renames must not block recovery.
+        File(
+          '${unfinished.recoveryManifestPath}.previous',
+        ).writeAsStringSync('{}');
+
+        final PterodactylTransferRestoreResult restored = await transfers
+            .restoreIncompleteTransfer(unfinished);
+
+        expect(remoteText('server.properties'), 'old');
+        expect(restored.remoteRestarted, isTrue);
+        expect(remote.currentState, PterodactylTransferRemoteState.running);
+        expect(
+          await transfers.findIncompleteTransfer(
+            profileId: 'panel',
+            serverIdentifier: 'abc123',
+          ),
+          isNull,
+        );
+      });
+
+      test('an unfinished upload can be resumed', () async {
+        await crashDuringUpload();
+        final PterodactylIncompleteTransfer unfinished = (await transfers
+            .findIncompleteTransfer(
+              profileId: 'panel',
+              serverIdentifier: 'abc123',
+            ))!;
+
+        final PterodactylTransferResult result = await transfers
+            .resumeIncompleteTransfer(unfinished);
+
+        expect(remoteText('server.properties'), 'new');
+        expect(remoteText('plugins/Fresh.jar'), 'fresh');
+        expect(result.remoteRestarted, isTrue);
+        expect(
+          await transfers.findIncompleteTransfer(
+            profileId: 'panel',
+            serverIdentifier: 'abc123',
+          ),
+          isNull,
+        );
+      });
+
+      test('resume refuses Local files changed since the upload', () async {
+        await crashDuringUpload();
+        final PterodactylIncompleteTransfer unfinished = (await transfers
+            .findIncompleteTransfer(
+              profileId: 'panel',
+              serverIdentifier: 'abc123',
+            ))!;
+        _write(
+          local.instances['plugin:local']!.path,
+          'server.properties',
+          'edited later',
+        );
+
+        await expectLater(
+          transfers.resumeIncompleteTransfer(unfinished),
+          throwsStateError,
+        );
+        expect(remoteText('server.properties'), 'ne');
+      });
+
+      test('a backup whose upload never started is removed quietly', () async {
+        final PterodactylLocalInstance instance = local.seed('local');
+        _write(instance.path, 'server.properties', 'new');
+        _write(remote.folder.path, 'server.properties', 'old');
+        final Directory frozen = Directory(p.join(temporary.path, 'frozen'));
+        remote.onSnapshot = (int count) async {
+          if (count == 4) copyTree(backupsPath(), frozen.path);
+        };
+        await pushLocal(transfers);
+        remote.onSnapshot = null;
+        copyTree(frozen.path, backupsPath());
+        expect(_backupRoots(temporary.path), hasLength(1));
+
+        expect(
+          await transfers.findIncompleteTransfer(
+            profileId: 'panel',
+            serverIdentifier: 'abc123',
+          ),
+          isNull,
+        );
+        expect(_backupRoots(temporary.path), isEmpty);
+      });
+
+      // Strips the Local context, like records written before resume.
+      void downgradeToLegacy(File manifest, {String? status}) {
+        const Set<String> localContext = <String>{
+          'local_instance_name',
+          'local_consumer',
+          'local_instance_path',
+          'mode',
+          'source_fingerprint',
+          'remote_was_running',
+          'planned_changes',
+          'relink',
+          'start_if_stopped',
+        };
+        final Map<String, Object?> legacy = _json(manifest.path)
+          ..removeWhere((String key, Object? _) => localContext.contains(key))
+          ..['schema_version'] = 1;
+        if (status != null) legacy['status'] = status;
+        manifest.writeAsStringSync(jsonEncode(legacy));
+      }
+
+      Future<PterodactylIncompleteTransfer> unfinishedPush() async =>
+          (await transfers.findIncompleteTransfer(
+            profileId: 'panel',
+            serverIdentifier: 'abc123',
+          ))!;
+
+      test(
+        'resume skips a replaced jar the crashed push already deleted',
+        () async {
+          final PterodactylLocalInstance instance = local.seed('local');
+          _write(instance.path, 'plugins/Foo-1.1.jar', 'new jar');
+          _write(remote.folder.path, 'plugins/Foo-1.0.jar', 'old jar');
+          // The process died after the old jar was deleted but before the
+          // record said so.
+          await freezeDuringUpload(() => pushLocal(transfers));
+
+          await transfers.resumeIncompleteTransfer(await unfinishedPush());
+
+          expect(remoteText('plugins/Foo-1.1.jar'), 'new jar');
+          expect(
+            File(
+              p.join(remote.folder.path, 'plugins/Foo-1.0.jar'),
+            ).existsSync(),
+            isFalse,
+          );
+          expect(
+            await transfers.findIncompleteTransfer(
+              profileId: 'panel',
+              serverIdentifier: 'abc123',
+            ),
+            isNull,
+          );
+        },
+      );
+
+      test('a stale restore never repeats one already handled', () async {
+        StorageSettings(
+          p.join(temporary.path, '.multiplexor'),
+        ).saveKeepDownloads(true);
+        await crashDuringUpload();
+        final PterodactylIncompleteTransfer unfinished = await unfinishedPush();
+        await transfers.restoreIncompleteTransfer(unfinished);
+        final int restores = remote.restoreCount;
+        _write(remote.folder.path, 'server.properties', 'edited since');
+
+        await expectLater(
+          transfers.restoreIncompleteTransfer(unfinished),
+          throwsA(
+            isA<StateError>().having(
+              (StateError error) => error.message,
+              'message',
+              contains('already handled'),
+            ),
+          ),
+        );
+        expect(remote.restoreCount, restores);
+        expect(remoteText('server.properties'), 'edited since');
+      });
+
+      test('a stale resume never repeats one already finished', () async {
+        StorageSettings(
+          p.join(temporary.path, '.multiplexor'),
+        ).saveKeepDownloads(true);
+        await crashDuringUpload();
+        final PterodactylIncompleteTransfer unfinished = await unfinishedPush();
+        await transfers.resumeIncompleteTransfer(unfinished);
+        final int applies = remote.applyCount;
+
+        await expectLater(
+          transfers.resumeIncompleteTransfer(unfinished),
+          throwsA(
+            isA<StateError>().having(
+              (StateError error) => error.message,
+              'message',
+              contains('already handled'),
+            ),
+          ),
+        );
+        expect(remote.applyCount, applies);
+      });
+
+      test('resume keeps the relink and start choices of the push', () async {
+        final PterodactylLocalInstance instance = local.seed('local');
+        _write(instance.path, 'server.properties', 'new');
+        _write(remote.folder.path, 'server.properties', 'old');
+        await freezeDuringUpload(() async {
+          final PterodactylTransferPlan plan = await transfers.planPush(
+            localInstanceName: 'local',
+            profileId: 'panel',
+            serverIdentifier: 'abc123',
+          );
+          return transfers.push(
+            localInstanceName: 'local',
+            profileId: 'panel',
+            serverIdentifier: 'abc123',
+            expectedPlanToken: plan.confirmationToken,
+            relink: true,
+            startIfStopped: true,
+          );
+        });
+        // Back to the state at the crash: unlinked and stopped.
+        File(
+          p.join(instance.path, PterodactylTransferLinkStore.fileName),
+        ).deleteSync();
+        remote.currentState = PterodactylTransferRemoteState.offline;
+        remote.startCount = 0;
+
+        final PterodactylTransferResult result = await transfers
+            .resumeIncompleteTransfer(await unfinishedPush());
+
+        expect(result.linkPersisted, isTrue);
+        expect(result.remoteRestarted, isTrue);
+        expect(remote.startCount, 1);
+      });
+
+      group('discarding a record', () {
+        test('keeps Remote files and unblocks Push', () async {
+          await crashDuringUpload();
+          final PterodactylIncompleteTransfer unfinished =
+              await unfinishedPush();
+
+          await transfers.discardIncompleteTransfer(unfinished);
+
+          expect(remoteText('server.properties'), 'ne');
+          expect(remote.restoreCount, 0);
+          expect(_backupRoots(temporary.path), isEmpty);
+          expect(
+            await transfers.findIncompleteTransfer(
+              profileId: 'panel',
+              serverIdentifier: 'abc123',
+            ),
+            isNull,
+          );
+          await pushLocal(transfers);
+          expect(remoteText('server.properties'), 'new');
+        });
+
+        test('marks a kept backup discarded', () async {
+          StorageSettings(
+            p.join(temporary.path, '.multiplexor'),
+          ).saveKeepDownloads(true);
+          await crashDuringUpload();
+
+          await transfers.discardIncompleteTransfer(await unfinishedPush());
+
+          expect(_latestRecoveryStatus(temporary.path), 'discarded');
+          expect(
+            await transfers.findIncompleteTransfer(
+              profileId: 'panel',
+              serverIdentifier: 'abc123',
+            ),
+            isNull,
+          );
+        });
+
+        test('retires a legacy record without rewriting it', () async {
+          StorageSettings(
+            p.join(temporary.path, '.multiplexor'),
+          ).saveKeepDownloads(true);
+          await crashDuringUpload();
+          final File manifest = File(
+            (await unfinishedPush()).recoveryManifestPath,
+          );
+          downgradeToLegacy(manifest, status: 'rollback_failed');
+          final PterodactylIncompleteTransfer unfinished =
+              await unfinishedPush();
+          expect(unfinished.canResume, isFalse);
+
+          await transfers.discardIncompleteTransfer(unfinished);
+
+          expect(manifest.existsSync(), isFalse);
+          expect(
+            Directory(unfinished.backupPath).existsSync(),
+            isTrue,
+            reason: 'kept downloads keep the backup files',
+          );
+          expect(
+            await transfers.findIncompleteTransfer(
+              profileId: 'panel',
+              serverIdentifier: 'abc123',
+            ),
+            isNull,
+          );
+        });
+
+        test('refuses a record another process already handled', () async {
+          StorageSettings(
+            p.join(temporary.path, '.multiplexor'),
+          ).saveKeepDownloads(true);
+          await crashDuringUpload();
+          final PterodactylIncompleteTransfer unfinished =
+              await unfinishedPush();
+          await transfers.restoreIncompleteTransfer(unfinished);
+
+          await expectLater(
+            transfers.discardIncompleteTransfer(unfinished),
+            throwsA(
+              isA<StateError>().having(
+                (StateError error) => error.message,
+                'message',
+                contains('already handled'),
+              ),
+            ),
+          );
+          expect(_latestRecoveryStatus(temporary.path), 'restored');
+        });
+      });
+
+      test('a restored legacy record is retired, not rewritten', () async {
+        StorageSettings(
+          p.join(temporary.path, '.multiplexor'),
+        ).saveKeepDownloads(true);
+        await crashDuringUpload();
+        final File manifest = File(
+          (await unfinishedPush()).recoveryManifestPath,
+        );
+        downgradeToLegacy(manifest);
+
+        await transfers.restoreIncompleteTransfer(await unfinishedPush());
+
+        expect(remoteText('server.properties'), 'old');
+        expect(manifest.existsSync(), isFalse);
+      });
+    });
+
+    test('temp folders of a process that exited are removed', () async {
+      final String tmp = p.join(
+        temporary.path,
+        '.multiplexor',
+        'pterodactyl-transfers',
+        'tmp',
+      );
+      final Directory stale = Directory(p.join(tmp, 'session-1-dead'))
+        ..createSync(recursive: true);
+      _write(stale.path, 'snapshot-x/world/level.dat', 'leftover');
+      File(p.join(tmp, 'session-1-dead.lock')).writeAsStringSync('');
+      final Directory live = Directory(p.join(tmp, 'session-2-live'))
+        ..createSync(recursive: true);
+      final File liveLock = File(p.join(tmp, 'session-2-live.lock'))
+        ..writeAsStringSync('');
+      final Uri? packageConfig = await Isolate.packageConfig;
+      final File holder = File(p.join(temporary.path, 'hold.dart'))
+        ..writeAsStringSync('''
+import 'dart:io';
+
+Future<void> main(List<String> arguments) async {
+  final RandomAccessFile handle = File(arguments.single).openSync(
+    mode: FileMode.append,
+  );
+  handle.lockSync(FileLock.exclusive);
+  print('locked');
+  await stdin.first;
+}
+''');
+      final Process owner =
+          await Process.start(Platform.resolvedExecutable, <String>[
+            '--packages=${File.fromUri(packageConfig!).path}',
+            holder.path,
+            liveLock.path,
+          ]);
+      addTearDown(owner.kill);
+      await owner.stdout
+          .transform(utf8.decoder)
+          .firstWhere((String line) => line.contains('locked'));
+      final PterodactylLocalInstance instance = local.seed('local');
+      _write(instance.path, 'server.properties', 'new');
+
+      await service.planPush(
+        localInstanceName: 'local',
+        profileId: 'panel',
+        serverIdentifier: 'abc123',
+      );
+
+      expect(stale.existsSync(), isFalse);
+      expect(File(p.join(tmp, 'session-1-dead.lock')).existsSync(), isFalse);
+      expect(live.existsSync(), isTrue);
+      owner.stdin.writeln('done');
+      await owner.exitCode;
+    }, skip: Platform.isWindows);
   });
 }
 
@@ -2153,6 +2819,7 @@ final class _FakeRemoteGateway implements PterodactylTransferRemoteGateway {
   Completer<void>? applyGate;
   final Completer<void> applyStarted = Completer<void>();
   bool failApplyAfterMutation = false;
+  final List<String> appliedDeletes = <String>[];
   bool corruptAfterApply = false;
   bool failRollbackVerification = false;
 
@@ -2234,9 +2901,11 @@ final class _FakeBackendSession implements PterodactylTransferBackendSession {
   Future<void> applyFrom({
     required String sourcePath,
     required PterodactylTransferMode mode,
+    List<String> deletePaths = const <String>[],
   }) async {
     _requireOpen();
     remote.applyCount++;
+    remote.appliedDeletes.addAll(deletePaths);
     if (!remote.applyStarted.isCompleted) remote.applyStarted.complete();
     final Completer<void>? gate = remote.applyGate;
     if (gate != null) await gate.future;
@@ -2246,6 +2915,11 @@ final class _FakeBackendSession implements PterodactylTransferBackendSession {
       mode: mode,
       excludeTarget: _fakeTransferExcluded,
     );
+    for (final String deleted in deletePaths) {
+      File(
+        p.joinAll(<String>[remote.folder.path, ...p.posix.split(deleted)]),
+      ).deleteSync();
+    }
     if (remote.corruptAfterApply) {
       _write(remote.folder.path, 'server.properties', 'corrupt');
     }
@@ -2294,11 +2968,18 @@ Future<void> _copyManifest({
     exclude: excludeTarget,
     allowSymlinks: false,
   );
+  // Like rclone copy, an update never deletes; deletePaths do that.
   await engine.apply(
     source: source,
     targetRootPath: targetPath,
-    changes: engine.diff(source: source, target: target, mode: mode),
-    mode: mode,
+    changes: engine
+        .diff(source: source, target: target, mode: mode)
+        .where(
+          (PterodactylTransferChange change) =>
+              mode == PterodactylTransferMode.mirror ||
+              change.kind != PterodactylTransferChangeKind.delete,
+        )
+        .toList(growable: false),
     operationId: 'fake-${DateTime.now().microsecondsSinceEpoch}',
   );
 }

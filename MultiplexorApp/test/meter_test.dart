@@ -329,4 +329,12 @@ void main() {
       });
     }
   });
+
+  test('a NaN fraction renders as no reading instead of throwing', () {
+    final MonitorTheme theme = MonitorTheme.plain();
+    expect(
+      renderMeter(fraction: double.nan, cells: 4, theme: theme),
+      renderMeter(fraction: null, cells: 4, theme: theme),
+    );
+  });
 }

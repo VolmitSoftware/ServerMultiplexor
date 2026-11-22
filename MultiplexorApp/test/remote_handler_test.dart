@@ -22,6 +22,44 @@ void main() {
     );
   });
 
+  test('upload output names the server, folder, and replaced jars', () {
+    expect(
+      remoteUploadLines(
+        PterodactylUploadResult(
+          serverIdentifier: 'abc12345',
+          serverName: 'Survival',
+          directory: '/plugins',
+          uploaded: const <String>['Iris-4.0.jar'],
+          replaced: const <String>['Iris-3.9.jar'],
+          restarted: true,
+        ),
+      ),
+      <String>[
+        '[OK] Uploaded Iris-4.0.jar to /plugins on Survival (abc12345)',
+        'replaced:    Iris-3.9.jar',
+        'restarted:   Survival',
+      ],
+    );
+  });
+
+  test('no-connection guidance shows the connect command and key page', () {
+    expect(
+      remoteNotConnectedMessage,
+      allOf(
+        contains('./start.sh remote connect --url https://your.panel'),
+        contains('Account > API Credentials'),
+        isNot(contains('Bad state')),
+      ),
+    );
+    expect(
+      remoteClientKeyGuidance('https://panel.example.com'),
+      allOf(
+        contains('https://panel.example.com/account/api'),
+        contains('ptla_'),
+      ),
+    );
+  });
+
   group('remote creation catalog output', () {
     test('exposes exact image and environment choices for headless create', () {
       final List<String> lines = pterodactylCreationCatalogLines(

@@ -48,20 +48,20 @@ void main() {
       javaInspector: (String _) async => 25,
       processExecutor: (String executable, List<String> args) async {
         if (executable != 'tmux') return ProcessResult(0, 0, '', '');
-        String target(String flag) => args[args.indexOf(flag) + 1];
-        if (args.first == 'has-session') {
-          return ProcessResult(
-            0,
-            sessions.contains(target('-t')) ? 0 : 1,
-            '',
-            '',
-          );
+        String target(String flag) {
+          final String value = args[args.indexOf(flag) + 1];
+          if (flag != '-t') return value;
+          // Every session target must be exact: "=name:".
+          expect(value, matches(RegExp(r'^=[^:]+:$')));
+          return value.substring(1, value.length - 1);
         }
+
         if (args.first == 'list-panes') {
+          expect(args, contains('-a'));
           return ProcessResult(
             0,
-            sessions.contains(target('-t')) ? 0 : 1,
-            '0\n',
+            0,
+            sessions.map((String name) => '$name\t0\t1700000000\n').join(),
             '',
           );
         }

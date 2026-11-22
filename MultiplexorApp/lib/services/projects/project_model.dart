@@ -35,6 +35,122 @@ String projectRelativePath(Object? value) {
   return value;
 }
 
+/// The numeric parts of an exact Minecraft version such as `26.1.2`.
+List<int> projectMinecraftVersion(String value) =>
+    _minecraftParts(value) ??
+    (throw FormatException('Expected an exact Minecraft version: $value'));
+
+List<int>? _minecraftParts(String value) {
+  if (!RegExp(r'^\d+(?:\.\d+)*$').hasMatch(value)) return null;
+  List<int?> parts = value.split('.').map(int.tryParse).toList();
+  return parts.contains(null) ? null : parts.cast<int>();
+}
+
+int _compareMinecraft(List<int> a, List<int> b) {
+  for (int index = 0; index < a.length || index < b.length; index++) {
+    int comparison = (index < a.length ? a[index] : 0).compareTo(
+      index < b.length ? b[index] : 0,
+    );
+    if (comparison != 0) return comparison;
+  }
+  return 0;
+}
+
+/// The bounds of a supported-version entry: an exact version or a
+/// `low-high` range. Null when [value] is neither.
+(List<int>, List<int>)? _minecraftSpan(String value) {
+  List<String> bounds = value.split('-');
+  if (bounds.length > 2) return null;
+  List<int>? low = _minecraftParts(bounds.first);
+  List<int>? high = _minecraftParts(bounds.last);
+  if (low == null || high == null || _compareMinecraft(low, high) > 0) {
+    return null;
+  }
+  return (low, high);
+}
+
+/// Whether [minecraft] is one of [supported], exact versions or `low-high`
+/// ranges. An artifact that names no versions supports every version. An
+/// unreadable version matches nothing rather than failing the caller.
+bool projectMinecraftCompatible(String minecraft, List<String> supported) {
+  List<int>? version = _minecraftParts(minecraft);
+  if (version == null) return false;
+  if (supported.isEmpty) return true;
+  for (String candidate in supported) {
+    (List<int>, List<int>)? span = _minecraftSpan(candidate);
+    if (span != null &&
+        _compareMinecraft(version, span.$1) >= 0 &&
+        _compareMinecraft(version, span.$2) <= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether a delivery [destination] accepts [artifact]: a runtime jar for its
+/// platform and Minecraft version, when it names them. A malformed artifact
+/// record matches nothing.
+bool projectArtifactMatches(
+  Map<String, Object?> destination,
+  Map<String, Object?> artifact,
+) {
+  List<String>? strings(Object? value) => value == null
+      ? const <String>[]
+      : value is List<Object?> && value.every((Object? item) => item is String)
+      ? value.cast<String>()
+      : null;
+  Object? platform = destination['platform'];
+  Object? minecraft = destination['minecraft'];
+  List<String>? platforms = strings(artifact['platforms']);
+  List<String>? versions = strings(artifact['minecraftVersions']);
+  return artifact['role'] == 'runtime' &&
+      platforms != null &&
+      versions != null &&
+      (platform is! String || platforms.contains(platform)) &&
+      (minecraft is! String || projectMinecraftCompatible(minecraft, versions));
+}
+
+/// Whether [destination] narrows what it accepts; one without a platform or
+/// version takes every runtime jar, so it cannot pick targets.
+bool projectDestinationFilters(Map<String, Object?> destination) =>
+    destination['platform'] is String || destination['minecraft'] is String;
+
+/// The [keys] whose targets produce a jar one of the [destinations] accepts,
+/// in [keys] order. Empty when any destination takes every jar, since that
+/// one needs all targets built and narrowing would starve it.
+List<String> projectTargetsForDestinations(
+  List<Map<String, Object?>> catalog,
+  Iterable<String> keys,
+  List<Map<String, Object?>> destinations,
+) {
+  if (!destinations.every(projectDestinationFilters)) return <String>[];
+  List<Map<String, Object?>> filters = destinations;
+  if (filters.isEmpty) return <String>[];
+  Map<String, List<Map<String, Object?>>> artifacts =
+      <String, List<Map<String, Object?>>>{
+        for (Map<String, Object?> project in catalog)
+          for (Object? target
+              in project['targets'] as List<Object?>? ?? const <Object?>[])
+            if (target is Map<String, Object?>)
+              '${project['id']}:${target['id']}': <Map<String, Object?>>[
+                for (Object? artifact
+                    in target['artifacts'] as List<Object?>? ??
+                        const <Object?>[])
+                  if (artifact is Map<String, Object?>) artifact,
+              ],
+      };
+  return <String>[
+    for (String key in keys)
+      if ((artifacts[key] ?? const <Map<String, Object?>>[]).any(
+        (Map<String, Object?> artifact) => filters.any(
+          (Map<String, Object?> destination) =>
+              projectArtifactMatches(destination, artifact),
+        ),
+      ))
+        key,
+  ];
+}
+
 int projectPositive(Object? value, int fallback) {
   if (value == null) return fallback;
   if (value is! int || value < 1) {
@@ -63,6 +179,14 @@ class ProjectArtifact {
       }.contains(platform),
     )) {
       throw const FormatException('Unknown artifact platform');
+    }
+    for (String version in minecraftVersions) {
+      if (_minecraftSpan(version) == null) {
+        throw FormatException(
+          'Artifact $path lists Minecraft version "$version"; use exact '
+          'versions such as 26.1.2 or ranges such as 26.1-26.3',
+        );
+      }
     }
   }
 

@@ -43,14 +43,17 @@ void main() {
       portInUse: (int port) async => occupiedPorts.contains(port),
       processExecutor: (String executable, List<String> args) async {
         if (executable == 'tmux') tmuxCalls.add(args);
+        if (executable == 'tmux' &&
+            (args.first == '-V' || args.first == 'new-session')) {
+          return ProcessResult(0, 0, '', '');
+        }
         return ProcessResult(
           0,
-          executable == 'tmux' &&
-                  (args.first == '-V' || args.first == 'new-session')
-              ? 0
-              : 1,
+          1,
           '',
-          '',
+          executable == 'tmux'
+              ? 'no server running on /tmp/tmux-0/default\n'
+              : '',
         );
       },
     );
@@ -314,39 +317,33 @@ void main() {
     },
   );
 
-  test(
-    'tmux proxy launch excludes game flags and setup files',
-    () async {
-      await createNetwork();
-      final CapturedResult started = await run(<String>[
-        'runtime',
-        'start',
-        'dev-proxy',
-      ]);
-      expect(started.exitCode, 1);
-      final List<List<String>> launches = tmuxCalls
-          .where((List<String> args) => args.first == 'new-session')
-          .toList(growable: false);
-      expect(launches, hasLength(1));
-      final String command = launches.single.last;
-      expect(command, contains('-Xmx1G'));
-      expect(command, isNot(contains('--nogui')));
-      expect(command, isNot(contains('jdk.incubator.vector')));
-      expect(command, isNot(contains('log4j.configurationFile')));
-      final Directory created = Directory(
-        p.join(proxy.parent.path, 'dev-proxy'),
-      );
-      expect(
-        File(p.join(created.path, 'server.properties')).existsSync(),
-        isFalse,
-      );
-      expect(
-        File(p.join(created.path, 'multiplexor-restart.sh')).existsSync(),
-        isFalse,
-      );
-    },
-    skip: Platform.isWindows ? 'tmux runtime applies to macOS/Linux' : false,
-  );
+  test('tmux proxy launch excludes game flags and setup files', () async {
+    await createNetwork();
+    final CapturedResult started = await run(<String>[
+      'runtime',
+      'start',
+      'dev-proxy',
+    ]);
+    expect(started.exitCode, 1);
+    final List<List<String>> launches = tmuxCalls
+        .where((List<String> args) => args.first == 'new-session')
+        .toList(growable: false);
+    expect(launches, hasLength(1));
+    final String command = launches.single.last;
+    expect(command, contains('-Xmx1G'));
+    expect(command, isNot(contains('--nogui')));
+    expect(command, isNot(contains('jdk.incubator.vector')));
+    expect(command, isNot(contains('log4j.configurationFile')));
+    final Directory created = Directory(p.join(proxy.parent.path, 'dev-proxy'));
+    expect(
+      File(p.join(created.path, 'server.properties')).existsSync(),
+      isFalse,
+    );
+    expect(
+      File(p.join(created.path, 'multiplexor-restart.sh')).existsSync(),
+      isFalse,
+    );
+  }, skip: Platform.isWindows ? 'tmux runtime applies to macOS/Linux' : false);
 
   test(
     'standalone startup preserves stopped network port reservations',
@@ -392,6 +389,7 @@ void main() {
     () async {
       bool running = true;
       final List<String> sent = <String>[];
+      final List<String> cleared = <String>[];
       final ManagerContext context = ManagerContext(
         rootDir: root.path,
         verbose: false,
@@ -401,11 +399,21 @@ void main() {
         consumerService: consumers,
         processExecutor: (String executable, List<String> args) async {
           if (executable != 'tmux') return ProcessResult(0, 1, '', '');
-          if (args.first == 'has-session') {
-            return ProcessResult(0, running ? 0 : 1, '', '');
+          if (args.first == 'list-panes') {
+            return ProcessResult(
+              0,
+              0,
+              running ? 'mc-plugin-proxy\t0\t1700000000\n' : '',
+              '',
+            );
           }
           if (args.first == 'send-keys') {
-            if (args.contains('-l')) {
+            expect(args[args.indexOf('-t') + 1], '=mc-plugin-proxy:');
+            if (args.contains('-X') || args.last == 'C-u') {
+              // Copy mode and a half-typed line go before the command.
+              expect(sent, isEmpty);
+              cleared.add(args.last);
+            } else if (args.contains('-l')) {
               sent.add(args.last);
               expect(running, isTrue);
             } else {
@@ -427,6 +435,7 @@ void main() {
       expect(stopped.exitCode, 0, reason: stopped.stderr);
       expect(stopped.stdout, contains('(graceful)'));
       expect(sent, <String>['end']);
+      expect(cleared, <String>['cancel', 'C-u']);
     },
     skip: Platform.isWindows ? 'tmux runtime applies to macOS/Linux' : false,
   );

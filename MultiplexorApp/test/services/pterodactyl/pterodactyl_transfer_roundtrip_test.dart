@@ -312,9 +312,13 @@ final class _Remote
   Future<void> applyFrom({
     required String sourcePath,
     required PterodactylTransferMode mode,
+    List<String> deletePaths = const <String>[],
   }) async {
     // Deliberately copy every staged file, as the real rclone --ignore-times does.
     _copyTree(sourcePath, path, uploaded: uploaded);
+    for (final String deleted in deletePaths) {
+      File(p.joinAll(<String>[path, ...p.posix.split(deleted)])).deleteSync();
+    }
     afterUpload?.call();
     if (failUpload) throw StateError('Upload interrupted after mutation');
   }

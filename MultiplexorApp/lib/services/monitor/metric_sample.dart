@@ -184,6 +184,11 @@ class MetricSample {
     if (tsRaw is! num || instanceRaw is! String || stateRaw is! String) {
       return null;
     }
+    // A torn or corrupted line can still parse as JSON with a timestamp no
+    // DateTime can hold; that line is skipped like any other bad one.
+    if (!tsRaw.isFinite || tsRaw.abs() > _maxEpochMilliseconds) {
+      return null;
+    }
     final RuntimeState? state = _runtimeStateFromName(stateRaw);
     if (state == null) {
       return null;
@@ -757,13 +762,21 @@ RuntimeState? _runtimeStateFromName(String name) {
   return null;
 }
 
-int? _jsonToInt(Object? value) => value is num ? value.toInt() : null;
+/// The largest epoch offset [DateTime] accepts, in milliseconds.
+const int _maxEpochMilliseconds = 8640000000000000;
+
+int? _jsonToInt(Object? value) =>
+    value is num && value.isFinite ? value.toInt() : null;
 
 double? _jsonToDouble(Object? value) => value is num ? value.toDouble() : null;
 
 int? _tsvInt(String cell) => cell == '-' ? null : int.tryParse(cell);
 
-double? _tsvDouble(String cell) => cell == '-' ? null : double.tryParse(cell);
+/// `double.tryParse` accepts `NaN` and `Infinity`, which no reading is.
+double? _tsvDouble(String cell) {
+  final double? value = cell == '-' ? null : double.tryParse(cell);
+  return value != null && value.isFinite ? value : null;
+}
 
 String? _tsvString(String cell) => cell == '-' ? null : cell;
 

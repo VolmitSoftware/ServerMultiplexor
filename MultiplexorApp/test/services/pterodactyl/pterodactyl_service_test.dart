@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_client.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_credential_store.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_console_session.dart';
@@ -152,23 +153,484 @@ void main() {
     );
   });
 
-  test('remote stop forces after five seconds even if status stalls', () async {
+  test('remote stop never escalates to kill when shutdown stalls', () async {
     final _StalledStopTransport transport = _StalledStopTransport();
     final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
       transport,
+    ], stopTimeout: const Duration(milliseconds: 200));
+    addTearDown(fixture.close);
+
+    await expectLater(
+      fixture.service.power(
+        fixture.profile.id,
+        'server01',
+        PterodactylPowerSignal.stop,
+      ),
+      throwsA(
+        isA<StateError>().having(
+          (StateError error) => error.message,
+          'message',
+          allOf(contains('did not stop'), contains('Kill')),
+        ),
+      ),
+    );
+    expect(transport.signals, <String>['stop']);
+  });
+
+  test(
+    'remote stop waits through stopping and transient poll errors',
+    () async {
+      final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
+        _ServiceTransport(<_ServiceReply>[
+          const _ServiceReply(204, ''),
+          _ServiceReply(200, _resourceResponse('stopping')),
+          const _ServiceReply(502, ''),
+          _ServiceReply(200, _resourceResponse('offline')),
+        ]),
+      ], stopTimeout: const Duration(seconds: 5));
+      addTearDown(fixture.close);
+
+      await fixture.service.power(
+        fixture.profile.id,
+        'server01',
+        PterodactylPowerSignal.stop,
+      );
+
+      expect(
+        fixture.transports.single.requests
+            .where(
+              (PterodactylTransportRequest request) =>
+                  request.uri.path.endsWith('/power'),
+            )
+            .map((PterodactylTransportRequest request) => request.body),
+        <String>['{"signal":"stop"}'],
+      );
+      expect(fixture.transports.single.requests, hasLength(4));
+    },
+  );
+
+  test('resolves a server by name, UUID, or short identifier', () async {
+    final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
+      _ServiceTransport(<_ServiceReply>[
+        _ServiceReply(200, _twoServerListResponse()),
+        _ServiceReply(200, _serverListResponse(empty: true)),
+      ]),
+      _ServiceTransport(<_ServiceReply>[
+        _ServiceReply(200, _twoServerListResponse()),
+      ]),
+      _ServiceTransport(<_ServiceReply>[
+        _ServiceReply(200, _twoServerListResponse()),
+      ]),
     ]);
     addTearDown(fixture.close);
-    final Stopwatch elapsed = Stopwatch()..start();
 
-    await fixture.service.power(
-      fixture.profile.id,
+    expect(
+      (await fixture.service.resolveServer(
+        fixture.profile.id,
+        'server two',
+      )).identifier,
+      'server02',
+    );
+    expect(
+      (await fixture.service.resolveServer(
+        fixture.profile.id,
+        '00000000-0000-0000-0000-000000000009',
+      )).identifier,
       'server01',
-      PterodactylPowerSignal.stop,
+    );
+    // Typed, so local-only readers such as history can fall back.
+    await expectLater(
+      fixture.service.resolveServer(fixture.profile.id, 'missing'),
+      throwsA(
+        isA<PterodactylServerNotFoundException>().having(
+          (PterodactylServerNotFoundException error) => error.message,
+          'message',
+          'No remote server matches: missing',
+        ),
+      ),
+    );
+  });
+
+  group('connect from the dashboard form', () {
+    late Directory temporary;
+    late PterodactylProfileStore profiles;
+    late PterodactylCredentialStore credentials;
+    late List<_ServiceTransport> transports;
+    late PterodactylService service;
+    final PterodactylProfile candidate = PterodactylProfile(
+      id: 'panel-example-test',
+      name: 'panel.example.test',
+      panelUri: Uri.parse('https://panel.example.test'),
     );
 
-    expect(transport.signals, <String>['stop', 'kill']);
-    expect(elapsed.elapsed, greaterThanOrEqualTo(const Duration(seconds: 5)));
-    expect(elapsed.elapsed, lessThan(const Duration(seconds: 10)));
+    setUp(() {
+      temporary = Directory.systemTemp.createTempSync(
+        'multiplexor-connect-form-',
+      );
+      profiles = PterodactylProfileStore(temporary.path);
+      credentials = PterodactylCredentialStore(
+        temporary.path,
+        environment: const <String, String>{},
+        securityExecutable: _keychainStub(temporary).path,
+      );
+      transports = <_ServiceTransport>[];
+      int index = 0;
+      service = PterodactylService(
+        profileStore: profiles,
+        credentialStore: credentials,
+        clientFactory:
+            ({
+              required PterodactylProfile profile,
+              required PterodactylCredential clientCredential,
+              PterodactylCredential? applicationCredential,
+            }) => PterodactylClient(
+              baseUri: profile.panelUri,
+              clientKey: clientCredential.value,
+              applicationKey:
+                  applicationCredential?.value ?? clientCredential.value,
+              transport: transports[index++],
+            ),
+      );
+    });
+    tearDown(() => temporary.deleteSync(recursive: true));
+
+    test('a rejected key leaves no profile and no stored key', () async {
+      transports.add(
+        _ServiceTransport(<_ServiceReply>[const _ServiceReply(401, '')]),
+      );
+
+      await expectLater(
+        service.connectProfile(
+          candidate,
+          clientCredential: PterodactylCredential('ptlc_wrong'),
+        ),
+        throwsA(isA<PterodactylApiException>()),
+      );
+
+      expect(profiles.loadAll(), isEmpty);
+      expect(
+        await credentials.read(candidate, PterodactylCredentialRole.client),
+        isNull,
+      );
+    });
+
+    test('a verified key is stored and the profile becomes active', () async {
+      transports.add(
+        _ServiceTransport(<_ServiceReply>[
+          _ServiceReply(200, _twoServerListResponse()),
+          _ServiceReply(200, _serverListResponse(empty: true)),
+        ]),
+      );
+      transports.add(
+        _ServiceTransport(<_ServiceReply>[const _ServiceReply(403, '')]),
+      );
+      // The Application fallback opens a client before finding no key.
+      transports.add(_ServiceTransport(<_ServiceReply>[]));
+
+      final PterodactylVerification verification = await service.connectProfile(
+        candidate,
+        clientCredential: PterodactylCredential('ptlc_right'),
+      );
+
+      expect(verification.serverCount, 2);
+      expect(profiles.load(candidate.id), candidate);
+      expect(profiles.loadActiveId(), candidate.id);
+      expect(
+        (await PterodactylCredentialStore(
+          temporary.path,
+          environment: const <String, String>{},
+          securityExecutable: '${temporary.path}/security-stub',
+        ).read(candidate, PterodactylCredentialRole.client))?.value,
+        'ptlc_right',
+      );
+    }, skip: !Platform.isMacOS);
+  });
+
+  group('plugin upload', () {
+    late Directory jars;
+
+    setUp(() {
+      jars = Directory.systemTemp.createTempSync('multiplexor-upload-jars-');
+    });
+    tearDown(() => jars.deleteSync(recursive: true));
+
+    File pluginJar(String fileName, String pluginName) {
+      final Archive archive = Archive();
+      final List<int> descriptor = utf8.encode('name: $pluginName\n');
+      archive.addFile(ArchiveFile('plugin.yml', descriptor.length, descriptor));
+      return File('${jars.path}/$fileName')
+        ..writeAsBytesSync(ZipEncoder().encodeBytes(archive));
+    }
+
+    String fileList(List<String> names) => jsonEncode(<String, Object?>{
+      'object': 'list',
+      'data': <Object?>[
+        for (final String name in names)
+          <String, Object?>{
+            'object': 'file_object',
+            'attributes': <String, Object?>{
+              'name': name,
+              'size': 10,
+              'is_file': true,
+            },
+          },
+      ],
+    });
+
+    String signedUrl(String token) => jsonEncode(<String, Object?>{
+      'object': 'signed_url',
+      'attributes': <String, Object?>{
+        'url': 'https://node.example.test:8080/upload/file?token=$token',
+      },
+    });
+
+    test(
+      'uploads, removes older versions, and restarts a running server',
+      () async {
+        final _ServiceTransport transport = _ServiceTransport(<_ServiceReply>[
+          _ServiceReply(200, _serverListResponse()),
+          _ServiceReply(200, _serverListResponse(empty: true)),
+          _ServiceReply(200, _serverAccessResponse(<String>['*'])),
+          _ServiceReply(
+            200,
+            fileList(<String>['Iris-3.9.jar', 'Adapt-1.0.jar', 'config.yml']),
+          ),
+          _ServiceReply(200, signedUrl('one')),
+          const _ServiceReply(200, ''),
+          const _ServiceReply(204, ''),
+          _ServiceReply(200, _resourceResponse('running')),
+          const _ServiceReply(204, ''),
+        ]);
+        final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
+          transport,
+        ]);
+        addTearDown(fixture.close);
+
+        final PterodactylUploadResult result = await fixture.service
+            .uploadPlugins(
+              profileId: fixture.profile.id,
+              server: 'Server',
+              jars: <File>[pluginJar('Iris-4.0.jar', 'Iris')],
+              restart: true,
+            );
+
+        expect(result.serverIdentifier, 'server01');
+        expect(result.directory, '/plugins');
+        expect(result.uploaded, <String>['Iris-4.0.jar']);
+        expect(result.replaced, <String>['Iris-3.9.jar']);
+        expect(result.restarted, isTrue);
+        final List<PterodactylTransportRequest> requests = transport.requests;
+        expect(requests[5].uri.host, 'node.example.test');
+        expect(requests[5].uri.queryParameters['directory'], '/plugins');
+        expect(jsonDecode(requests[6].body!), <String, Object?>{
+          'root': '/plugins',
+          'files': <Object?>['Iris-3.9.jar'],
+        });
+        expect(jsonDecode(requests[8].body!), <String, Object?>{
+          'signal': 'restart',
+        });
+      },
+    );
+
+    test(
+      'creates a missing folder and leaves a stopped server stopped',
+      () async {
+        final _ServiceTransport transport = _ServiceTransport(<_ServiceReply>[
+          _ServiceReply(200, _serverListResponse()),
+          _ServiceReply(200, _serverListResponse(empty: true)),
+          _ServiceReply(200, _serverAccessResponse(<String>['*'])),
+          const _ServiceReply(404, ''),
+          _ServiceReply(200, signedUrl('one')),
+          const _ServiceReply(200, ''),
+          _ServiceReply(200, _resourceResponse('offline')),
+        ]);
+        final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
+          transport,
+        ]);
+        addTearDown(fixture.close);
+
+        final PterodactylUploadResult result = await fixture.service
+            .uploadPlugins(
+              profileId: fixture.profile.id,
+              server: 'server01',
+              jars: <File>[pluginJar('Thing.jar', 'Thing')],
+              directory: 'mods',
+              restart: true,
+            );
+
+        expect(result.directory, '/mods');
+        expect(result.replaced, isEmpty);
+        expect(result.restarted, isFalse);
+        expect(transport.requests, hasLength(7));
+      },
+    );
+
+    test('refuses without file permissions before uploading', () async {
+      final _ServiceTransport transport = _ServiceTransport(<_ServiceReply>[
+        _ServiceReply(200, _serverListResponse()),
+        _ServiceReply(200, _serverListResponse(empty: true)),
+        _ServiceReply(200, _serverAccessResponse(<String>['file.read'])),
+      ]);
+      final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
+        transport,
+      ]);
+      addTearDown(fixture.close);
+
+      await expectLater(
+        fixture.service.uploadPlugins(
+          profileId: fixture.profile.id,
+          server: 'server01',
+          jars: <File>[pluginJar('Thing.jar', 'Thing')],
+        ),
+        throwsA(
+          isA<StateError>().having(
+            (StateError error) => error.message,
+            'message',
+            contains('file.create'),
+          ),
+        ),
+      );
+      expect(transport.requests, hasLength(3));
+    });
+
+    test(
+      'replaces each plugin right after its upload and names what landed',
+      () async {
+        final _ServiceTransport transport = _ServiceTransport(<_ServiceReply>[
+          _ServiceReply(200, _serverListResponse()),
+          _ServiceReply(200, _serverListResponse(empty: true)),
+          _ServiceReply(200, _serverAccessResponse(<String>['*'])),
+          _ServiceReply(
+            200,
+            fileList(<String>['Iris-3.9.jar', 'Adapt-1.0.jar']),
+          ),
+          _ServiceReply(200, signedUrl('one')),
+          const _ServiceReply(200, ''),
+          const _ServiceReply(204, ''),
+          _ServiceReply(200, signedUrl('two')),
+          const _ServiceReply(500, ''),
+        ]);
+        final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
+          transport,
+        ]);
+        addTearDown(fixture.close);
+
+        await expectLater(
+          fixture.service.uploadPlugins(
+            profileId: fixture.profile.id,
+            server: 'server01',
+            jars: <File>[
+              pluginJar('Iris-4.0.jar', 'Iris'),
+              pluginJar('Adapt-2.0.jar', 'Adapt'),
+              pluginJar('Extra-1.0.jar', 'Extra'),
+            ],
+          ),
+          throwsA(
+            isA<StateError>().having(
+              (StateError error) => error.message,
+              'message',
+              allOf(
+                contains('Iris-4.0.jar (replaced Iris-3.9.jar)'),
+                contains('Adapt-2.0.jar failed'),
+                contains('Not uploaded: Adapt-2.0.jar, Extra-1.0.jar'),
+              ),
+            ),
+          ),
+        );
+        final List<PterodactylTransportRequest> requests = transport.requests;
+        expect(requests, hasLength(9));
+        expect(jsonDecode(requests[6].body!), <String, Object?>{
+          'root': '/plugins',
+          'files': <Object?>['Iris-3.9.jar'],
+        });
+      },
+    );
+
+    test('checks every file name before uploading any jar', () async {
+      final _ServiceTransport transport = _ServiceTransport(<_ServiceReply>[
+        _ServiceReply(200, _serverListResponse()),
+        _ServiceReply(200, _serverListResponse(empty: true)),
+        _ServiceReply(200, _serverAccessResponse(<String>['*'])),
+        _ServiceReply(200, fileList(const <String>[])),
+        _ServiceReply(200, signedUrl('one')),
+        const _ServiceReply(200, ''),
+      ]);
+      final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
+        transport,
+      ]);
+      addTearDown(fixture.close);
+
+      await expectLater(
+        fixture.service.uploadPlugins(
+          profileId: fixture.profile.id,
+          server: 'server01',
+          jars: <File>[
+            pluginJar('Good.jar', 'Good'),
+            pluginJar('Bad"Name.jar', 'Bad'),
+          ],
+        ),
+        throwsArgumentError,
+      );
+      expect(transport.requests, isEmpty);
+    });
+
+    test('refuses a requested restart without permission up front', () async {
+      final _ServiceTransport transport = _ServiceTransport(<_ServiceReply>[
+        _ServiceReply(200, _serverListResponse()),
+        _ServiceReply(200, _serverListResponse(empty: true)),
+        _ServiceReply(
+          200,
+          _serverAccessResponse(<String>['file.create', 'file.delete']),
+        ),
+      ]);
+      final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
+        transport,
+      ]);
+      addTearDown(fixture.close);
+
+      await expectLater(
+        fixture.service.uploadPlugins(
+          profileId: fixture.profile.id,
+          server: 'server01',
+          jars: <File>[pluginJar('Thing.jar', 'Thing')],
+          restart: true,
+        ),
+        throwsA(
+          isA<StateError>().having(
+            (StateError error) => error.message,
+            'message',
+            contains('control.restart'),
+          ),
+        ),
+      );
+      expect(transport.requests, hasLength(3));
+    });
+
+    test('rejects two jars of the same plugin and unsafe folders', () async {
+      final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[]);
+      addTearDown(fixture.close);
+
+      await expectLater(
+        fixture.service.uploadPlugins(
+          profileId: fixture.profile.id,
+          server: 'server01',
+          jars: <File>[
+            pluginJar('Iris-1.jar', 'Iris'),
+            pluginJar('Iris-2.jar', 'Iris'),
+          ],
+        ),
+        throwsArgumentError,
+      );
+      await expectLater(
+        fixture.service.uploadPlugins(
+          profileId: fixture.profile.id,
+          server: 'server01',
+          jars: <File>[pluginJar('Thing.jar', 'Thing')],
+          directory: '/plugins/../../etc',
+        ),
+        throwsArgumentError,
+      );
+    });
   });
 
   test('bulk stop waits for each clean shutdown', () async {
@@ -240,7 +702,7 @@ void main() {
         serverIdentifiers: <String>['server01', 'missing'],
         signal: PterodactylPowerSignal.start,
       ),
-      throwsStateError,
+      throwsA(isA<PterodactylServerNotFoundException>()),
     );
 
     expect(
@@ -377,10 +839,7 @@ void main() {
     );
     expect(result.succeededCount, 1);
     expect(result.failedCount, 1);
-    expect(
-      result.items.last.error,
-      'Pterodactyl request failed with HTTP 500.',
-    );
+    expect(result.items.last.error, 'The panel failed with HTTP 500.');
     expect(result.items.last.error, isNot(contains('SensitiveProviderDetail')));
   });
 
@@ -1011,7 +1470,7 @@ void main() {
         rejected.capabilities,
         isNot(contains(PterodactylCapability.create)),
       );
-      expect(rejected.warnings.single, contains('Eggs READ'));
+      expect(rejected.creationWarnings.single, contains('Eggs READ'));
     },
   );
 
@@ -1343,6 +1802,7 @@ void main() {
           credentialVariable: 'client-api-key',
           originVariable: profile.origin,
         },
+        securityExecutable: _keychainStub(temporary).path,
       ),
     );
     final _RecordingConnector connector = _RecordingConnector();
@@ -1567,25 +2027,10 @@ void main() {
         'multiplexor-pterodactyl-remove-rollback-',
       );
       addTearDown(() => temporary.deleteSync(recursive: true));
-      final File security = File('${temporary.path}/security-stub')
-        ..writeAsStringSync('''#!/bin/sh
-case "\$1" in
-  delete-generic-password)
-    case "\$*" in
-      *:application:*) exit 1 ;;
-      *) exit 0 ;;
-    esac
-    ;;
-  add-generic-password)
-    IFS= read -r ignored || true
-    exit 0
-    ;;
-  find-generic-password)
-    exit 44
-    ;;
-esac
-exit 0
-''');
+      final File security = _keychainStub(
+        temporary,
+        failFirstApplicationDelete: true,
+      );
       expect(
         Process.runSync('chmod', <String>['700', security.path]).exitCode,
         0,
@@ -1658,18 +2103,7 @@ exit 0
         Process.runSync('chmod', <String>['700', temporary.path]);
         temporary.deleteSync(recursive: true);
       });
-      final File security = File('${temporary.path}/security-stub')
-        ..writeAsStringSync('''#!/bin/sh
-case "\$1" in
-  delete-generic-password) exit 0 ;;
-  add-generic-password)
-    IFS= read -r ignored || true
-    exit 0
-    ;;
-  find-generic-password) exit 44 ;;
-esac
-exit 0
-''');
+      final File security = _keychainStub(temporary);
       expect(
         Process.runSync('chmod', <String>['700', security.path]).exitCode,
         0,
@@ -1733,6 +2167,50 @@ exit 0
   );
 }
 
+/// A `security` stand-in that keeps hex-encoded items in a `kc` folder and
+/// speaks the store's `-i` add protocol, so rollback paths can be exercised.
+File _keychainStub(
+  Directory temporary, {
+  bool failFirstApplicationDelete = false,
+}) {
+  Directory('${temporary.path}/kc').createSync();
+  final File stub = File('${temporary.path}/security-stub')
+    ..writeAsStringSync('''#!/bin/sh
+dir="\$(dirname "\$0")/kc"
+key() { printf '%s' "\$1" | tr ':/' '__'; }
+case "\$1" in
+  delete-generic-password)
+    case "\$*" in
+      *:application:*)
+        if [ "${failFirstApplicationDelete ? 1 : 0}" = 1 ] && [ ! -e "\$dir/app-delete-failed" ]; then
+          : > "\$dir/app-delete-failed"
+          exit 1
+        fi
+        ;;
+    esac
+    rm -f "\$dir/\$(key "\$3")"
+    exit 0
+    ;;
+  -i)
+    IFS= read -r line || true
+    account=\$(printf '%s' "\$line" | sed -n 's/.* -a "\\([^"]*\\)".*/\\1/p')
+    hex=\$(printf '%s' "\$line" | sed -n 's/.* -X \\([0-9a-fA-F]*\\).*/\\1/p')
+    printf '%s' "\$hex" > "\$dir/\$(key "\$account")"
+    exit 0
+    ;;
+  find-generic-password)
+    file="\$dir/\$(key "\$3")"
+    [ -e "\$file" ] || exit 44
+    xxd -r -p "\$file"
+    exit 0
+    ;;
+esac
+exit 0
+''');
+  expect(Process.runSync('chmod', <String>['700', stub.path]).exitCode, 0);
+  return stub;
+}
+
 bool get _runningAsRoot {
   if (Platform.isWindows) return false;
   final ProcessResult result = Process.runSync('id', <String>['-u']);
@@ -1773,6 +2251,7 @@ final class _ServiceFixture {
 _ServiceFixture _serviceFixture(
   List<_ServiceTransport> transports, {
   bool includeApplicationCredential = false,
+  Duration stopTimeout = remoteStopTimeout,
 }) {
   final Directory directory = Directory.systemTemp.createTempSync(
     'multiplexor-pterodactyl-lifecycle-service-',
@@ -1801,10 +2280,14 @@ _ServiceFixture _serviceFixture(
   final List<bool> clientRoles = <bool>[];
   int clientIndex = 0;
   final PterodactylService service = PterodactylService(
+    stopTimeout: stopTimeout,
+    stopPollInterval: const Duration(milliseconds: 1),
     profileStore: profiles,
+    // A missing key must never fall through to the login keychain.
     credentialStore: PterodactylCredentialStore(
       directory.path,
       environment: environment,
+      securityExecutable: _keychainStub(directory).path,
     ),
     clientFactory:
         ({

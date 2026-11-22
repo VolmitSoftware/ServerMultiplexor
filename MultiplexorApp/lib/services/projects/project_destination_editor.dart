@@ -9,9 +9,10 @@ import '../../utils/terminal/term_events.dart';
 import '../../utils/terminal/term_io.dart';
 import '../../utils/terminal/theme.dart';
 import 'project_dashboard_model.dart';
+import 'project_remote.dart';
 import 'project_terminal.dart';
 
-enum ProjectDestinationEditAction { save, remove, preview }
+enum ProjectDestinationEditAction { save, remove, deliver }
 
 class ProjectDestinationEdit {
   const ProjectDestinationEdit({
@@ -25,43 +26,77 @@ class ProjectDestinationEdit {
   final Map<String, Object?>? destination;
 }
 
-enum _DestinationField { location, name, kind, address, platform, minecraft }
+enum _DestinationField {
+  location,
+  name,
+  kind,
+  address,
+  platform,
+  minecraft,
+  folder,
+  restart,
+  auto,
+}
 
-enum _DestinationPending { back, remove, select }
+enum _DestinationPending { back, remove, select, create }
 
 typedef ProjectDirectoryPicker =
     Future<String?> Function({String? initialDirectory});
 
+/// Picks a panel server for a remote destination, starting from
+/// [connection]; null when the person backs out.
+typedef ProjectServerPicker =
+    Future<ProjectRemotePick?> Function(String? connection);
+
 class ProjectDestinationEditor {
   ProjectDestinationEditor({
     required List<Map<String, Object?>> destinations,
-    bool canPreview = false,
+    bool canDeliver = false,
     bool newDestination = false,
     ProjectTerminal? terminal,
     MonitorTheme? theme,
     ProjectDirectoryPicker? directoryPicker,
+    List<ProjectRemoteConnection> connections =
+        const <ProjectRemoteConnection>[],
+    String? activeConnection,
+    String? connectionsError,
+    ProjectServerPicker? pickServer,
   }) : _destinations = destinations
            .map(Map<String, Object?>.from)
            .toList(growable: false),
-       _canPreview = canPreview,
+       _canDeliver = canDeliver,
        _terminal = terminal ?? const DartProjectTerminal(),
        _theme = theme ?? MonitorTheme.cached,
        _directoryPicker =
-           directoryPicker ?? NativeDirectoryPicker().pickDirectory {
+           directoryPicker ?? NativeDirectoryPicker().pickDirectory,
+       _connections = connections,
+       _activeConnection = activeConnection,
+       _connectionsError = connectionsError,
+       _pickServer = pickServer {
     _load(newDestination || destinations.isEmpty ? -1 : 0);
+    _notice = connectionsError ?? '';
   }
+
+  String get _noConnection => _connectionsError ?? projectNoRemoteConnection;
 
   static const List<String> _kinds = <String>[
     'directory',
     'instance',
     'dropins',
+    'remote',
   ];
 
   final List<Map<String, Object?>> _destinations;
-  final bool _canPreview;
+  final bool _canDeliver;
   final ProjectTerminal _terminal;
   final MonitorTheme _theme;
   final ProjectDirectoryPicker _directoryPicker;
+  final List<ProjectRemoteConnection> _connections;
+  final String? _activeConnection;
+
+  /// Why saved Remote connections could not be read, shown in their place.
+  final String? _connectionsError;
+  final ProjectServerPicker? _pickServer;
   final Map<int, List<ButtonSpan>> _hits = <int, List<ButtonSpan>>{};
   int _selected = -1;
   String _name = '';
@@ -70,6 +105,12 @@ class ProjectDestinationEditor {
   String _instance = '';
   String _platform = 'any';
   String _minecraft = '';
+  String _connection = '';
+  String _server = '';
+  String _serverName = '';
+  String _folder = 'plugins';
+  bool _restart = false;
+  bool _auto = true;
   List<String> _baseline = <String>[];
   _DestinationField _focus = _DestinationField.name;
   _DestinationField? _editing;
@@ -92,7 +133,14 @@ class ProjectDestinationEditor {
     _instance,
     _platform,
     _minecraft,
+    _connection,
+    _server,
+    _folder,
+    '$_restart',
+    '$_auto',
   ];
+
+  bool get _remote => _kind == 'remote';
 
   bool get _dirty {
     List<String> values = _values;
@@ -111,16 +159,41 @@ class ProjectDestinationEditor {
     if (_kind != 'dropins') ...<String>['velocity', 'bungee'],
   ];
 
-  List<_DestinationField> get _fields => <_DestinationField>[
-    _DestinationField.location,
-    if (_selected < 0) _DestinationField.name,
+  /// The form rows for the current kind, top to bottom.
+  List<_DestinationField> get _formFields => <_DestinationField>[
+    _DestinationField.name,
     _DestinationField.kind,
-    if (_kind != 'dropins') _DestinationField.address,
+    _DestinationField.address,
     _DestinationField.platform,
     _DestinationField.minecraft,
+    if (_remote) ...<_DestinationField>[
+      _DestinationField.folder,
+      _DestinationField.restart,
+    ],
+    _DestinationField.auto,
   ];
 
-  bool get _previewEnabled => _canPreview && _selected >= 0 && !_dirty;
+  List<_DestinationField> get _fields => <_DestinationField>[
+    _DestinationField.location,
+    for (_DestinationField field in _formFields)
+      if ((field != _DestinationField.name || _selected < 0) &&
+          (field != _DestinationField.address || _kind != 'dropins'))
+        field,
+  ];
+
+  bool get _deliverEnabled => _canDeliver && _selected >= 0 && !_dirty;
+
+  String get _connectionName =>
+      _connections
+          .where((ProjectRemoteConnection item) => item.id == _connection)
+          .firstOrNull
+          ?.name ??
+      _connection;
+
+  static String _defaultFolder(String platform) =>
+      <String>{'plugin', 'velocity', 'bungee'}.contains(platform)
+      ? 'plugins'
+      : 'mods';
 
   Future<ProjectDestinationEdit?> run() async {
     if (!_terminal.hasTerminal) {
@@ -159,6 +232,12 @@ class ProjectDestinationEditor {
     _platform = projectText(saved?['platform'] ?? 'any');
     if (!_platforms.contains(_platform)) _platform = _platforms.first;
     _minecraft = projectText(saved?['minecraft']);
+    _connection = projectText(saved?['connection'] ?? _activeConnection);
+    _server = projectText(saved?['server']);
+    _serverName = projectText(saved?['serverName']);
+    _folder = projectText(saved?['directory'] ?? _defaultFolder(_platform));
+    _restart = saved?['restart'] == true;
+    _auto = saved?['auto'] != false;
     _baseline = _values;
     _focus = index < 0 ? _DestinationField.name : _DestinationField.location;
     _editing = null;
@@ -215,16 +294,30 @@ class ProjectDestinationEditor {
 
   void _cycle(int step) {
     _notice = '';
-    if (_focus == _DestinationField.location) {
-      int count = _destinations.length + 1;
-      _switchTo((_selected + 1 + step) % count - 1);
-    } else if (_focus == _DestinationField.kind) {
-      _kind = _kinds[(_kinds.indexOf(_kind) + step) % _kinds.length];
-      if (!_platforms.contains(_platform)) _platform = _platforms.first;
-    } else if (_focus == _DestinationField.platform) {
-      List<String> platforms = _platforms;
-      _platform =
-          platforms[(platforms.indexOf(_platform) + step) % platforms.length];
+    switch (_focus) {
+      case _DestinationField.location:
+        int count = _destinations.length + 1;
+        _switchTo((_selected + 1 + step) % count - 1);
+      case _DestinationField.kind:
+        _kind = _kinds[(_kinds.indexOf(_kind) + step) % _kinds.length];
+        if (!_platforms.contains(_platform)) _platform = _platforms.first;
+        if (_remote) _folder = _defaultFolder(_platform);
+        if (_remote && _connections.isEmpty) {
+          _notice = _noConnection;
+        }
+      case _DestinationField.platform:
+        List<String> platforms = _platforms;
+        _platform =
+            platforms[(platforms.indexOf(_platform) + step) % platforms.length];
+        _folder = _defaultFolder(_platform);
+      case _DestinationField.folder:
+        _folder = _folder == 'plugins' ? 'mods' : 'plugins';
+      case _DestinationField.restart:
+        _restart = !_restart;
+      case _DestinationField.auto:
+        _auto = !_auto;
+      default:
+        break;
     }
   }
 
@@ -238,15 +331,15 @@ class ProjectDestinationEditor {
     }
   }
 
+  /// Opens a blank form with the name being typed, so the letters that
+  /// follow New are text, not shortcuts.
   void _startNew() {
-    if (_selected >= 0) {
-      _switchTo(-1);
-    } else if (_dirty) {
-      _pending = _DestinationPending.select;
-      _pendingSelection = -1;
-    } else {
-      _beginEdit(_DestinationField.name);
+    if (_dirty) {
+      _pending = _DestinationPending.create;
+      return;
     }
+    if (_selected >= 0) _load(-1);
+    _beginEdit(_DestinationField.name);
   }
 
   void _back() {
@@ -265,6 +358,9 @@ class ProjectDestinationEditor {
         _active = false;
       case _DestinationPending.select:
         _load(_pendingSelection);
+      case _DestinationPending.create:
+        _load(-1);
+        _beginEdit(_DestinationField.name);
       case _DestinationPending.remove:
         _finish(
           ProjectDestinationEdit(
@@ -302,7 +398,19 @@ class ProjectDestinationEditor {
       _invalid(_DestinationField.address, 'Instance: enter an instance name.');
       return;
     }
-    if ((_kind == 'dropins' || minecraft.isNotEmpty) &&
+    if (_remote && _connections.isEmpty) {
+      _invalid(_DestinationField.address, _noConnection);
+      return;
+    }
+    if (_remote && _server.isEmpty) {
+      _invalid(
+        _DestinationField.address,
+        'Server: press Enter to pick one from the panel.',
+      );
+      return;
+    }
+    bool proxy = _platform == 'velocity' || _platform == 'bungee';
+    if ((_kind == 'dropins' || (_remote && !proxy) || minecraft.isNotEmpty) &&
         !RegExp(r'^\d+(?:\.\d+)*$').hasMatch(minecraft)) {
       _invalid(
         _DestinationField.minecraft,
@@ -319,8 +427,22 @@ class ProjectDestinationEditor {
           if (_kind == 'directory') ...<String>['--path', _path.trim()],
           if (_kind == 'instance') ...<String>['--instance', _instance.trim()],
           if (_kind == 'dropins') '--dropins',
+          if (_remote) ...<String>[
+            '--server',
+            _server,
+            '--connection',
+            _connection,
+            '--dir',
+            _folder,
+            if (_restart) '--restart',
+          ],
           if (_platform != 'any') ...<String>['--platform', _platform],
           if (minecraft.isNotEmpty) ...<String>['--mc', minecraft],
+          // Unchanged, the saved value carries over, so only a flip is sent.
+          if ('$_auto' != _baseline.last) ...<String>[
+            '--auto',
+            _auto ? 'on' : 'off',
+          ],
         ],
       ),
     );
@@ -354,6 +476,32 @@ class ProjectDestinationEditor {
     }
   }
 
+  Future<void> _chooseServer() async {
+    _focus = _DestinationField.address;
+    ProjectServerPicker? pick = _pickServer;
+    if (_connections.isEmpty || pick == null) {
+      _notice = _noConnection;
+      return;
+    }
+    _terminal.restore();
+    try {
+      ProjectRemotePick? picked = await pick(
+        _connection.isEmpty ? null : _connection,
+      );
+      if (picked != null) {
+        _connection = picked.connection;
+        _server = picked.server.identifier;
+        _serverName = picked.server.name;
+        _notice = '';
+      }
+    } catch (error) {
+      _notice = 'Cannot list servers: ${projectRemoteFailure(error)}';
+    } finally {
+      _terminal.activate();
+      _previousFrame = null;
+    }
+  }
+
   Future<void> _activate(String id) async {
     _commitEdit();
     if (_pending != null) {
@@ -375,8 +523,13 @@ class ProjectDestinationEditor {
         _DestinationField.location,
         _DestinationField.kind,
         _DestinationField.platform,
+        _DestinationField.folder,
+        _DestinationField.restart,
+        _DestinationField.auto,
       }.contains(field)) {
         _cycle(1);
+      } else if (field == _DestinationField.address && _remote) {
+        await _chooseServer();
       } else {
         _beginEdit(field);
       }
@@ -393,18 +546,18 @@ class ProjectDestinationEditor {
         await _pickDirectory();
       case 'remove':
         if (_selected >= 0) _pending = _DestinationPending.remove;
-      case 'preview':
-        if (_previewEnabled) {
+      case 'deliver':
+        if (_deliverEnabled) {
           _finish(
             ProjectDestinationEdit(
-              action: ProjectDestinationEditAction.preview,
+              action: ProjectDestinationEditAction.deliver,
               destination: Map<String, Object?>.from(_destinations[_selected]),
             ),
           );
         } else {
-          _notice = !_canPreview
-              ? 'Select a build run before previewing deployment.'
-              : 'Save this location before previewing deployment.';
+          _notice = !_canDeliver
+              ? 'Nothing is built yet. Build something first.'
+              : 'Save this destination before delivering to it.';
         }
     }
   }
@@ -472,7 +625,7 @@ class ProjectDestinationEditor {
           'a' => 'new',
           's' => 'save',
           'r' => 'remove',
-          'p' => 'preview',
+          'd' => 'deliver',
           'q' => 'back',
           'f' => 'browse',
           ' ' => 'field:${_focus.name}',
@@ -543,14 +696,17 @@ class ProjectDestinationEditor {
     String label = switch (field) {
       _DestinationField.name => 'Name',
       _DestinationField.kind => 'Kind',
-      _DestinationField.address =>
-        _kind == 'instance'
-            ? 'Instance'
-            : _kind == 'dropins'
-            ? 'Dropins'
-            : 'Path',
+      _DestinationField.address => switch (_kind) {
+        'instance' => 'Instance',
+        'dropins' => 'Dropins',
+        'remote' => 'Server',
+        _ => 'Path',
+      },
       _DestinationField.platform => 'Platform',
       _DestinationField.minecraft => 'Minecraft version',
+      _DestinationField.folder => 'Folder',
+      _DestinationField.restart => 'Restart after',
+      _DestinationField.auto => 'Auto deliver',
       _DestinationField.location => 'Location',
     };
     bool browse = field == _DestinationField.address && _kind == 'directory';
@@ -565,11 +721,18 @@ class ProjectDestinationEditor {
           '< ${switch (_kind) {
             'instance' => 'Instance',
             'dropins' => 'Dropins',
+            'remote' => 'Remote server',
             _ => 'Directory',
           }} >',
         _DestinationField.address =>
           _kind == 'dropins'
               ? 'Managed by Multiplexor'
+              : _remote
+              ? _server.isNotEmpty
+                    ? '$_serverName ($_server) on $_connectionName'
+                    : _connections.isEmpty
+                    ? 'No Remote connection'
+                    : 'Enter: pick from the panel'
               : _value(field).isEmpty
               ? '(required)'
               : _value(field),
@@ -577,11 +740,16 @@ class ProjectDestinationEditor {
         _DestinationField.minecraft =>
           _minecraft.isNotEmpty
               ? _minecraft
-              : _kind == 'dropins'
+              : _kind == 'dropins' || _remote
               ? 'Required, e.g. 26.3'
               : _kind == 'instance'
               ? 'Use instance version'
               : 'Any version (optional)',
+        _DestinationField.folder => '< $_folder >',
+        _DestinationField.restart =>
+          _restart ? 'On: restart a running server' : 'Off',
+        _DestinationField.auto =>
+          _auto ? 'On: after every good build' : 'Off: deliver with d',
         _DestinationField.location => '',
       };
       if (field == _DestinationField.name && _selected >= 0) {
@@ -628,13 +796,7 @@ class ProjectDestinationEditor {
       int savedWidth = lateral ? math.min(32, (width * 0.28).floor()) : 0;
       int formOffset = lateral ? savedWidth + 1 : 0;
       int formWidth = width - formOffset;
-      List<_DestinationField> formFields = <_DestinationField>[
-        _DestinationField.name,
-        _DestinationField.kind,
-        _DestinationField.address,
-        _DestinationField.platform,
-        _DestinationField.minecraft,
-      ];
+      List<_DestinationField> formFields = _formFields;
       List<String> form = renderPanel(
         title: _selected < 0 ? 'NEW LOCATION' : 'EDIT LOCATION',
         badge: _dirty ? 'unsaved' : null,
@@ -726,6 +888,12 @@ class ProjectDestinationEditor {
               'instance' => 'Blank = instance version; entered must match.',
               _ => 'Delivery filter; exact MC version is required.',
             }
+          : _focus == _DestinationField.auto
+          ? 'Off: builds skip this destination until you press d.'
+          : _focus == _DestinationField.restart
+          ? 'A stopped server stays stopped after an upload.'
+          : _focus == _DestinationField.address && _remote
+          ? 'Enter picks a server from the panel.'
           : _editing != null
           ? 'Enter accepts this field. Esc cancels this field.'
           : 'Minecraft version filters delivered artifacts.';
@@ -767,10 +935,10 @@ class ProjectDestinationEditor {
                 danger: true,
               ),
               ButtonSpec(
-                id: 'preview',
-                label: 'PREVIEW',
-                shortcut: 'p',
-                enabled: _previewEnabled,
+                id: 'deliver',
+                label: 'DELIVER',
+                shortcut: 'd',
+                enabled: _deliverEnabled,
               ),
             ];
       ButtonRowRender actions = layoutButtonRow(
@@ -783,12 +951,15 @@ class ProjectDestinationEditor {
       );
       _hits[lines.length] = actions.spans;
       lines.add(actions.row);
-      lines.add(
+      // Key hints go first when a tall form leaves no room for them.
+      for (String hint in <String>[
         _kind == 'directory'
             ? 'Tab field  Enter edit  f / [...]: choose folder'
             : 'Tab: field  Enter: edit  left/right: cycle',
-      );
-      lines.add('a New  s Save  r Remove  p Preview  q Back');
+        'a New  s Save  r Remove  d Deliver  q Back',
+      ]) {
+        if (lines.length < height) lines.add(hint);
+      }
     }
     while (lines.length < height) {
       lines.add('');

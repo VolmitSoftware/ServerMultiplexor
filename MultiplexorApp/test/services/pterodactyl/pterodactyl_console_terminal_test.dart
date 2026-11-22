@@ -698,6 +698,109 @@ void main() {
     expect(connection.closed, isTrue);
   });
 
+  test('a session that ends itself reports why after restoring', () async {
+    final _FakeConnection connection = _FakeConnection();
+    final _FakeTerminal terminal = _FakeTerminal();
+    final Future<void> running = PterodactylConsoleTerminal(
+      connection: connection,
+      terminal: terminal,
+      outputBatchDelay: Duration.zero,
+    ).run();
+    await _pump();
+
+    connection.remote.add(
+      const PterodactylConsoleConnectionEvent(
+        PterodactylConsoleConnectionState.ended,
+        message: 'The panel rejected the API key (HTTP 401).',
+      ),
+    );
+    connection.completed.complete();
+
+    await expectLater(
+      running.timeout(const Duration(milliseconds: 500)),
+      throwsA(
+        isA<PterodactylConsoleUnavailableException>().having(
+          (PterodactylConsoleUnavailableException error) => error.message,
+          'message',
+          'The panel rejected the API key (HTTP 401).',
+        ),
+      ),
+    );
+    expect(terminal.restored, isTrue);
+    expect(terminal.output.toString(), contains('CONNECTION ERROR'));
+  });
+
+  test('an ordinary remote disconnect still returns normally', () async {
+    final _FakeConnection connection = _FakeConnection();
+    final _FakeTerminal terminal = _FakeTerminal();
+    final Future<void> running = PterodactylConsoleTerminal(
+      connection: connection,
+      terminal: terminal,
+    ).run();
+    await _pump();
+
+    connection.remote.add(
+      const PterodactylConsoleConnectionEvent(
+        PterodactylConsoleConnectionState.disconnected,
+        message: 'Remote console disconnected.',
+      ),
+    );
+    connection.completed.complete();
+
+    await running.timeout(const Duration(milliseconds: 500));
+    expect(terminal.restored, isTrue);
+  });
+
+  test('marks console lines cut at the terminal width', () async {
+    final _FakeConnection connection = _FakeConnection(
+      onConnect: (_FakeConnection value) {
+        value.remote.add(PterodactylConsoleOutput(<String>['${'x' * 30}TAIL']));
+      },
+    );
+    final _FakeTerminal terminal = _FakeTerminal(columns: 20, color: false);
+    final Future<void> running = PterodactylConsoleTerminal(
+      connection: connection,
+      terminal: terminal,
+      outputBatchDelay: Duration.zero,
+    ).run();
+    await _pump();
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+
+    final String output = terminal.output.toString();
+    expect(output, contains('${'x' * 19}…'));
+    expect(output, isNot(contains('TAIL')));
+  });
+
+  test('long input scrolls to keep the cursor visible', () async {
+    final _FakeConnection connection = _FakeConnection();
+    final _FakeTerminal terminal = _FakeTerminal(columns: 20, color: false);
+    final Future<void> running = PterodactylConsoleTerminal(
+      connection: connection,
+      terminal: terminal,
+    ).run();
+    await _pump();
+
+    const String typed = 'say abcdefghijklmnopqrstuvwxyz';
+    for (final String character in typed.split('')) {
+      terminal.input.add(TermEvent(TermEventKind.char, char: character));
+    }
+    await _pump();
+    expect(_lastPromptLine(terminal), endsWith('xyz'));
+
+    terminal.input.add(const TermEvent(TermEventKind.home));
+    await _pump();
+    expect(_lastPromptLine(terminal), startsWith('> say abc'));
+    expect(_lastPromptLine(terminal), isNot(contains('xyz')));
+
+    terminal.input.add(const TermEvent(TermEventKind.end));
+    await _pump();
+    expect(_lastPromptLine(terminal), endsWith('xyz'));
+
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
   test('renders stable branded status and help chrome', () async {
     final _FakeConnection connection = _FakeConnection(
       onConnect: (_FakeConnection value) {
@@ -898,12 +1001,27 @@ Future<void> _pump() async {
   await Future<void>.delayed(Duration.zero);
 }
 
+/// The visible text of the most recent prompt row, with cursor moves removed.
+String _lastPromptLine(_FakeTerminal terminal) {
+  final String output = terminal.output.toString();
+  final String row = output.substring(output.lastIndexOf('\r\n') + 2);
+  return Ansi.strip(row);
+}
+
 final class _FakeTerminal implements PterodactylConsoleTerminalIo {
-  _FakeTerminal({this.onActivate, this.color = true, this.failWriteAt});
+  _FakeTerminal({
+    this.onActivate,
+    this.color = true,
+    this.failWriteAt,
+    this.columns = 120,
+  });
 
   final void Function(_FakeTerminal terminal)? onActivate;
   final bool color;
   final int? failWriteAt;
+
+  @override
+  final int columns;
   final StreamController<TermEvent> input = StreamController<TermEvent>(
     sync: true,
   );
@@ -911,9 +1029,6 @@ final class _FakeTerminal implements PterodactylConsoleTerminalIo {
   bool active = false;
   bool restored = false;
   int writes = 0;
-
-  @override
-  int get columns => 120;
 
   @override
   bool get supportsColor => color;

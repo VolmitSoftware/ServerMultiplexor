@@ -24,10 +24,15 @@ void main() {
 
   tearDownAll(() => scratch.deleteSync(recursive: true));
 
-  Future<List<Object?>?> prompt(String action, List<String> input) async {
+  Future<Map<String, Object?>> run(
+    String action,
+    List<String> input, {
+    List<String> options = const <String>[],
+  }) async {
     Process process = await Process.start(Platform.resolvedExecutable, <String>[
       fixture.path,
       action,
+      ...options,
     ]);
     Future<String> output = utf8.decoder.bind(process.stdout).join();
     Future<String> errors = utf8.decoder.bind(process.stderr).join();
@@ -44,17 +49,26 @@ void main() {
     expect(code, 0, reason: '$text\n${await errors}');
     int marker = text.lastIndexOf('RESULT=');
     expect(marker, greaterThanOrEqualTo(0));
-    return jsonDecode(text.substring(marker + 7)) as List<Object?>?;
+    return <String, Object?>{
+      ...jsonDecode(text.substring(marker + 7)) as Map<String, Object?>,
+      'output': text.substring(0, marker),
+    };
   }
 
+  Future<List<Object?>?> prompt(
+    String action,
+    List<String> input, {
+    List<String> options = const <String>[],
+  }) async =>
+      (await run(action, input, options: options))['result'] as List<Object?>?;
+
   test(
-    'checked targets default to verified reuse and compact packaging',
+    'checked targets default to running Gradle and compact packaging',
     () async {
       expect(await prompt('build', <String>['1']), <String>[
         'build',
         '--targets',
         'wormholes:bukkit,wormholes:fabric',
-        '--changed',
         '--packaging',
         'compact',
         '--jobs',
@@ -72,6 +86,7 @@ void main() {
       'build',
       '--targets',
       'wormholes:bukkit,wormholes:fabric',
+      '--changed',
       '--packaging',
       'local',
       '--jobs',
@@ -130,5 +145,144 @@ void main() {
 
   test('Back from build dispatches nothing', () async {
     expect(await prompt('build', <String>['8']), isNull);
+  });
+
+  test('my destinations are the default build scope for checks', () async {
+    expect(
+      await prompt('build', <String>['1'], options: <String>['destinations']),
+      <String>[
+        'build',
+        '--targets',
+        'wormholes:bukkit',
+        '--packaging',
+        'compact',
+        '--jobs',
+        '3',
+        '--memory',
+        '16384',
+        '--workers',
+        '6',
+      ],
+    );
+  });
+
+  test('a project builds for my destinations on Enter', () async {
+    List<Object?>? result = await prompt(
+      'build',
+      <String>[''],
+      options: <String>['destinations', 'project'],
+    );
+    expect(result!.take(3), <String>['build', '--targets', 'wormholes:bukkit']);
+  });
+
+  test(
+    'every target and everything for my destinations stay offered',
+    () async {
+      expect(
+        (await prompt(
+          'build',
+          <String>['3'],
+          options: <String>['destinations', 'project'],
+        ))!.take(3),
+        <String>['build', '--targets', 'wormholes:bukkit,react:bukkit'],
+      );
+      expect(
+        (await prompt(
+          'build',
+          <String>['2'],
+          options: <String>['destinations', 'project'],
+        ))!.take(3),
+        <String>['build', 'wormholes', '--packaging'],
+      );
+    },
+  );
+
+  test('build switches persist in the shared options', () async {
+    Map<String, Object?> state = await run('build', <String>['5', '6', 'q']);
+    expect(state['result'], isNull);
+    expect(state['options'], <String, Object?>{
+      'reuseUnchanged': true,
+      'packaging': 'local',
+    });
+  });
+
+  test('rebuilding the failed rows of one run uses the engine retry', () async {
+    expect(
+      await prompt('retry', <String>[], options: <String>['failed-latest']),
+      <String>['retry', 'run-two'],
+    );
+  });
+
+  test('a retry never rebuilds targets a newer run fixed', () async {
+    List<Object?>? result = await prompt(
+      'retry',
+      <String>[],
+      options: <String>['failed-one-run'],
+    );
+    expect(result!.take(4), <String>[
+      'build',
+      '--targets',
+      'wormholes:fabric',
+      '--packaging',
+    ]);
+  });
+
+  test('failed rows from several runs rebuild their targets', () async {
+    expect(
+      await prompt('retry', <String>[], options: <String>['failed-two-runs']),
+      <String>[
+        'build',
+        '--targets',
+        'wormholes:bukkit,wormholes:fabric',
+        '--packaging',
+        'compact',
+        '--jobs',
+        '3',
+        '--memory',
+        '16384',
+        '--workers',
+        '6',
+      ],
+    );
+  });
+
+  test('history lists runs by what they built, not their IDs', () async {
+    Map<String, Object?> state = await run('history', <String>['2']);
+    expect(state['result'], <String>['view', 'run-one']);
+    expect(state['output'], contains('wormholes, react - 2 failed, 1 built'));
+    expect(state['output'], isNot(contains('run-one')));
+  });
+
+  test('target counts read naturally', () async {
+    Map<String, Object?> state = await run('build', <String>['q']);
+    expect(state['output'], contains('Wormholes, all 2 targets'));
+    expect(state['output'], contains('Everything, all 3 targets'));
+  });
+
+  test('filtered build scopes say how many targets they take', () async {
+    Map<String, Object?> state = await run(
+      'build',
+      <String>['q'],
+      options: <String>['destinations', 'project'],
+    );
+    expect(
+      state['output'],
+      contains('Every target my destinations take (2 of 3)'),
+    );
+    expect(
+      state['output'],
+      contains('Wormholes, targets my destinations take (1 of 2)'),
+    );
+    expect(state['output'], contains('Reuse unchanged builds'));
+    expect(state['output'], contains('Off: Gradle runs for every target'));
+  });
+
+  test('the actions menu toggles reuse in one entry', () async {
+    Map<String, Object?> state = await run('reuse', <String>[]);
+    expect((state['result'] as List<Object?>).first, 'notice');
+    expect(state['options'], <String, Object?>{
+      'reuseUnchanged': true,
+      'packaging': 'compact',
+    });
   });
 }

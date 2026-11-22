@@ -159,6 +159,26 @@ void main() {
       },
     );
 
+    test('a failed remote capture keeps the checked servers', () {
+      final MonitorSelection selection = MonitorSelection();
+      final MonitorSnapshot connected = _snapshot(
+        <String>['server-a', 'server-b'],
+        view: MonitorView.remote,
+        consumer: 'remote:prod',
+      );
+      selection.toggle('server-b', connected);
+
+      selection.reconcile(
+        _snapshot(
+          const <String>[],
+          view: MonitorView.remote,
+          consumer: 'remote:not connected',
+        ),
+      );
+
+      expect(selection.targets(connected), <String>['server-b']);
+    });
+
     test('target lists are immutable snapshots in current display order', () {
       final MonitorSelection selection = MonitorSelection();
       final List<String> instances = <String>['alpha', 'beta'];

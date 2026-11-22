@@ -39,6 +39,7 @@ final class PterodactylSmbDirectSession {
     required Future<void> Function(
       String sourcePath,
       PterodactylSmbDirectWriteMode mode,
+      List<String> deletePaths,
     )
     apply,
     required Future<void> Function() close,
@@ -50,6 +51,7 @@ final class PterodactylSmbDirectSession {
   final Future<void> Function(
     String sourcePath,
     PterodactylSmbDirectWriteMode mode,
+    List<String> deletePaths,
   )
   _apply;
   final Future<void> Function() _close;
@@ -60,10 +62,13 @@ final class PterodactylSmbDirectSession {
   Future<void> snapshotTo(String destinationPath) =>
       _run(() => _snapshot(destinationPath));
 
+  /// Writes [sourcePath] to the Remote. In update mode, [deletePaths] are
+  /// removed afterwards; they are the older jars a pushed jar replaces.
   Future<void> applyFrom({
     required String sourcePath,
     required PterodactylSmbDirectWriteMode mode,
-  }) => _run(() => _apply(sourcePath, mode));
+    List<String> deletePaths = const <String>[],
+  }) => _run(() => _apply(sourcePath, mode, deletePaths));
 
   Future<void> close() => _closing ??= _closeAfterOperation();
 
@@ -90,6 +95,50 @@ final class PterodactylSmbDirectSession {
     }
   }
 }
+
+/// Resolves a Remote server by 8-character identifier, UUID, or name, ignoring
+/// case. An exact identifier or UUID wins over names; an ambiguous name lists
+/// every match so the operator can pick an identifier.
+PterodactylClientServer resolvePterodactylServerSelector(
+  List<PterodactylClientServer> servers,
+  String selector, {
+  required String profileId,
+}) {
+  final String normalized = selector.trim().toLowerCase();
+  if (normalized.isEmpty) {
+    throw ArgumentError.value(selector, 'serverIdentifier', 'is empty');
+  }
+  final List<PterodactylClientServer> identities = servers
+      .where(
+        (PterodactylClientServer server) =>
+            server.identifier.toLowerCase() == normalized ||
+            server.uuid.toLowerCase() == normalized,
+      )
+      .toList(growable: false);
+  final List<PterodactylClientServer> matches = identities.isNotEmpty
+      ? identities
+      : servers
+            .where(
+              (PterodactylClientServer server) =>
+                  server.name.trim().toLowerCase() == normalized,
+            )
+            .toList(growable: false);
+  if (matches.length == 1) return matches.single;
+  final String shown = _plainText(selector.trim());
+  if (matches.isEmpty) {
+    throw StateError(
+      'No Remote server matches "$shown" in profile $profileId.',
+    );
+  }
+  throw StateError(
+    'Remote server "$shown" matches ${matches.length} servers: '
+    '${matches.map((PterodactylClientServer server) => '${_plainText(server.name)} (${server.identifier})').join(', ')}. '
+    'Use the identifier.',
+  );
+}
+
+String _plainText(String value) =>
+    value.replaceAll(RegExp(r'[\x00-\x1f\x7f]+'), ' ');
 
 /// Returns the user-visible root used for fresh Multiplexor Drive installs.
 ///
@@ -152,6 +201,7 @@ final class PterodactylSmbService {
     this.unmountReadyTimeout = const Duration(seconds: 5),
     this.processStopTimeout = const Duration(seconds: 30),
     this.lifecycleLockTimeout = const Duration(seconds: 30),
+    this.directInactivityTimeout = const Duration(seconds: 120),
   }) : _metadataDirectoryPath = p.normalize(metadataDirectoryPath),
        _loadProfile = loadProfile,
        _loadServers = loadServers,
@@ -223,6 +273,10 @@ final class PterodactylSmbService {
   final Duration unmountReadyTimeout;
   final Duration processStopTimeout;
   final Duration lifecycleLockTimeout;
+
+  /// How long a direct rclone transfer may report no progress before it is
+  /// stopped. Long transfers keep running while their byte counts move.
+  final Duration directInactivityTimeout;
   final Set<String> _scannedHostKeys = <String>{};
   bool _directSessionOpen = false;
 
@@ -304,16 +358,56 @@ final class PterodactylSmbService {
   }) => _withLifecycleLock(
     operation: 'install Multiplexor Drive',
     action: () async {
-      if (_runtimeStore.load() != null) await _stopUnlocked();
-      return _configureAccountsUnlocked(
-        profileIds: profileIds,
-        panelUsernames: panelUsernames,
-        provisionSshKeys: provisionSshKeys,
-        mountRoot: mountRoot,
-        knownHostsFile: knownHostsFile,
-      );
+      final PterodactylSmbRuntimeState? running = _runtimeStore.load();
+      if (running != null) await _stopUnlocked();
+      final PterodactylSmbSettings configured;
+      try {
+        configured = await _configureAccountsUnlocked(
+          profileIds: profileIds,
+          panelUsernames: panelUsernames,
+          provisionSshKeys: provisionSshKeys,
+          mountRoot: mountRoot,
+          knownHostsFile: knownHostsFile,
+        );
+      } catch (error, stackTrace) {
+        if (running != null) {
+          try {
+            await _restartAfterInstall(running);
+          } catch (restartError) {
+            throw StateError(
+              '$error. Multiplexor Drive could not be started again: '
+              '$restartError',
+            );
+          }
+        }
+        Error.throwWithStackTrace(error, stackTrace);
+      }
+      if (running != null) {
+        try {
+          await _restartAfterInstall(running);
+        } catch (restartError) {
+          throw StateError(
+            'Drive accounts were saved, but Multiplexor Drive could not be '
+            'started again: $restartError',
+          );
+        }
+      }
+      return configured;
     },
   );
+
+  /// Mounts the profiles that were running before an install stopped the
+  /// Drive. Newly added accounts wait for their host keys to be trusted.
+  Future<void> _restartAfterInstall(PterodactylSmbRuntimeState previous) async {
+    final Set<String> profileIds = previous.mounts
+        .map((PterodactylSmbRuntimeMount mount) => mount.profileId)
+        .toSet();
+    if (profileIds.isEmpty) return;
+    await _startUnlocked(
+      registerSmbShare: previous.shareRegistered,
+      profileIds: profileIds,
+    );
+  }
 
   /// Configures multiple SFTP accounts and optional share changes with one
   /// local settings commit.
@@ -480,7 +574,6 @@ final class PterodactylSmbService {
       throw StateError('Install Multiplexor Drive first.');
     }
     final String normalizedProfile = PterodactylProfile.normalizeId(profileId);
-    final String normalizedIdentifier = _serverIdentifier(serverIdentifier);
     final PterodactylSftpAccount? account =
         configured.accounts[normalizedProfile];
     if (account == null || !account.enabled) {
@@ -491,7 +584,7 @@ final class PterodactylSmbService {
     final PterodactylSmbMountTarget target = await _directTarget(
       configured: configured,
       profileId: normalizedProfile,
-      serverIdentifier: normalizedIdentifier,
+      serverSelector: serverIdentifier,
     );
     return _scanHostKeysForTargets(<PterodactylSmbMountTarget>[target]);
   }
@@ -510,7 +603,7 @@ final class PterodactylSmbService {
     final PterodactylSmbMountTarget target = await _directTarget(
       configured: configured,
       profileId: normalizedProfile,
-      serverIdentifier: _serverIdentifier(serverIdentifier),
+      serverSelector: serverIdentifier,
     );
     final File knownHosts = File(configured.knownHostsFile);
     final FileSystemEntityType type = FileSystemEntity.typeSync(
@@ -557,7 +650,7 @@ final class PterodactylSmbService {
     final PterodactylSmbMountTarget target = await _directTarget(
       configured: configured,
       profileId: normalizedProfile,
-      serverIdentifier: _serverIdentifier(serverIdentifier),
+      serverSelector: serverIdentifier,
     );
     if (!await isServerHostKeyTrusted(
       profileId: normalizedProfile,
@@ -739,6 +832,7 @@ final class PterodactylSmbService {
 
   Future<PterodactylSmbDoctorReport> doctor({
     bool includeSmbShare = false,
+    Set<String>? profileIds,
   }) async {
     final List<PterodactylSmbCheck> checks = <PterodactylSmbCheck>[];
     final PterodactylSmbSettings? configured = settings;
@@ -808,6 +902,7 @@ final class PterodactylSmbService {
       try {
         final List<PterodactylSmbMountTarget> targets = await _loadTargets(
           configured,
+          profileIds: profileIds,
         );
         final Set<String> trustedHosts = knownHosts.existsSync()
             ? knownHosts
@@ -854,6 +949,9 @@ final class PterodactylSmbService {
           .trim()
           .isNotEmpty;
       for (final PterodactylSftpAccount account in configured.enabledAccounts) {
+        if (profileIds != null && !profileIds.contains(account.profileId)) {
+          continue;
+        }
         final PterodactylProfile? profile = _loadProfile(account.profileId);
         if (profile == null) {
           checks.add(
@@ -962,6 +1060,7 @@ final class PterodactylSmbService {
 
   Future<PterodactylSmbStatus> _startUnlocked({
     required bool registerSmbShare,
+    Set<String>? profileIds,
   }) async {
     final PterodactylSmbSettings? configured = settings;
     if (configured == null) {
@@ -969,6 +1068,7 @@ final class PterodactylSmbService {
     }
     final List<PterodactylSmbMountTarget> targets = await _loadTargets(
       configured,
+      profileIds: profileIds,
     );
     if (targets.isEmpty) {
       throw StateError('No accessible Pterodactyl server files were found.');
@@ -1045,6 +1145,7 @@ final class PterodactylSmbService {
     if (targetsToStart.isNotEmpty || needsShareCreate) {
       final PterodactylSmbDoctorReport report = await doctor(
         includeSmbShare: needsShareCreate,
+        profileIds: profileIds,
       );
       _throwIfDoctorNotReady(report, noun: needsShareCreate ? 'SMB' : 'Drive');
     }
@@ -1349,7 +1450,6 @@ final class PterodactylSmbService {
       final String normalizedProfile = PterodactylProfile.normalizeId(
         profileId,
       );
-      final String normalizedIdentifier = _serverIdentifier(serverIdentifier);
       final PterodactylSftpAccount? account =
           configured.accounts[normalizedProfile];
       if (account == null || !account.enabled) {
@@ -1361,7 +1461,7 @@ final class PterodactylSmbService {
       final PterodactylSmbMountTarget target = await _directTarget(
         configured: configured,
         profileId: normalizedProfile,
-        serverIdentifier: normalizedIdentifier,
+        serverSelector: serverIdentifier,
       );
       final _PterodactylSftpMountAuth authentication =
           await _mountAuthentication(profile, account);
@@ -1375,15 +1475,22 @@ final class PterodactylSmbService {
           target: target,
           configured: configured,
           environment: environment,
+          authentication: authentication,
           destinationPath: destinationPath,
         ),
-        apply: (String sourcePath, PterodactylSmbDirectWriteMode mode) =>
-            _directApply(
+        apply:
+            (
+              String sourcePath,
+              PterodactylSmbDirectWriteMode mode,
+              List<String> deletePaths,
+            ) => _directApply(
               target: target,
               configured: configured,
               environment: environment,
+              authentication: authentication,
               sourcePath: sourcePath,
               mode: mode,
+              deletePaths: deletePaths,
             ),
         close: () async => _directSessionOpen = false,
       );
@@ -1401,7 +1508,6 @@ final class PterodactylSmbService {
     required String serverIdentifier,
   }) async {
     final String normalizedProfile = PterodactylProfile.normalizeId(profileId);
-    final String normalizedIdentifier = _serverIdentifier(serverIdentifier);
     final PterodactylSmbSettings? configured = settings;
     final PterodactylSftpAccount? account =
         configured?.accounts[normalizedProfile];
@@ -1411,22 +1517,11 @@ final class PterodactylSmbService {
       );
     }
     _requireProfile(normalizedProfile);
-    final List<PterodactylClientServer> servers = await _loadServers(
-      normalizedProfile,
+    final PterodactylClientServer selected = resolvePterodactylServerSelector(
+      await _loadServers(normalizedProfile),
+      serverIdentifier,
+      profileId: normalizedProfile,
     );
-    PterodactylClientServer? selected;
-    for (final PterodactylClientServer server in servers) {
-      if (server.identifier.toLowerCase() == normalizedIdentifier) {
-        selected = server;
-        break;
-      }
-    }
-    if (selected == null) {
-      throw StateError(
-        'Server $serverIdentifier is not accessible through profile '
-        '$normalizedProfile.',
-      );
-    }
     final String resolved = p.normalize(
       PterodactylSmbMountTarget.fromServer(
         account: account,
@@ -1459,7 +1554,12 @@ final class PterodactylSmbService {
     required String serverIdentifier,
   }) async {
     final String normalizedProfile = PterodactylProfile.normalizeId(profileId);
-    final String normalizedIdentifier = _serverIdentifier(serverIdentifier);
+    _requireProfile(normalizedProfile);
+    final String normalizedIdentifier = resolvePterodactylServerSelector(
+      await _loadServers(normalizedProfile),
+      serverIdentifier,
+      profileId: normalizedProfile,
+    ).identifier.toLowerCase();
     final PterodactylSftpAccount? account =
         settings?.accounts[normalizedProfile];
     if (account == null || !account.enabled) {
@@ -1536,16 +1636,6 @@ final class PterodactylSmbService {
         '${result.diagnostic.isEmpty ? '.' : ': ${result.diagnostic}'}',
       );
     }
-  }
-
-  static String _serverIdentifier(String value) {
-    final String normalized = value.trim().toLowerCase();
-    if (!RegExp(r'^[a-z0-9]{8}$').hasMatch(normalized)) {
-      throw const FormatException(
-        'Pterodactyl server identifiers must contain 8 letters or digits.',
-      );
-    }
-    return normalized;
   }
 
   String connectionUrl() {
@@ -1764,16 +1854,21 @@ final class PterodactylSmbService {
   }
 
   Future<List<PterodactylSmbMountTarget>> _loadTargets(
-    PterodactylSmbSettings configured,
-  ) async {
+    PterodactylSmbSettings configured, {
+    Set<String>? profileIds,
+  }) async {
+    final List<PterodactylSftpAccount> accounts = configured.enabledAccounts
+        .where(
+          (PterodactylSftpAccount account) =>
+              profileIds == null || profileIds.contains(account.profileId),
+        )
+        .toList(growable: false);
     // Validate saved accounts before dispatching independent Panel reads.
-    for (final PterodactylSftpAccount account in configured.enabledAccounts) {
+    for (final PterodactylSftpAccount account in accounts) {
       _requireProfile(account.profileId);
     }
     final List<List<PterodactylSmbMountTarget>>
-    groups = await boundedMap(configured.enabledAccounts, (
-      PterodactylSftpAccount account,
-    ) async {
+    groups = await boundedMap(accounts, (PterodactylSftpAccount account) async {
       final List<PterodactylClientServer> servers = await _loadServers(
         account.profileId,
       );
@@ -1814,23 +1909,14 @@ final class PterodactylSmbService {
   Future<PterodactylSmbMountTarget> _directTarget({
     required PterodactylSmbSettings configured,
     required String profileId,
-    required String serverIdentifier,
+    required String serverSelector,
   }) async {
     final PterodactylSftpAccount account = configured.accounts[profileId]!;
-    final List<PterodactylClientServer> servers = await _loadServers(profileId);
-    PterodactylClientServer? selected;
-    for (final PterodactylClientServer server in servers) {
-      if (server.identifier.toLowerCase() == serverIdentifier.toLowerCase()) {
-        selected = server;
-        break;
-      }
-    }
-    if (selected == null) {
-      throw StateError(
-        'Server $serverIdentifier is not accessible through profile '
-        '$profileId.',
-      );
-    }
+    final PterodactylClientServer selected = resolvePterodactylServerSelector(
+      await _loadServers(profileId),
+      serverSelector,
+      profileId: profileId,
+    );
     if (selected.sftpHost.trim().isEmpty ||
         selected.sftpPort < 1 ||
         selected.sftpPort > 65535) {
@@ -1848,6 +1934,7 @@ final class PterodactylSmbService {
     required PterodactylSmbMountTarget target,
     required PterodactylSmbSettings configured,
     required Map<String, String> environment,
+    required _PterodactylSftpMountAuth authentication,
     required String destinationPath,
   }) async {
     final String destination = _directLocalDirectory(
@@ -1858,23 +1945,20 @@ final class PterodactylSmbService {
     await _requirePortableDirectRemoteTree(
       target: target,
       environment: environment,
+      authentication: authentication,
     );
-    final PterodactylSmbCommandResult result = await _runner.run(
-      'rclone',
-      <String>[
+    await _runDirectRclone(
+      action: 'Remote snapshot',
+      arguments: <String>[
         'copy',
         '${target.remoteName}:',
         destination,
         ..._directCommonArguments,
       ],
+      target: target,
       environment: environment,
+      authentication: authentication,
     );
-    if (result.exitCode != 0) {
-      throw StateError(
-        'The synchronous Remote snapshot failed with exit code '
-        '${result.exitCode}.',
-      );
-    }
     _hardenPrivateTree(destination);
   }
 
@@ -1882,9 +1966,18 @@ final class PterodactylSmbService {
     required PterodactylSmbMountTarget target,
     required PterodactylSmbSettings configured,
     required Map<String, String> environment,
+    required _PterodactylSftpMountAuth authentication,
     required String sourcePath,
     required PterodactylSmbDirectWriteMode mode,
+    required List<String> deletePaths,
   }) async {
+    if (deletePaths.isNotEmpty &&
+        mode != PterodactylSmbDirectWriteMode.update) {
+      throw ArgumentError('Only an update apply deletes individual paths.');
+    }
+    for (final String path in deletePaths) {
+      _requireSafeDeletePath(path);
+    }
     final String source = _directLocalDirectory(
       sourcePath,
       configured: configured,
@@ -1894,53 +1987,222 @@ final class PterodactylSmbService {
       await _requirePortableDirectRemoteTree(
         target: target,
         environment: environment,
+        authentication: authentication,
       );
     }
     final bool update = mode == PterodactylSmbDirectWriteMode.update;
-    final List<String> arguments = <String>[
-      update ? 'copy' : 'sync',
-      source,
-      '${target.remoteName}:',
-      ..._directCommonArguments,
-      ..._wingsWriteCompatibilityArguments,
-      if (mode != PterodactylSmbDirectWriteMode.restore)
-        ...PterodactylTransferPathPolicy.rcloneExclusions,
-    ];
-    final PterodactylSmbCommandResult result = await _runner.run(
+    await _runDirectRclone(
+      action: 'Remote ${mode.name}',
+      arguments: <String>[
+        update ? 'copy' : 'sync',
+        source,
+        '${target.remoteName}:',
+        ..._directCommonArguments,
+        ..._wingsWriteCompatibilityArguments,
+        if (mode != PterodactylSmbDirectWriteMode.restore)
+          ...PterodactylTransferPathPolicy.rcloneExclusions,
+      ],
+      target: target,
+      environment: environment,
+      authentication: authentication,
+    );
+    for (final String path in deletePaths) {
+      await _runDirectRclone(
+        action: 'Remote delete of $path',
+        arguments: <String>[
+          'deletefile',
+          '${target.remoteName}:$path',
+          '--config=',
+          ..._directLogArguments,
+        ],
+        target: target,
+        environment: environment,
+        authentication: authentication,
+        // A resumed push can repeat a delete its interrupted run finished.
+        acceptMissing: true,
+      );
+    }
+  }
+
+  void _requireSafeDeletePath(String path) {
+    if (path.isEmpty ||
+        path.startsWith('/') ||
+        path.contains(r'\') ||
+        path.codeUnits.any((int unit) => unit < 32 || unit == 127) ||
+        path
+            .split('/')
+            .any(
+              (String part) => part.isEmpty || part == '.' || part == '..',
+            )) {
+      throw StateError('Refusing to delete an unsafe Remote path: $path');
+    }
+  }
+
+  Future<PterodactylSmbCommandResult> _runDirectRclone({
+    required String action,
+    required List<String> arguments,
+    required PterodactylSmbMountTarget target,
+    required Map<String, String> environment,
+    required _PterodactylSftpMountAuth authentication,
+    bool acceptMissing = false,
+  }) async {
+    final _RcloneProgress progress = _RcloneProgress();
+    final PterodactylSmbCommandResult result = await _runner.runWatched(
       'rclone',
       arguments,
       environment: environment,
+      inactivityTimeout: directInactivityTimeout,
+      isProgress: progress.accept,
     );
-    if (result.exitCode != 0) {
+    if (result.exitCode != 0 || result.timedOut) {
+      if (acceptMissing &&
+          !result.timedOut &&
+          _rcloneObjectMissing(result, environment)) {
+        return result;
+      }
       throw StateError(
-        'The synchronous Remote ${mode.name} failed with exit code '
-        '${result.exitCode}.',
+        'The synchronous $action failed: '
+        '${_rcloneFailureReason(result, target, environment, authentication)}',
       );
     }
+    return result;
+  }
+
+  /// rclone exits 4 for a missing file; older releases exit 1 and say the
+  /// path "is a directory or doesn't exist".
+  static bool _rcloneObjectMissing(
+    PterodactylSmbCommandResult result,
+    Map<String, String> environment,
+  ) {
+    if (result.exitCode == 4) return true;
+    final String text = _rcloneMessages(
+      result.stderr,
+      environment,
+    ).join('\n').toLowerCase();
+    return text.contains('object not found') || text.contains("doesn't exist");
+  }
+
+  /// Turns rclone's stderr into one plain reason. Known SSH failures get a
+  /// direct explanation; anything else keeps the last few rclone messages.
+  String _rcloneFailureReason(
+    PterodactylSmbCommandResult result,
+    PterodactylSmbMountTarget target,
+    Map<String, String> environment,
+    _PterodactylSftpMountAuth authentication,
+  ) {
+    if (result.timedOut) {
+      return 'rclone reported no progress for '
+          '${directInactivityTimeout.inSeconds} seconds and was stopped.';
+    }
+    final List<String> messages = _rcloneMessages(result.stderr, environment);
+    final String text = messages.join('\n').toLowerCase();
+    final String endpoint = '${target.host}:${target.port}';
+    if (text.contains('key mismatch') ||
+        text.contains('host identification has changed')) {
+      return 'host key changed for $endpoint. Confirm the new fingerprint '
+          'with the server host before trusting it.';
+    }
+    if (text.contains('key is unknown')) {
+      return 'host key for $endpoint is not trusted yet.';
+    }
+    if (text.contains('unable to authenticate') ||
+        text.contains('no supported methods remain') ||
+        text.contains('permission denied (publickey') ||
+        text.contains('permission denied (password')) {
+      final String credential = authentication.obscuredPassword != null
+          ? 'SFTP password'
+          : authentication.useAgent
+          ? 'SSH agent key'
+          : 'SFTP key';
+      return '$credential rejected for ${target.sftpUsername} at $endpoint.';
+    }
+    if (text.contains('i/o timeout') ||
+        text.contains('timed out') ||
+        text.contains('deadline exceeded')) {
+      return 'connection timed out reaching $endpoint.';
+    }
+    if (text.contains('connection refused')) {
+      return 'connection refused by $endpoint.';
+    }
+    if (text.contains('no such host')) {
+      return 'could not resolve ${target.host}.';
+    }
+    final List<String> tail = messages.length <= 3
+        ? messages
+        : messages.sublist(messages.length - 3);
+    return 'rclone exited with exit code ${result.exitCode}'
+        '${tail.isEmpty ? '.' : ': ${tail.join(' | ')}'}';
+  }
+
+  /// Plain rclone messages with secrets and terminal controls removed. JSON
+  /// log lines contribute their message; stats lines are skipped.
+  static List<String> _rcloneMessages(
+    String stderr,
+    Map<String, String> environment,
+  ) {
+    final List<String> secrets = environment.entries
+        .where((MapEntry<String, String> entry) => entry.key.endsWith('PASS'))
+        .map((MapEntry<String, String> entry) => entry.value)
+        .where((String value) => value.isNotEmpty)
+        .toList(growable: false);
+    final List<String> messages = <String>[];
+    for (final String rawLine in const LineSplitter().convert(stderr)) {
+      String line = rawLine.trim();
+      if (line.isEmpty) continue;
+      if (line.startsWith('{')) {
+        Object? decoded;
+        try {
+          decoded = jsonDecode(line);
+        } on FormatException {
+          // Not a JSON log line after all: sanitize it as plain text below.
+          decoded = null;
+        }
+        if (decoded != null) {
+          if (decoded is! Map<String, Object?> || decoded['stats'] != null) {
+            continue;
+          }
+          final Object? message = decoded['msg'];
+          final Object? object = decoded['object'];
+          if (message is! String || message.trim().isEmpty) continue;
+          line = object is String && object.isNotEmpty
+              ? '$object: ${message.trim()}'
+              : message.trim();
+        }
+      }
+      for (final String secret in secrets) {
+        line = line.replaceAll(secret, '[redacted]');
+      }
+      line = PterodactylSmbCommandResult(
+        exitCode: 0,
+        stdout: '',
+        stderr: line,
+      ).diagnostic;
+      if (line.length > 300) line = '${line.substring(0, 300)}...';
+      if (line.isNotEmpty) messages.add(line);
+    }
+    return messages;
   }
 
   Future<void> _requirePortableDirectRemoteTree({
     required PterodactylSmbMountTarget target,
     required Map<String, String> environment,
+    required _PterodactylSftpMountAuth authentication,
   }) async {
-    final PterodactylSmbCommandResult result = await _runner
-        .run('rclone', <String>[
-          'lsjson',
-          '${target.remoteName}:',
-          '--recursive',
-          '--no-mimetype',
-          '--no-modtime',
-          '--config=',
-          '--stats=0',
-          '--log-level',
-          'ERROR',
-        ], environment: environment);
-    if (result.exitCode != 0) {
-      throw StateError(
-        'The Remote path safety check failed with exit code '
-        '${result.exitCode}.',
-      );
-    }
+    final PterodactylSmbCommandResult result = await _runDirectRclone(
+      action: 'Remote path safety check',
+      arguments: <String>[
+        'lsjson',
+        '${target.remoteName}:',
+        '--recursive',
+        '--no-mimetype',
+        '--no-modtime',
+        '--config=',
+        ..._directLogArguments,
+      ],
+      target: target,
+      environment: environment,
+      authentication: authentication,
+    );
     final Object? decoded;
     try {
       decoded = jsonDecode(result.stdout);
@@ -1950,25 +2212,31 @@ final class PterodactylSmbService {
     if (decoded is! List<Object?>) {
       throw StateError('The Remote path safety check returned invalid data.');
     }
+    final bool windows =
+        _operatingSystem == PterodactylSmbOperatingSystem.windows;
+    final bool caseInsensitive =
+        windows || _operatingSystem == PterodactylSmbOperatingSystem.macos;
     final Map<String, String> portablePaths = <String, String>{};
     for (final Object? item in decoded) {
       if (item is! Map<String, Object?> || item['Path'] is! String) {
         throw StateError('The Remote path safety check returned invalid data.');
       }
       final String remotePath = item['Path']! as String;
-      _requirePortableRemotePath(remotePath);
-      final String lowerCasePath = remotePath.toLowerCase();
+      _requirePortableRemotePath(remotePath, windows: windows);
+      final String foldedPath = caseInsensitive
+          ? remotePath.toLowerCase()
+          : remotePath;
       final String portableKey =
           _operatingSystem == PterodactylSmbOperatingSystem.macos
-          ? unicode.nfd(lowerCasePath)
-          : lowerCasePath;
+          ? unicode.nfd(foldedPath)
+          : foldedPath;
       final String? previous = portablePaths[portableKey];
       if (previous != null) {
         throw StateError(
           previous == remotePath
               ? 'The Remote contains duplicate paths and cannot be '
                     'snapshotted safely.'
-              : previous.toLowerCase() == lowerCasePath
+              : previous.toLowerCase() == remotePath.toLowerCase()
               ? 'The Remote contains case-colliding paths and cannot be '
                     'snapshotted portably.'
               : 'The Remote contains Unicode-normalization-colliding paths '
@@ -1979,7 +2247,9 @@ final class PterodactylSmbService {
     }
   }
 
-  void _requirePortableRemotePath(String remotePath) {
+  /// Rejects names the local snapshot cannot hold. Windows naming rules only
+  /// apply on Windows; macOS and Linux keep names such as `12:00.yml`.
+  void _requirePortableRemotePath(String remotePath, {required bool windows}) {
     if (remotePath.isEmpty ||
         remotePath.startsWith('/') ||
         remotePath.contains(r'\') ||
@@ -1990,21 +2260,25 @@ final class PterodactylSmbService {
     }
     final List<String> parts = remotePath.split('/');
     for (final String part in parts) {
-      if (part.isEmpty ||
-          part == '.' ||
-          part == '..' ||
-          part.endsWith(' ') ||
+      if (part.isEmpty || part == '.' || part == '..') {
+        throw StateError(
+          'The Remote contains a path that cannot be snapshotted portably.',
+        );
+      }
+      if (!windows) continue;
+      if (part.endsWith(' ') ||
           part.endsWith('.') ||
           part.contains(RegExp(r'''[<>:"|?*]'''))) {
         throw StateError(
-          'The Remote contains a path that cannot be snapshotted portably.',
+          'The Remote contains a path that cannot be snapshotted on Windows: '
+          '$remotePath',
         );
       }
       final String deviceName = part.split('.').first.toUpperCase();
       if (_windowsDeviceNames.contains(deviceName)) {
         throw StateError(
           'The Remote contains a reserved path that cannot be snapshotted '
-          'portably.',
+          'on Windows: $remotePath',
         );
       }
     }
@@ -2022,14 +2296,23 @@ final class PterodactylSmbService {
     for (int number = 1; number <= 9; number++) 'LPT$number',
   };
 
+  // JSON logs carry stats with raw byte counts for the inactivity watchdog.
+  static const List<String> _directLogArguments = <String>[
+    '--contimeout=30s',
+    '--stats=10s',
+    '--stats-log-level',
+    'NOTICE',
+    '--log-level',
+    'NOTICE',
+    '--use-json-log',
+  ];
+
   static const List<String> _directCommonArguments = <String>[
     '--config=',
     '--links',
     '--create-empty-src-dirs',
     '--ignore-times',
-    '--stats=0',
-    '--log-level',
-    'ERROR',
+    ..._directLogArguments,
   ];
 
   // Wings rejects SFTP rename when the destination already exists and treats
@@ -3074,4 +3357,59 @@ final class _PterodactylSftpMountAuth {
   final String? privateKeyPath;
   final String? obscuredPassword;
   final bool useAgent;
+}
+
+/// Tracks rclone output for the inactivity watchdog. stdout lines are listing
+/// entries; on stderr only stats whose counters moved count as progress.
+final class _RcloneProgress {
+  static final RegExp _statsLine = RegExp(
+    r'^\s*(Transferred|Checks|Deleted|Renamed):\s*(.*?)(?:,[^,]*/s\b.*)?$',
+  );
+
+  final Map<String, String> _last = <String, String>{};
+
+  bool accept(String line, {required bool stderr}) {
+    if (!stderr) return line.trim().isNotEmpty;
+    String text = line.trim();
+    if (text.startsWith('{')) {
+      final Object? decoded;
+      try {
+        decoded = jsonDecode(text);
+      } on FormatException {
+        return false;
+      }
+      if (decoded is! Map<String, Object?>) return false;
+      final Object? stats = decoded['stats'];
+      if (stats is Map<String, Object?> && stats['bytes'] is num) {
+        return _moved(
+          'stats',
+          <String>[
+            'bytes',
+            'checks',
+            'transfers',
+            'deletes',
+            'renames',
+            'deletedDirs',
+          ].map((String name) => '${stats[name]}').join(':'),
+        );
+      }
+      final Object? message = decoded['msg'];
+      if (message is! String) return false;
+      text = message;
+    }
+    // Text stats: speed and ETA drift while stalled, so only counts compare.
+    bool moved = false;
+    for (final String part in const LineSplitter().convert(text)) {
+      final RegExpMatch? match = _statsLine.firstMatch(part);
+      if (match == null) continue;
+      moved = _moved(match.group(1)!, match.group(2)!.trim()) || moved;
+    }
+    return moved;
+  }
+
+  bool _moved(String label, String value) {
+    if (_last[label] == value) return false;
+    _last[label] = value;
+    return true;
+  }
 }

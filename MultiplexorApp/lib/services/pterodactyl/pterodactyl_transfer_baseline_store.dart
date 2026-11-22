@@ -109,15 +109,13 @@ final class PterodactylTransferBaselineStore {
     final Directory directory = _directory(create: true)!;
     final File destination = File(p.join(directory.path, _filename(identity)));
     _fileType(destination.path);
-    final Directory stage = directory.createTempSync('.baseline-');
-    final File previous = File(p.join(stage.path, 'previous.json'));
-    bool movedPrevious = false;
-    bool preserveStage = false;
+    final List<String> filePaths = manifest.files.keys.toList()..sort();
+    final List<String> directories = manifest.transferableDirectories.toList()
+      ..sort();
+    final File pending = File(
+      '${destination.path}.tmp-$pid-${DateTime.now().microsecondsSinceEpoch}',
+    );
     try {
-      final File pending = File(p.join(stage.path, 'next.json'));
-      final List<String> filePaths = manifest.files.keys.toList()..sort();
-      final List<String> directories = manifest.transferableDirectories.toList()
-        ..sort();
       pending.writeAsStringSync(
         '${jsonEncode(<String, Object?>{
           'schema_version': 1,
@@ -129,34 +127,11 @@ final class PterodactylTransferBaselineStore {
         })}\n',
         flush: true,
       );
-      if (_fileType(destination.path) == FileSystemEntityType.file) {
-        destination.renameSync(previous.path);
-        movedPrevious = true;
-      }
-      try {
-        pending.renameSync(destination.path);
-      } catch (error) {
-        if (movedPrevious) {
-          try {
-            previous.renameSync(destination.path);
-          } catch (recoveryError) {
-            preserveStage = true;
-            throw StateError(
-              'Baseline write failed: $error. Recovery failed: $recoveryError. Previous baseline: ${previous.path}',
-            );
-          }
-        }
-        rethrow;
-      }
+      // rename() replaces the old baseline atomically, so a crash never
+      // leaves this identity without one.
+      pending.renameSync(destination.path);
     } finally {
-      if (!preserveStage) {
-        try {
-          stage.deleteSync(recursive: true);
-        } on FileSystemException {
-          // The installed baseline is authoritative; leftover staging files
-          // must not turn a committed write into an apparent failure.
-        }
-      }
+      if (pending.existsSync()) pending.deleteSync();
     }
   }
 

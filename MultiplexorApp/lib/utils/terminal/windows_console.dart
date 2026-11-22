@@ -48,6 +48,11 @@ const int _mouseEventType = 0x0002;
 
 const int _mouseMoved = 0x0001;
 const int _mouseWheeled = 0x0004;
+const int _mouseHWheeled = 0x0008;
+
+const int _fromLeft1stButton = 0x0001;
+const int _rightmostButton = 0x0002;
+const int _fromLeft2ndButton = 0x0004;
 
 const int _waitObject0 = 0x00000000;
 
@@ -126,7 +131,7 @@ class WindowsConsole {
   final Queue<int> _pending = Queue<int>();
 
   bool _mouseReporting = false;
-  int _lastMouseButton = 0;
+  final WindowsMouseTranslator _mouse = WindowsMouseTranslator();
   int _highSurrogate = 0;
 
   /// True when this process is attached to a real Windows console this class
@@ -406,44 +411,72 @@ class WindowsConsole {
     if (!_mouseReporting) {
       return;
     }
-    final int col = view.getInt16(base + 4, Endian.little) + 1;
-    final int row = view.getInt16(base + 6, Endian.little) + 1;
-    final int buttons = view.getUint32(base + 8, Endian.little);
-    final int flags = view.getUint32(base + 16, Endian.little);
+    final String? report = _mouse.translate(
+      col: view.getInt16(base + 4, Endian.little) + 1,
+      row: view.getInt16(base + 6, Endian.little) + 1,
+      buttons: view.getUint32(base + 8, Endian.little),
+      flags: view.getUint32(base + 16, Endian.little),
+    );
+    if (report != null) {
+      _pending.addAll(report.codeUnits);
+    }
+  }
+}
 
+/// Turns MOUSE_EVENT_RECORD fields into the SGR (`?1006`) reports [TermIo]
+/// asks xterm for, matching click-only reporting.
+class WindowsMouseTranslator {
+  /// The button whose press was reported, so its release can be. Null when
+  /// none was, as for the back and forward buttons.
+  int? _pressedButton;
+
+  /// The report for one record, or null when click-only xterm reporting would
+  /// send nothing for it.
+  String? translate({
+    required int col,
+    required int row,
+    required int buttons,
+    required int flags,
+  }) {
     if ((flags & _mouseWheeled) != 0) {
       // The wheel delta is the signed high word of the button state.
-      final int delta = view.getInt16(base + 10, Endian.little);
-      _emitMouse(delta > 0 ? 64 : 65, col, row, pressed: true);
-      return;
+      final int delta = (buttons >> 16).toSigned(16);
+      return _sgr(delta > 0 ? 64 : 65, col, row, pressed: true);
     }
-    if ((flags & _mouseMoved) != 0) {
-      // Match click-only xterm reporting: passive motion and button drags do
-      // not become input events. The eventual release still carries its
-      // current coordinates, so press/release hit testing remains intact.
-      return;
+    if ((flags & (_mouseHWheeled | _mouseMoved)) != 0) {
+      // Horizontal scrolling, passive motion, and drags are not reported.
+      // The eventual release still carries its current coordinates, so
+      // press/release hit testing remains intact.
+      return null;
     }
-    if (buttons != 0) {
-      _lastMouseButton = _buttonCode(buttons);
-      _emitMouse(_lastMouseButton, col, row, pressed: true);
-      return;
+    final int? button = _buttonCode(buttons);
+    if (button != null) {
+      _pressedButton = button;
+      return _sgr(button, col, row, pressed: true);
     }
-    // Every button is up: this is the release of whichever went down last.
-    _emitMouse(_lastMouseButton, col, row, pressed: false);
+    final int? released = _pressedButton;
+    if (released == null) {
+      return null;
+    }
+    _pressedButton = null;
+    return _sgr(released, col, row, pressed: false);
   }
 
-  int _buttonCode(int buttons) {
-    if ((buttons & 0x0002) != 0) {
-      return 2; // Rightmost.
+  /// The xterm button for the pressed state, or null when only the extra
+  /// (back, forward) buttons are down.
+  int? _buttonCode(int buttons) {
+    if ((buttons & _rightmostButton) != 0) {
+      return 2;
     }
-    if ((buttons & 0x0004) != 0) {
-      return 1; // Middle.
+    if ((buttons & _fromLeft2ndButton) != 0) {
+      return 1;
     }
-    return 0; // Leftmost, and anything more exotic.
+    if ((buttons & _fromLeft1stButton) != 0) {
+      return 0;
+    }
+    return null;
   }
 
-  /// Writes an SGR (`?1006`) mouse report, the encoding [TermIo] asks for.
-  void _emitMouse(int code, int col, int row, {required bool pressed}) {
-    _pending.addAll('\x1B[<$code;$col;$row${pressed ? 'M' : 'm'}'.codeUnits);
-  }
+  String _sgr(int code, int col, int row, {required bool pressed}) =>
+      '\x1B[<$code;$col;$row${pressed ? 'M' : 'm'}';
 }

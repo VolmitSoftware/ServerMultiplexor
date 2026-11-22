@@ -104,7 +104,14 @@ MonitorFrame buildDetailFrame({
     );
   }
 
+  // Only `[now - range, now]` is ever drawn; see [monitorHistorySince].
+  history = monitorHistorySince(history, now.subtract(range));
   final MetricSample? latest = history.isEmpty ? null : history.last;
+  final DateTime start = chartWindowStart(
+    history: history,
+    now: now,
+    range: range,
+  );
   final bool grid = columns >= _gridMinColumns;
   final int available = lines - _headerRows - _footerRows;
   final List<int> chartHeights = _planChartHeights(
@@ -128,6 +135,8 @@ MonitorFrame buildDetailFrame({
       charts: _resolveCharts(
         history: history,
         latest: latest,
+        start: start,
+        now: now,
         count: grid
             ? (chartHeights.length >= 3 ? 5 : chartHeights.length * 2)
             : chartHeights.length,
@@ -135,7 +144,7 @@ MonitorFrame buildDetailFrame({
       grid: grid,
       columns: columns,
       theme: theme,
-      start: chartWindowStart(history: history, now: now, range: range),
+      start: start,
       badge: rangeLabel(range),
       now: now,
     ),
@@ -210,28 +219,31 @@ int _minInt(int a, int b) => a < b ? a : b;
 List<_DetailChart> _resolveCharts({
   required List<MetricSample> history,
   required MetricSample? latest,
+  required DateTime start,
+  required DateTime now,
   required int count,
 }) {
+  // Axis ceilings follow what the charts show, `[start, now]`: a spike that
+  // has scrolled out of the window must not keep flattening the plot.
   double? cpuPeak;
   double? memoryPeak;
+  double? peakMaxPlayers;
   for (final MetricSample sample in history) {
+    if (sample.ts.isBefore(start) || sample.ts.isAfter(now)) continue;
     final double? cpu = sample.cpuPercent;
     final int? memory = sample.rssBytes;
+    final int? max = sample.maxPlayers;
     if (cpu != null && (cpuPeak == null || cpu > cpuPeak)) cpuPeak = cpu;
     if (memory != null && (memoryPeak == null || memory > memoryPeak)) {
       memoryPeak = memory.toDouble();
+    }
+    if (max != null && (peakMaxPlayers == null || max > peakMaxPlayers)) {
+      peakMaxPlayers = max.toDouble();
     }
   }
   final int? memoryLimit = latest?.memoryLimitBytes;
   String titled(String title, String? reading) =>
       reading == null ? title : '$title $reading';
-  double? peakMaxPlayers;
-  for (final MetricSample sample in history) {
-    final int? max = sample.maxPlayers;
-    if (max != null && (peakMaxPlayers == null || max > peakMaxPlayers)) {
-      peakMaxPlayers = max.toDouble();
-    }
-  }
   final NetworkRateUnit? networkUnit = preferredNetworkRateUnit(history);
   final String networkTitle = switch (networkUnit) {
     NetworkRateUnit.packetsPerSecond => 'NETWORK PPS · RX/TX',
@@ -393,7 +405,7 @@ List<String> _headerPanel({
   }
 
   return renderPanel(
-    title: instance,
+    title: monitorPlainText(instance),
     badge: '${monitorSpinner(theme, frame)} DETAIL · ${rangeLabel(range)}',
     content: <String>[theme.paint(facts.join(' · '), theme.text)],
     width: columns,
@@ -544,7 +556,7 @@ List<String> _logPanel({
   final String? logPath = latest?.logPath;
   final String badge = logPath == null || logPath.isEmpty
       ? 'no log'
-      : logPath.split(_pathSeparator).last;
+      : monitorPlainText(logPath.split(_pathSeparator).last);
 
   final List<String> content = <String>[];
   if (logLines.isEmpty) {
@@ -552,7 +564,7 @@ List<String> _logPanel({
   } else {
     final int from = logLines.length > inner ? logLines.length - inner : 0;
     for (int index = from; index < logLines.length; index++) {
-      content.add(theme.paint(logLines[index], theme.faint));
+      content.add(theme.paint(monitorPlainText(logLines[index]), theme.faint));
     }
   }
   // Bottom-aligned: a short tail sits on the floor of the panel, where the

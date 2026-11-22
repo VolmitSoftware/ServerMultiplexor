@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import '../../utils/terminal/ansi.dart';
 import '../../utils/terminal/term_events.dart';
@@ -191,6 +192,9 @@ final class PterodactylConsoleTerminal {
   final List<String> _pendingOutput = <String>[];
   final MinecraftConsoleCompletion _completion = MinecraftConsoleCompletion();
   int _cursor = 0;
+
+  /// First buffer entry shown on the prompt row when input is wider than it.
+  int _inputScroll = 0;
   int _historyIndex = 0;
   _ConsoleCompletionCycle? _completionCycle;
   String? _completionHint;
@@ -203,6 +207,7 @@ final class PterodactylConsoleTerminal {
   bool _chromeVisible = false;
   bool _acceptOutput = true;
   int _droppedOutputLines = 0;
+  String? _endedReason;
   Timer? _outputTimer;
   final Completer<_ConsoleTerminalFailure> _terminalFailure =
       Completer<_ConsoleTerminalFailure>.sync();
@@ -228,7 +233,7 @@ final class PterodactylConsoleTerminal {
       final Object first = await Future.any<Object>(<Future<Object>>[
         connecting.then<Object>((_) => const _ConsoleConnected()),
         input.then<Object>((_) => const _ConsoleDetached()),
-        _connection.done.then<Object>((_) => const _ConsoleDetached()),
+        _connection.done.then<Object>((_) => const _ConsoleFinished()),
         _terminalFailure.future.then<Object>(
           (_ConsoleTerminalFailure value) => value,
         ),
@@ -236,10 +241,11 @@ final class PterodactylConsoleTerminal {
       if (first case final _ConsoleTerminalFailure failure) {
         Error.throwWithStackTrace(failure.error, failure.stackTrace);
       }
-      if (first is _ConsoleDetached) return;
+      if (first is _ConsoleFinished) _throwIfEnded();
+      if (first is! _ConsoleConnected) return;
       final Object finished = await Future.any<Object>(<Future<Object>>[
         input.then<Object>((_) => const _ConsoleDetached()),
-        _connection.done.then<Object>((_) => const _ConsoleDetached()),
+        _connection.done.then<Object>((_) => const _ConsoleFinished()),
         _terminalFailure.future.then<Object>(
           (_ConsoleTerminalFailure value) => value,
         ),
@@ -247,6 +253,7 @@ final class PterodactylConsoleTerminal {
       if (finished case final _ConsoleTerminalFailure failure) {
         Error.throwWithStackTrace(failure.error, failure.stackTrace);
       }
+      if (finished is _ConsoleFinished) _throwIfEnded();
     } finally {
       _acceptOutput = false;
       _outputTimer?.cancel();
@@ -278,6 +285,13 @@ final class PterodactylConsoleTerminal {
         }
       }
     }
+  }
+
+  /// A session that ended itself is a failure the caller should show; the
+  /// lifecycle `finally` in [run] restores the terminal before it propagates.
+  void _throwIfEnded() {
+    final String? reason = _endedReason;
+    if (reason != null) throw PterodactylConsoleUnavailableException(reason);
   }
 
   Future<void> _inputLoop() async {
@@ -490,8 +504,12 @@ final class PterodactylConsoleTerminal {
           PterodactylConsoleConnectionState.connecting ||
           PterodactylConsoleConnectionState.reconnecting ||
           PterodactylConsoleConnectionState.disconnected ||
-          PterodactylConsoleConnectionState.error => false,
+          PterodactylConsoleConnectionState.error ||
+          PterodactylConsoleConnectionState.ended => false,
         };
+        if (state == PterodactylConsoleConnectionState.ended) {
+          _endedReason = message ?? 'The remote console ended.';
+        }
         if (state != PterodactylConsoleConnectionState.connected &&
             state != PterodactylConsoleConnectionState.refreshing) {
           _serverAcceptsCommands = false;
@@ -503,20 +521,18 @@ final class PterodactylConsoleTerminal {
           PterodactylConsoleConnectionState.refreshing => 'refreshing auth',
           PterodactylConsoleConnectionState.disconnected => 'disconnected',
           PterodactylConsoleConnectionState.error => 'connection error',
+          PterodactylConsoleConnectionState.ended => 'ended',
         };
+        final bool failed =
+            state == PterodactylConsoleConnectionState.error ||
+            state == PterodactylConsoleConnectionState.ended;
         if (message != null &&
-            (state == PterodactylConsoleConnectionState.error ||
+            (failed ||
                 state == PterodactylConsoleConnectionState.disconnected)) {
           _printNotice(
-            state == PterodactylConsoleConnectionState.error
-                ? 'CONNECTION ERROR'
-                : 'DISCONNECTED',
+            failed ? 'CONNECTION ERROR' : 'DISCONNECTED',
             message,
-            _style(
-              state == PterodactylConsoleConnectionState.error
-                  ? Ansi.red
-                  : Ansi.yellow,
-            ),
+            _style(failed ? Ansi.red : Ansi.yellow),
           );
         } else {
           _redraw();
@@ -626,7 +642,13 @@ final class PterodactylConsoleTerminal {
     }
   }
 
-  String _clipRendered(String line) => Ansi.clipVisible(line, _usableWidth);
+  /// Clips to the terminal width, ending a cut line with a visible marker so a
+  /// truncated log line is never mistaken for a complete one.
+  String _clipRendered(String line) {
+    final int width = _usableWidth;
+    if (Ansi.visibleLength(line) <= width) return line;
+    return '${Ansi.clipVisible(line, width - 1)}${_style(Ansi.reset)}…';
+  }
 
   void _printNotice(String label, String message, String tone) {
     final List<String> lines = _safe(message).split('\n');
@@ -646,27 +668,34 @@ final class PterodactylConsoleTerminal {
     if (!_transportConnected && !_acceptOutput) return;
     _clearChrome();
     final String status = _statusLine();
-    final String line = _buffer.join();
     final String fullPrompt =
         '${_style(Ansi.cyan)}${_safe(_prompt)}${_style(Ansi.reset)}';
     final String prompt = Ansi.clipVisible(fullPrompt, _usableWidth);
     final int promptWidth = Ansi.visibleLength(prompt);
     final int available = (_usableWidth - promptWidth).clamp(0, 4096);
-    final String visibleInput = _safe(line).length <= available
-        ? _safe(line)
-        : _safe(line).substring(_safe(line).length - available);
+    final int start = _inputWindowStart(available);
+    final int end = math.min(_buffer.length, start + available);
+    final String visibleInput = _buffer.sublist(start, end).map(_safe).join();
     _terminal.write(
       '\r${Ansi.eraseLine}${_clipRendered(status)}\r\n'
       '${Ansi.eraseLine}$prompt$visibleInput',
     );
     _chromeVisible = true;
-    final int hiddenCharacters = line.length - visibleInput.length;
-    final int visibleCursor = (_cursor - hiddenCharacters).clamp(
-      0,
-      visibleInput.length,
-    );
-    final int moveLeft = visibleInput.length - visibleCursor;
+    final int moveLeft = _buffer.sublist(_cursor, end).map(_safe).join().length;
     if (moveLeft > 0) _terminal.write('\x1b[${moveLeft}D');
+  }
+
+  /// Scrolls the input window only as far as needed to keep the cursor on
+  /// screen, so editing the start of a long command does not jump the view.
+  int _inputWindowStart(int available) {
+    if (available <= 0) return _inputScroll = _cursor;
+    if (_cursor < _inputScroll) _inputScroll = _cursor;
+    if (_cursor >= _inputScroll + available) {
+      _inputScroll = _cursor - available + 1;
+    }
+    final int widest = math.max(0, _buffer.length - available + 1);
+    if (_inputScroll > widest) _inputScroll = widest;
+    return _inputScroll;
   }
 
   String _statusLine() {
@@ -1039,6 +1068,10 @@ final class _ConsoleConnected {
 
 final class _ConsoleDetached {
   const _ConsoleDetached();
+}
+
+final class _ConsoleFinished {
+  const _ConsoleFinished();
 }
 
 final class _ConsoleTerminalFailure {

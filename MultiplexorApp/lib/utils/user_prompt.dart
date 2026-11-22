@@ -65,12 +65,15 @@ class Ui {
   }
 
   static void rule() {
-    final int width = TermIo.instance.terminalColumns.clamp(20, 100);
+    // At most one column short of the terminal, so it never wraps.
+    final int width = TermIo.instance.terminalColumns.clamp(2, 100);
     stdout.writeln(' ${Ansi.style('─' * (width - 2), Ansi.gray)}');
   }
 
   static void keyValue(String key, String value) {
-    stdout.writeln('   ${Ansi.style(key.padRight(14), Ansi.gray)} $value');
+    stdout.writeln(
+      '   ${Ansi.style(Ansi.padVisible(key, 14), Ansi.gray)} $value',
+    );
   }
 
   static void blank() => stdout.writeln('');
@@ -146,9 +149,11 @@ class Ui {
     ) {
       final String glyph = _spinnerFrames[frame % _spinnerFrames.length];
       frame++;
+      // A wrapped frame would leave its first row behind on every tick.
+      final String text = Ansi.clipVisible(message, io.terminalColumns - 4);
       stdout.write(
         '\r${Ansi.eraseLine} ${Ansi.style(glyph, Ansi.cyan)} '
-        '${Ansi.style(message, Ansi.gray)}',
+        '${Ansi.style(text, Ansi.gray)}',
       );
     });
     try {
@@ -170,7 +175,8 @@ class Ui {
     }
     final TermIo io = TermIo.instance;
     io.drainInput();
-    stdout.write('   ${Ansi.style(message, Ansi.gray)}');
+    final String text = Ansi.clipVisible(message, io.terminalColumns - 4);
+    stdout.write('   ${Ansi.style(text, Ansi.gray)}');
     io.setRawMode(true);
     io.hideCursor();
     try {
@@ -265,6 +271,8 @@ class Ui {
         hint:
             'up/down · enter/space toggle · a all · x none · d done · esc back',
         footer: '${selected.length} of ${options.length} selected',
+        // Reopened after every toggle: keys typed meanwhile are meant for it.
+        discardPendingInput: false,
         onActionKey: (String rawChar, MenuEntry<int> highlighted) =>
             rawChar == ' ' ? highlighted.value : null,
       );
@@ -406,15 +414,14 @@ class Ui {
       return readPromptLine(
         readEvent: io.readEvent,
         redraw: (List<String> characters, int cursor) {
-          final int width = (io.terminalColumns - 4).clamp(1, 10000);
-          final int start = (cursor - width + 1).clamp(0, characters.length);
-          final int end = (start + width).clamp(start, characters.length);
-          final String visible = masked
-              ? '*' * (end - start)
-              : characters.sublist(start, end).join();
-          stdout.write('\r${Ansi.eraseLine}  $visible');
-          final int back = end - cursor;
-          if (back > 0) stdout.write('\x1B[${back}D');
+          final ({String text, int back}) view = promptFieldView(
+            characters,
+            cursor: cursor,
+            width: (io.terminalColumns - 4).clamp(1, 10000),
+            masked: masked,
+          );
+          stdout.write('\r${Ansi.eraseLine}  ${view.text}');
+          if (view.back > 0) stdout.write('\x1B[${view.back}D');
         },
         onInterrupt: () {
           io.restoreTerminal();
@@ -473,10 +480,16 @@ class Ui {
     );
     final String other = theme.paint(defaultValue ? ' n ' : ' y ', theme.faint);
     final String chips = defaultValue ? '$chosen $other' : '$other $chosen';
-    stdout.write(
-      '${theme.paint('?', '${theme.bold}${theme.accent}')} '
-      '${theme.paint(prompt, '${theme.bold}${theme.text}')} '
-      '$chips ${theme.paint('(esc back) ›', theme.faint)} ',
+    final String question =
+        '${theme.paint('?', '${theme.bold}${theme.accent}')} '
+        '${theme.paint(prompt, '${theme.bold}${theme.text}')} '
+        '$chips ${theme.paint('(esc back) ›', theme.faint)} ';
+    stdout.write(question);
+    // On a narrow terminal the question wraps, and erasing only the cursor's
+    // row would leave its head above the answer.
+    final String erase = Ansi.eraseWrapped(
+      Ansi.visibleLength(question),
+      io.terminalColumns,
     );
     io.setRawMode(true);
 
@@ -485,7 +498,7 @@ class Ui {
     // (the stair-step bug).
     bool finish(bool value) {
       io.setRawMode(false);
-      stdout.write('\r${Ansi.eraseLine}');
+      stdout.write(erase);
       _inputAccepted(
         prompt,
         value ? 'yes' : 'no',
@@ -502,7 +515,7 @@ class Ui {
             return finish(defaultValue);
           case TermEventKind.escape:
             io.setRawMode(false);
-            stdout.write('\r${Ansi.eraseLine}');
+            stdout.write(erase);
             throw const PromptBackNavigation();
           case TermEventKind.ctrlC:
             io.restoreTerminal();

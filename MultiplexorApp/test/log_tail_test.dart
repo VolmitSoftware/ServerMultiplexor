@@ -21,6 +21,22 @@ void main() {
       expect(tailLines('a\r\nb\r\n', 2), <String>['a', 'b']);
     });
 
+    test('reduces captured terminal output to plain single-row text', () {
+      expect(
+        tailLines(
+          '\x1B[31m[12:00:00 ERROR]\x1B[0m: boom\x1B[K\n'
+          '\tat com.example.Boom.run(Boom.java:7)\n'
+          '\x1BM\x1B[219C\x1B=\x1B>\x1B[?2026\$p\x1B]0;title\x07done\x08\n',
+          3,
+        ),
+        <String>[
+          '[12:00:00 ERROR]: boom',
+          '    at com.example.Boom.run(Boom.java:7)',
+          'done',
+        ],
+      );
+    });
+
     test('returns an empty list for empty text', () {
       expect(tailLines('', 5), isEmpty);
     });
@@ -65,6 +81,20 @@ void main() {
         'line 19998 padded out so the file exceeds the window',
         'line 19999 padded out so the file exceeds the window',
       ]);
+    });
+
+    test('never returns the cut-off line a large window starts in', () async {
+      final File file = File('${dir.path}/long.log');
+      final List<String> written = <String>[
+        for (int i = 0; i < 1000; i++)
+          'line ${i.toString().padLeft(4, '0')} ${'x' * 136}',
+      ];
+      file.writeAsStringSync('${written.join('\n')}\n');
+
+      final List<String> tail = await readLogTail(file.path, 500);
+      expect(tail, isNotEmpty);
+      expect(written.toSet().containsAll(tail), isTrue);
+      expect(tail.last, written.last);
     });
 
     test(

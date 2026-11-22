@@ -26,6 +26,8 @@ import 'addons/addon_catalog.dart';
 import 'addons/addon_installer.dart';
 import 'addons/addon_resolver.dart';
 import 'content/content_store.dart';
+import '../utils/prompt/line_input.dart';
+import '../utils/prompt/menu.dart' show PromptBackNavigation;
 import '../utils/terminal/term_io.dart';
 import 'consumer_service.dart';
 import 'build_process.dart';
@@ -96,6 +98,9 @@ class NativeCommandService {
   static final Set<int> _reservedRuntimePorts = <int>{};
   static final Map<String, Future<void>> _startingWatchers =
       <String, Future<void>>{};
+  static const Duration _tmuxSnapshotTtl = Duration(milliseconds: 500);
+  Future<_TmuxSnapshot>? _tmuxSnapshot;
+  DateTime _tmuxSnapshotAt = DateTime.fromMillisecondsSinceEpoch(0);
   ConsumerProfile? _consumerOverride;
 
   /// Persistent RCON connections, reused across dashboard refreshes so the
@@ -654,7 +659,7 @@ class NativeCommandService {
             : (await _runProcess('tmux', <String>[
                     'send-keys',
                     '-t',
-                    _tmuxSessionName(profile, instance),
+                    _tmuxTarget(_tmuxSessionName(profile, instance)),
                     'op $username',
                     'Enter',
                   ])).exitCode ==
@@ -985,22 +990,52 @@ class NativeCommandService {
     return answer.isEmpty || answer == 'y' || answer == 'yes';
   }
 
-  /// Reads a line with terminal echo suppressed so the PIN is not shown.
+  /// Reads a PIN without echo. Raw mode delivers Ctrl+C as a key instead of
+  /// a signal, so the terminal is always restored before the prompt ends.
   String _promptHidden(String message) {
     stdout.write(message);
-    bool? previous;
-    try {
-      previous = stdin.echoMode;
-      stdin.echoMode = false;
-    } catch (_) {}
-    final line = stdin.readLineSync() ?? '';
-    try {
-      if (previous != null) {
-        stdin.echoMode = previous;
+    final TermIo term = TermIo.instance;
+    if (!term.hasTerminal) {
+      // Redirected output rules out raw mode; still keep a typed PIN hidden.
+      bool? echo;
+      try {
+        if (stdin.hasTerminal) {
+          echo = stdin.echoMode;
+          stdin.echoMode = false;
+        }
+      } on StdinException {
+        echo = null;
       }
-    } catch (_) {}
-    stdout.writeln();
-    return line.trim();
+      try {
+        return (stdin.readLineSync() ?? '').trim();
+      } finally {
+        if (echo != null) {
+          try {
+            stdin.echoMode = echo;
+          } on StdinException {
+            // The terminal went away.
+          }
+        }
+        stdout.writeln();
+      }
+    }
+    term.setRawMode(true);
+    try {
+      return readPromptLine(
+        readEvent: term.readEvent,
+        redraw: (List<String> _, int _) {},
+        onInterrupt: () => throw _NativeCommandException('Cancelled', 130),
+      ).trim();
+    } on PromptBackNavigation {
+      throw _NativeCommandException('Cancelled', 130);
+    } on TermInputUnavailable {
+      throw _NativeCommandException('No terminal input for the PIN', 2);
+    } finally {
+      // Leave raw mode before the newline: with OPOST off it would not
+      // return the carriage.
+      term.setRawMode(false);
+      stdout.writeln();
+    }
   }
 
   String _promptPinTwice() {
@@ -1470,6 +1505,12 @@ class NativeCommandService {
         }
         await _runtimeWindowsRestartWorker(profile, rest[0], rest[1], io);
         return 0;
+      case 'resume-restart':
+        if (rest.length != 1) {
+          throw _NativeCommandException('Internal restart resume misuse', 2);
+        }
+        await _runtimeStart(profile, rest.single, io, resumeRestart: true);
+        return 0;
       case 'start':
         final parsed = _parseRuntimeTargetArgs(rest, allowNoConsole: true);
         await _runtimeStart(profile, parsed.instance, io);
@@ -1491,16 +1532,23 @@ class NativeCommandService {
         return 0;
       case 'stop':
         final bool force = rest.contains('--force');
+        final bool graceful = rest.contains('--graceful');
         final List<String> stopPositional = rest
             .where((String a) => a != '--graceful' && a != '--force')
             .toList(growable: false);
+        if ((force && graceful) || stopPositional.length > 1) {
+          throw _NativeCommandException(
+            'Usage: runtime stop [instance] [--graceful|--force]',
+            2,
+          );
+        }
         final String? stopTarget = stopPositional.isNotEmpty
             ? stopPositional.first
             : null;
         if (force) {
           await _runtimeForceStop(profile, stopTarget, io);
         } else {
-          await _runtimeStop(profile, stopTarget, io);
+          await _runtimeStop(profile, stopTarget, io, graceful: graceful);
         }
         return 0;
       case 'restart':
@@ -2922,6 +2970,7 @@ class NativeCommandService {
       session,
       'sh -lc ${_shellQuote(daemonShellCommand)}',
     ]);
+    _tmuxInvalidate();
     if (result.exitCode != 0) {
       throw _NativeCommandException(
         'Failed to start ${mods ? 'mods' : 'plugins'} watcher: ${result.stderr}',
@@ -2994,8 +3043,9 @@ class NativeCommandService {
     final result = await _runProcess('tmux', <String>[
       'kill-session',
       '-t',
-      session,
+      _tmuxTarget(session),
     ]);
+    _tmuxInvalidate();
     if (result.exitCode != 0) {
       throw _NativeCommandException(
         'Failed to stop watcher session $session: ${result.stderr}',
@@ -5760,21 +5810,36 @@ class NativeCommandService {
     return candidates.first;
   }
 
+  /// With [resumeRestart] this is the relaunch after an in-game /restart.
+  /// It only proceeds while the restart marker exists, so a stop or delete
+  /// issued at any point before the new session starts cancels it.
   Future<void> _runtimeStart(
     ConsumerProfile profile,
     String? inputInstance,
-    _NativeIoBuffer io,
-  ) => profile == ConsumerProfile.plugin
+    _NativeIoBuffer io, {
+    bool resumeRestart = false,
+  }) => profile == ConsumerProfile.plugin
       ? _withNetworkRuntimeStart(
-          () => _runtimeStartUnlocked(profile, inputInstance, io),
+          () => _runtimeStartUnlocked(
+            profile,
+            inputInstance,
+            io,
+            resumeRestart: resumeRestart,
+          ),
         )
-      : _runtimeStartUnlocked(profile, inputInstance, io);
+      : _runtimeStartUnlocked(
+          profile,
+          inputInstance,
+          io,
+          resumeRestart: resumeRestart,
+        );
 
   Future<void> _runtimeStartUnlocked(
     ConsumerProfile profile,
     String? inputInstance,
-    _NativeIoBuffer io,
-  ) async {
+    _NativeIoBuffer io, {
+    bool resumeRestart = false,
+  }) async {
     final instance = inputInstance?.trim().isNotEmpty == true
         ? inputInstance!.trim()
         : _currentInstance(profile);
@@ -5786,6 +5851,16 @@ class NativeCommandService {
     if (!_instanceExists(profile, instance)) {
       throw _NativeCommandException('Instance not found: $instance', 2);
     }
+
+    bool restartCancelled() {
+      if (!resumeRestart || !_runtimeRestartCancelled(profile, instance)) {
+        return false;
+      }
+      io.write('[INFO] Restart cancelled: $instance');
+      return true;
+    }
+
+    if (restartCancelled()) return;
 
     _validateNetworkRuntime(profile, instance);
     final bool proxy = _instanceIsVelocity(profile, instance);
@@ -5809,7 +5884,7 @@ class NativeCommandService {
 
     if (!proxy) await _runtimeEnsureDropinsWatcher(profile, instance, io);
 
-    if (await _runtimeRunning(profile, instance)) {
+    if (await _runtimeRunning(profile, instance, fresh: true)) {
       io.write('[WARN] Already running: $instance');
       return;
     }
@@ -5875,6 +5950,13 @@ class NativeCommandService {
         );
       }
 
+      // Re-checked last: a stop may have landed during the setup above.
+      if (restartCancelled()) return;
+      // A user start supersedes an earlier stop's cancel stamp.
+      if (!resumeRestart) {
+        File(_runtimeRestartCancelledFile(profile, instance)).deleteSyncSafe();
+      }
+
       final runtimeDir = _runtimeDir(profile);
       Directory(runtimeDir).createSync(recursive: true);
 
@@ -5921,13 +6003,10 @@ class NativeCommandService {
           'exec $javaCommand';
       final tmuxSession = _tmuxSessionName(profile, instance);
 
-      // Clear stale runtime markers when switching to tmux-backed runtime.
+      // The running check above removed any dead session. A session that
+      // exists now belongs to a concurrent start, so new-session must fail
+      // rather than kill it.
       File(_runtimeServerPidFile(profile, instance)).deleteSyncSafe();
-      File(_runtimeConsolePidFile(profile, instance)).deleteSyncSafe();
-
-      if (!Platform.isWindows && await _tmuxSessionExists(tmuxSession)) {
-        await _runProcess('tmux', <String>['kill-session', '-t', tmuxSession]);
-      }
 
       final startResult = await _runProcess('tmux', <String>[
         'new-session',
@@ -5937,13 +6016,24 @@ class NativeCommandService {
         ..._tmuxDetachedSizeArgs(),
         'sh -lc ${_shellQuote(runScript)}',
       ]);
+      _tmuxInvalidate();
       if (startResult.exitCode != 0) {
         throw _NativeCommandException(
           'Failed to start runtime for $instance: ${startResult.stderr}',
           1,
         );
       }
-      await _tmuxEnablePaneLogging(tmuxSession, logFile.path);
+      // A stop that landed after the last check saw no session to stop.
+      if (restartCancelled()) {
+        await _tmuxKillSession(tmuxSession);
+        File(_runtimeServerPidFile(profile, instance)).deleteSyncSafe();
+        return;
+      }
+      if (!await _tmuxEnablePaneLogging(tmuxSession, logFile.path)) {
+        io.error(
+          '[WARN] Console output is not being captured; state stays "starting": $instance',
+        );
+      }
 
       await Future<void>.delayed(const Duration(milliseconds: 350));
       final running = await _tmuxSessionExists(tmuxSession);
@@ -5982,7 +6072,6 @@ class NativeCommandService {
   ) async {
     final String serverPidFile = _runtimeServerPidFile(profile, instance);
     File(serverPidFile).deleteSyncSafe();
-    File(_runtimeConsolePidFile(profile, instance)).deleteSyncSafe();
     File(_runtimeHostPidFile(profile, instance)).deleteSyncSafe();
     File(_runtimeHostTokenFile(profile, instance)).deleteSyncSafe();
     File(_runtimeHostOwnerFile(profile, instance)).deleteSyncSafe();
@@ -6214,27 +6303,31 @@ class NativeCommandService {
         1,
       );
     }
-    await _runtimeStart(profile, instance, io);
+    // A stop or delete clears the marker to cancel the relaunch; the pause
+    // lets a stop that saw the host exit finish clearing it.
+    await Future<void>.delayed(const Duration(seconds: 2));
+    if (_runtimeRestartCancelled(profile, instance)) {
+      io.write(
+        '[INFO] ${DateTime.now().toIso8601String()} Restart cancelled for '
+        '${profile.shortName}/$instance',
+      );
+      return;
+    }
+    await _runtimeStart(profile, instance, io, resumeRestart: true);
   }
 
-  Future<void> _tmuxEnablePaneLogging(
+  Future<bool> _tmuxEnablePaneLogging(
     String tmuxSession,
     String logFilePath,
   ) async {
-    final command = 'cat >> ${_shellQuote(logFilePath)}';
-    final targets = <String>['$tmuxSession:0.0', '$tmuxSession:0'];
-    for (final target in targets) {
-      final result = await _runProcess('tmux', <String>[
-        'pipe-pane',
-        '-o',
-        '-t',
-        target,
-        command,
-      ]);
-      if (result.exitCode == 0) {
-        return;
-      }
-    }
+    final ProcessResult result = await _runProcess('tmux', <String>[
+      'pipe-pane',
+      '-o',
+      '-t',
+      _tmuxTarget(tmuxSession),
+      'cat >> ${_shellQuote(logFilePath)}',
+    ]);
+    return result.exitCode == 0;
   }
 
   Future<void> _runtimeEnsureDropinsWatcher(
@@ -6304,7 +6397,7 @@ class NativeCommandService {
     await _runProcess('tmux', <String>[
       'display-message',
       '-t',
-      session,
+      _tmuxTarget(session),
       'Dropins synced: $updatedCount jar update(s)',
     ]);
   }
@@ -6360,11 +6453,7 @@ class NativeCommandService {
     }
 
     final tmuxSession = _tmuxSessionName(profile, instance);
-    if (await _tmuxSessionExists(tmuxSession) &&
-        !await _tmuxSessionHasLivePane(tmuxSession)) {
-      await _runProcess('tmux', <String>['kill-session', '-t', tmuxSession]);
-    }
-    if (!await _tmuxSessionExists(tmuxSession)) {
+    if (!await _runtimeRunning(profile, instance, fresh: true)) {
       io.write('[INFO] Runtime is not running. Starting $instance...');
       await _runtimeStart(profile, instance, io);
       if (!await _tmuxSessionExists(tmuxSession)) {
@@ -6419,164 +6508,133 @@ class NativeCommandService {
 
     final session = _allConsolesSessionName(profile);
     if (await _tmuxSessionExists(session)) {
-      await _runProcess('tmux', <String>['kill-session', '-t', session]);
+      await _tmuxKillSession(session);
     }
 
     String paneCommandFor(String instance) {
       final port = _instanceGetServerPort(profile, instance);
-      final targetSession = _tmuxSessionName(profile, instance);
+      final String target = _tmuxTarget(_tmuxSessionName(profile, instance));
       final heading = '=== $instance (port $port) ===';
       final missingMessage = 'Session not available: $instance';
       return 'printf %s\\n ${_shellQuote(heading)}; '
-          'if tmux has-session -t ${_shellQuote(targetSession)} 2>/dev/null; then '
-          'exec env -u TMUX tmux attach-session -t ${_shellQuote(targetSession)}; '
+          'if tmux has-session -t ${_shellQuote(target)} 2>/dev/null; then '
+          // A nested attach must reach the server hosting this pane.
+          'exec env -u TMUX tmux -S "\${TMUX%%,*}" '
+          'attach-session -t ${_shellQuote(target)}; '
           'else '
           'echo ${_shellQuote(missingMessage)}; '
           'exec sh; '
           'fi';
     }
 
-    final first = running.first;
+    // Pane ids, not indexes: pane-base-index may start at 1.
+    final List<String> panes = <String>[];
     final create = await _runProcess('tmux', <String>[
       'new-session',
       '-d',
       '-s',
       session,
+      '-P',
+      '-F',
+      '#{pane_id}',
       ..._tmuxDetachedSizeArgs(),
-      'sh -lc ${_shellQuote(paneCommandFor(first))}',
+      'sh -lc ${_shellQuote(paneCommandFor(running.first))}',
     ]);
+    _tmuxInvalidate();
     if (create.exitCode != 0) {
       throw _NativeCommandException(
         'Failed to open all consoles view: ${create.stderr}',
         1,
       );
     }
+    panes.add(create.stdout.toString().trim());
 
-    for (var i = 1; i < running.length; i++) {
-      final instance = running[i];
-      final split = await _runProcess('tmux', <String>[
-        'split-window',
-        '-t',
-        '$session:0',
-        'sh -lc ${_shellQuote(paneCommandFor(instance))}',
-      ]);
-      if (split.exitCode != 0) {
-        throw _NativeCommandException(
-          'Failed to add pane for $instance: ${split.stderr}',
-          1,
-        );
+    try {
+      for (final String instance in running.skip(1)) {
+        final split = await _runProcess('tmux', <String>[
+          'split-window',
+          '-t',
+          _tmuxTarget(session),
+          '-P',
+          '-F',
+          '#{pane_id}',
+          'sh -lc ${_shellQuote(paneCommandFor(instance))}',
+        ]);
+        if (split.exitCode != 0) {
+          throw _NativeCommandException(
+            'Failed to add pane for $instance: ${split.stderr}',
+            1,
+          );
+        }
+        panes.add(split.stdout.toString().trim());
+        await _runProcess('tmux', <String>[
+          'select-layout',
+          '-t',
+          _tmuxTarget(session),
+          layoutName,
+        ]);
       }
       await _runProcess('tmux', <String>[
         'select-layout',
         '-t',
-        '$session:0',
+        _tmuxTarget(session),
         layoutName,
       ]);
-    }
-    await _runProcess('tmux', <String>[
-      'select-layout',
-      '-t',
-      '$session:0',
-      layoutName,
-    ]);
 
-    await _tmuxConfigureConsoleSession(session);
-    await _runProcess('tmux', <String>[
-      'set-window-option',
-      '-t',
-      '$session:0',
-      'pane-border-status',
-      'top',
-    ]);
-    await _runProcess('tmux', <String>[
-      'set-window-option',
-      '-t',
-      '$session:0',
-      'pane-border-format',
-      '#{pane_title}',
-    ]);
-    for (var i = 0; i < running.length; i++) {
-      final instance = running[i];
-      final title = '$instance : ${_instanceGetServerPort(profile, instance)}';
+      await _tmuxConfigureConsoleSession(session);
+      for (final List<String> option in <List<String>>[
+        <String>['pane-border-status', 'top'],
+        <String>['pane-border-format', '#{pane_title}'],
+      ]) {
+        await _runProcess('tmux', <String>[
+          'set-window-option',
+          '-t',
+          _tmuxTarget(session),
+          ...option,
+        ]);
+      }
       await _runProcess('tmux', <String>[
-        'select-pane',
+        'set-option',
         '-t',
-        '$session:0.$i',
-        '-T',
-        title,
+        _tmuxTarget(session),
+        '@multiplexor-panes',
+        'on',
       ]);
-    }
-
-    Future<bool> bindRootIfMissing(String key, List<String> action) async {
-      final listKeys = await _runProcess('tmux', <String>[
-        'list-keys',
-        '-T',
-        'root',
-      ]);
-      var hasBinding = false;
-      if (listKeys.exitCode == 0) {
-        final lines = (listKeys.stdout ?? '')
-            .toString()
-            .split('\n')
-            .map((e) => e.trim())
-            .where((e) => e.isNotEmpty);
-        final pattern = RegExp('^bind-key(?:\\s+-T\\s+root)?\\s+$key\\b');
-        hasBinding = lines.any((line) => pattern.hasMatch(line));
+      for (var i = 0; i < running.length; i++) {
+        final instance = running[i];
+        final title =
+            '$instance : ${_instanceGetServerPort(profile, instance)}';
+        await _runProcess('tmux', <String>[
+          'select-pane',
+          '-t',
+          panes[i],
+          '-T',
+          title,
+        ]);
       }
-      if (hasBinding) {
-        return false;
+
+      final layoutLabel = layout == 'lateral' ? 'lateral' : 'grid';
+      io.write(
+        'All Consoles ($layoutLabel): ${running.length} running server(s)',
+      );
+      io.write('Navigate panes: Left/Right arrows. Type in the focused pane.');
+      io.write('Complete: Tab (server-native when supported).');
+      io.write('Scroll: mouse wheel. Drag-select text to copy it.');
+      io.write('Detach: Esc (or Ctrl+B then D). Servers keep running.');
+
+      final int exit = await _tmuxAttachConsole(
+        session,
+        panes: true,
+        transient: true,
+      );
+      if (exit != 0) {
+        io.error(
+          '[ERROR] Failed to attach all consoles view (tmux exit=$exit).',
+        );
       }
-      final bind = await _runProcess('tmux', <String>[
-        'bind-key',
-        '-T',
-        'root',
-        key,
-        ...action,
-      ]);
-      return bind.exitCode == 0;
-    }
-
-    final boundEsc = await bindRootIfMissing('Escape', <String>[
-      'detach-client',
-    ]);
-    final boundLeft = await bindRootIfMissing('Left', <String>[
-      'select-pane',
-      '-L',
-    ]);
-    final boundRight = await bindRootIfMissing('Right', <String>[
-      'select-pane',
-      '-R',
-    ]);
-
-    final layoutLabel = layout == 'lateral' ? 'lateral' : 'grid';
-    io.write(
-      'All Consoles ($layoutLabel): ${running.length} running server(s)',
-    );
-    io.write('Navigate panes: Left/Right arrows. Type in the focused pane.');
-    io.write('Complete: Tab (server-native when supported).');
-    io.write('Scroll: mouse wheel. Drag-select text to copy it.');
-    io.write('Detach: Esc (or Ctrl+B then D). Servers keep running.');
-
-    final attach = await Process.start(
-      'tmux',
-      <String>['attach-session', '-t', session],
-      environment: _terminalAttachEnv(),
-      mode: ProcessStartMode.inheritStdio,
-    );
-    final exit = await attach.exitCode;
-
-    if (boundEsc) {
-      await _runProcess('tmux', <String>['unbind-key', '-T', 'root', 'Escape']);
-    }
-    if (boundLeft) {
-      await _runProcess('tmux', <String>['unbind-key', '-T', 'root', 'Left']);
-    }
-    if (boundRight) {
-      await _runProcess('tmux', <String>['unbind-key', '-T', 'root', 'Right']);
-    }
-
-    if (exit != 0) {
-      io.error('[ERROR] Failed to attach all consoles view (tmux exit=$exit).');
+    } finally {
+      // Covers a failure before the attach, which kills it otherwise.
+      await _tmuxKillSession(session);
     }
   }
 
@@ -6628,54 +6686,7 @@ class NativeCommandService {
     io.write('Complete: Tab (server-native when supported).');
     io.write('Scroll: mouse wheel. Drag-select text to copy it.');
 
-    var temporaryEscBinding = false;
-    final listKeys = await _runProcess('tmux', <String>[
-      'list-keys',
-      '-T',
-      'root',
-    ]);
-    var hasEscapeBinding = false;
-    if (listKeys.exitCode == 0) {
-      final lines = (listKeys.stdout ?? '')
-          .toString()
-          .split('\n')
-          .map((e) => e.trim())
-          .where((e) => e.isNotEmpty);
-      hasEscapeBinding = lines.any(
-        (line) =>
-            RegExp(r'^bind-key(?:\s+-T\s+root)?\s+Escape\b').hasMatch(line),
-      );
-    }
-
-    if (!hasEscapeBinding) {
-      final bind = await _runProcess('tmux', <String>[
-        'bind-key',
-        '-T',
-        'root',
-        'Escape',
-        'detach-client',
-      ]);
-      if (bind.exitCode == 0) {
-        temporaryEscBinding = true;
-      } else {
-        io.error(
-          '[WARN] Could not enable Esc detach binding; use Ctrl+B then D.',
-        );
-      }
-    }
-
-    final attach = await Process.start(
-      'tmux',
-      <String>['attach-session', '-t', tmuxSession],
-      environment: _terminalAttachEnv(),
-      mode: ProcessStartMode.inheritStdio,
-    );
-    final exit = await attach.exitCode;
-
-    if (temporaryEscBinding) {
-      await _runProcess('tmux', <String>['unbind-key', '-T', 'root', 'Escape']);
-    }
-
+    final int exit = await _tmuxAttachConsole(tmuxSession, panes: false);
     if (exit != 0) {
       io.error(
         '[ERROR] Failed to attach console for $instance (tmux exit=$exit).',
@@ -6684,39 +6695,243 @@ class NativeCommandService {
     io.write('Server console exited with code $exit');
   }
 
+  /// Root-table keys for console sessions. Each one acts only in sessions
+  /// carrying its option and passes the key through everywhere else, so the
+  /// user's other tmux sessions keep their keys. Esc returns a client that
+  /// was switched here (Multiplexor running inside tmux) and detaches one
+  /// that attached.
+  static const Map<String, List<String>> _tmuxConsoleKeys =
+      <String, List<String>>{
+        'Escape': <String>[
+          'if-shell',
+          '-F',
+          '#{@multiplexor-console}',
+          "if-shell -F '#{client_last_session}' 'switch-client -l' "
+              'detach-client',
+          'send-keys Escape',
+        ],
+        'Left': <String>[
+          'if-shell',
+          '-F',
+          '#{@multiplexor-panes}',
+          'select-pane -L',
+          'send-keys Left',
+        ],
+        'Right': <String>[
+          'if-shell',
+          '-F',
+          '#{@multiplexor-panes}',
+          'select-pane -R',
+          'send-keys Right',
+        ],
+      };
+
+  /// Attaches (or, inside tmux, switches) to [session] and returns once the
+  /// user leaves it. The console key bindings live only for that span and
+  /// are dropped on every exit path, including hangup and terminate, which
+  /// release them synchronously because exit() follows at once.
+  ///
+  /// A [transient] view is killed before the release: its panes hold nested
+  /// clients in console sessions, which would otherwise keep the keys bound.
+  Future<int> _tmuxAttachConsole(
+    String session, {
+    required bool panes,
+    bool transient = false,
+  }) async {
+    final List<String> keys = await _tmuxBindConsoleKeys(panes: panes);
+    // Nested clients outlive kill-session briefly; their ttys are the panes'.
+    final Set<String> viewTtys = transient
+        ? await _tmuxPaneTtys(session)
+        : const <String>{};
+    final void Function() removeHook = TermIo.instance.addSignalExitHook(() {
+      if (transient) {
+        _runTmuxSync(<String>['kill-session', '-t', _tmuxTarget(session)]);
+      }
+      _tmuxReleaseConsoleKeysSync(keys, viewTtys);
+    });
+    final List<StreamSubscription<ProcessSignal>> guards =
+        <StreamSubscription<ProcessSignal>>[
+          for (final (ProcessSignal signal, int code) in <(ProcessSignal, int)>[
+            (ProcessSignal.sighup, 129),
+            (ProcessSignal.sigterm, 143),
+          ])
+            signal.watch().listen((ProcessSignal _) {
+              TermIo.instance.runSignalExitHooks();
+              exit(code);
+            }),
+        ];
+    try {
+      if (_insideDefaultTmux()) {
+        return await _tmuxSwitchToConsole(session);
+      }
+      final Process attach = await Process.start(
+        'tmux',
+        <String>['attach-session', '-t', _tmuxTarget(session)],
+        environment: _terminalAttachEnv(),
+        includeParentEnvironment: false,
+        mode: ProcessStartMode.inheritStdio,
+      );
+      return await attach.exitCode;
+    } finally {
+      for (final StreamSubscription<ProcessSignal> guard in guards) {
+        await guard.cancel();
+      }
+      removeHook();
+      if (transient) await _tmuxKillSession(session);
+      await _tmuxReleaseConsoleKeys(keys, ignoredTtys: viewTtys);
+    }
+  }
+
+  Future<Set<String>> _tmuxPaneTtys(String session) async {
+    final ProcessResult listed = await _runProcess('tmux', <String>[
+      'list-panes',
+      '-s',
+      '-t',
+      _tmuxTarget(session),
+      '-F',
+      '#{pane_tty}',
+    ]);
+    if (listed.exitCode != 0) return const <String>{};
+    return <String>{
+      for (final String line in listed.stdout.toString().split('\n'))
+        if (line.trim().isNotEmpty) line.trim(),
+    };
+  }
+
+  /// A nested attach is refused inside tmux, so the current client switches
+  /// to [session] instead. Polls until that client leaves it, mirroring how
+  /// an attach blocks until detach.
+  Future<int> _tmuxSwitchToConsole(String session) async {
+    final ProcessResult current = await _runProcess('tmux', <String>[
+      'display-message',
+      '-p',
+      '#{client_name}',
+    ]);
+    final String client = current.stdout.toString().trim();
+    if (current.exitCode != 0 || client.isEmpty) {
+      return current.exitCode == 0 ? 1 : current.exitCode;
+    }
+    final ProcessResult switched = await _runProcess('tmux', <String>[
+      'switch-client',
+      '-c',
+      client,
+      '-t',
+      _tmuxTarget(session),
+    ]);
+    if (switched.exitCode != 0) return switched.exitCode;
+    while (true) {
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final ProcessResult where = await _runProcess('tmux', <String>[
+        'display-message',
+        '-p',
+        '-c',
+        client,
+        '#{session_name}',
+      ]);
+      if (where.exitCode != 0 || where.stdout.toString().trim() != session) {
+        return 0;
+      }
+    }
+  }
+
+  /// Binds the console keys that are free. A user's own binding for a key
+  /// is left alone; an earlier Multiplexor binding is refreshed.
+  Future<List<String>> _tmuxBindConsoleKeys({required bool panes}) async {
+    final ProcessResult listed = await _runProcess('tmux', <String>[
+      'list-keys',
+      '-T',
+      'root',
+    ]);
+    final String existing = listed.exitCode == 0
+        ? listed.stdout.toString()
+        : '';
+    final List<String> bound = <String>[];
+    for (final MapEntry<String, List<String>> binding
+        in _tmuxConsoleKeys.entries) {
+      if (!panes && binding.key != 'Escape') continue;
+      final RegExpMatch? current = RegExp(
+        '^bind-key\\s+(?:-r\\s+)?-T\\s+root\\s+${binding.key}\\s+(.*)\$',
+        multiLine: true,
+      ).firstMatch(existing);
+      if (current != null && !current.group(1)!.contains('@multiplexor-')) {
+        continue;
+      }
+      final ProcessResult bind = await _runProcess('tmux', <String>[
+        'bind-key',
+        '-T',
+        'root',
+        binding.key,
+        ...binding.value,
+      ]);
+      if (bind.exitCode == 0) bound.add(binding.key);
+    }
+    return bound;
+  }
+
+  /// Unbinds [keys] once no client sits in a console session, so a second
+  /// Multiplexor console still attached keeps its keys. Clients on
+  /// [ignoredTtys] belong to a view being torn down and do not count.
+  Future<void> _tmuxReleaseConsoleKeys(
+    List<String> keys, {
+    Set<String> ignoredTtys = const <String>{},
+  }) async {
+    if (keys.isEmpty) return;
+    final ProcessResult clients = await _runProcess(
+      'tmux',
+      _tmuxConsoleClientsArgs,
+    );
+    if (_tmuxConsoleClientsRemain(clients, ignoredTtys)) return;
+    for (final String key in keys) {
+      await _runProcess('tmux', <String>['unbind-key', '-T', 'root', key]);
+    }
+  }
+
+  void _tmuxReleaseConsoleKeysSync(List<String> keys, Set<String> ignoredTtys) {
+    if (keys.isEmpty) return;
+    if (_tmuxConsoleClientsRemain(
+      _runTmuxSync(_tmuxConsoleClientsArgs),
+      ignoredTtys,
+    )) {
+      return;
+    }
+    for (final String key in keys) {
+      _runTmuxSync(<String>['unbind-key', '-T', 'root', key]);
+    }
+  }
+
+  static const List<String> _tmuxConsoleClientsArgs = <String>[
+    'list-clients',
+    '-F',
+    '#{client_tty}\t#{@multiplexor-console}',
+  ];
+
+  static bool _tmuxConsoleClientsRemain(
+    ProcessResult clients,
+    Set<String> ignoredTtys,
+  ) {
+    if (clients.exitCode != 0) return false;
+    for (final String line in clients.stdout.toString().split('\n')) {
+      final List<String> fields = line.trim().split('\t');
+      if (fields.length == 2 &&
+          fields.last == 'on' &&
+          !ignoredTtys.contains(fields.first)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<void> _tmuxConfigureConsoleSession(String tmuxSession) async {
+    final String target = _tmuxTarget(tmuxSession);
     final commands = <List<String>>[
-      <String>['set-option', '-t', tmuxSession, 'mouse', 'on'],
-      <String>['set-option', '-t', tmuxSession, 'history-limit', '200000'],
-      <String>['set-window-option', '-t', '$tmuxSession:0', 'mode-keys', 'vi'],
-      <String>[
-        'set-window-option',
-        '-t',
-        '$tmuxSession:0',
-        'automatic-rename',
-        'off',
-      ],
-      <String>[
-        'set-window-option',
-        '-t',
-        '$tmuxSession:0',
-        'allow-rename',
-        'off',
-      ],
-      <String>[
-        'set-window-option',
-        '-t',
-        '$tmuxSession:0',
-        'window-size',
-        'latest',
-      ],
-      <String>[
-        'set-window-option',
-        '-t',
-        '$tmuxSession:0',
-        'aggressive-resize',
-        'on',
-      ],
+      <String>['set-option', '-t', target, 'mouse', 'on'],
+      <String>['set-option', '-t', target, 'history-limit', '200000'],
+      <String>['set-option', '-t', target, '@multiplexor-console', 'on'],
+      <String>['set-window-option', '-t', target, 'mode-keys', 'vi'],
+      <String>['set-window-option', '-t', target, 'automatic-rename', 'off'],
+      <String>['set-window-option', '-t', target, 'allow-rename', 'off'],
+      <String>['set-window-option', '-t', target, 'window-size', 'latest'],
+      <String>['set-window-option', '-t', target, 'aggressive-resize', 'on'],
     ];
     for (final args in commands) {
       var ok = false;
@@ -6788,8 +7003,8 @@ class NativeCommandService {
 
   Future<void> _tmuxSetRuntimeUiLabel(String tmuxSession, String label) async {
     final commands = <List<String>>[
-      <String>['rename-window', '-t', '$tmuxSession:0', label],
-      <String>['select-pane', '-t', '$tmuxSession:0.0', '-T', label],
+      <String>['rename-window', '-t', _tmuxTarget(tmuxSession), label],
+      <String>['select-pane', '-t', _tmuxTarget(tmuxSession), '-T', label],
     ];
     for (final args in commands) {
       for (var attempt = 0; attempt < 5; attempt++) {
@@ -6844,9 +7059,13 @@ class NativeCommandService {
     return <String>['-x', '$cols', '-y', '$rows'];
   }
 
+  /// The full environment for an attach, minus a TMUX that would refuse it
+  /// as nested or point it at another server.
   Map<String, String> _terminalAttachEnv() {
-    final env = Map<String, String>.from(Platform.environment);
-    final term = (env['TERM'] ?? '').trim().toLowerCase();
+    final Map<String, String> env = Map<String, String>.from(
+      Platform.environment,
+    )..remove('TMUX');
+    final String term = (env['TERM'] ?? '').trim().toLowerCase();
     if (term.isEmpty || term == 'dumb') {
       env['TERM'] = 'xterm-256color';
     }
@@ -6866,22 +7085,8 @@ class NativeCommandService {
       throw _NativeCommandException('No active instance set', 2);
     }
 
-    final String tmuxSession = _tmuxSessionName(profile, instance);
-    final Set<int> pids = <int>{
-      ?_readPid(_runtimeServerPidFile(profile, instance)),
-      ?_readPid(_runtimeConsolePidFile(profile, instance)),
-    };
+    _runtimeCancelRestart(profile, instance);
     var stopped = false;
-    if (!Platform.isWindows && await _tmuxSessionExists(tmuxSession)) {
-      final killResult = await _runProcess('tmux', <String>[
-        'kill-session',
-        '-t',
-        tmuxSession,
-      ]);
-      if (killResult.exitCode == 0) {
-        stopped = true;
-      }
-    }
 
     if (Platform.isWindows) {
       final int? hostPid = _readPid(_runtimeHostPidFile(profile, instance));
@@ -6918,7 +7123,6 @@ class NativeCommandService {
       File(_runtimeHostOwnerFile(profile, instance)).deleteSyncSafe();
       File(_runtimeProxyControlFile(profile, instance)).deleteSyncSafe();
       File(_runtimeServerPidFile(profile, instance)).deleteSyncSafe();
-      File(_runtimeConsolePidFile(profile, instance)).deleteSyncSafe();
       io.write(
         stopped
             ? '[OK] Runtime stopped: $instance'
@@ -6927,17 +7131,25 @@ class NativeCommandService {
       return;
     }
 
-    if (pids.isNotEmpty) {
-      for (final int pid in pids) {
-        if (await _pidRunning(pid)) {
-          Process.killPid(pid, ProcessSignal.sigkill);
-        }
+    // Kill the JVM before its session so tmux's hangup cannot start a slow
+    // shutdown first. Only a verified pid is signalled.
+    final String tmuxSession = _tmuxSessionName(profile, instance);
+    final int? serverPid = _readPid(_runtimeServerPidFile(profile, instance));
+    if (serverPid != null && await _pidRunning(serverPid)) {
+      if (await _runtimeOwnsPid(profile, instance, serverPid)) {
+        Process.killPid(serverPid, ProcessSignal.sigkill);
+        stopped = true;
+      } else {
+        io.error(
+          '[WARN] Not signalling pid $serverPid: it is not the Java process of $instance',
+        );
       }
+    }
+    if (await _tmuxSessionExists(tmuxSession) &&
+        await _tmuxKillSession(tmuxSession)) {
       stopped = true;
     }
-
     File(_runtimeServerPidFile(profile, instance)).deleteSyncSafe();
-    File(_runtimeConsolePidFile(profile, instance)).deleteSyncSafe();
 
     if (stopped) {
       io.write('[OK] Runtime stopped: $instance');
@@ -6946,11 +7158,14 @@ class NativeCommandService {
     }
   }
 
+  /// Asks the server to stop through its console and waits for the JVM to
+  /// exit: up to [localRuntimeStopTimeout] before forcing it, or with
+  /// [graceful] up to [localRuntimeGracefulStopTimeout] without ever forcing.
   Future<void> _runtimeStop(
     ConsumerProfile profile,
     String? inputInstance,
     _NativeIoBuffer io, {
-    bool requireGraceful = false,
+    bool graceful = false,
   }) async {
     final String? instance = inputInstance?.trim().isNotEmpty == true
         ? inputInstance!.trim()
@@ -6960,77 +7175,265 @@ class NativeCommandService {
       throw _NativeCommandException('No active instance set', 2);
     }
 
+    final bool restartPending = File(
+      _runtimeRestartPendingFile(profile, instance),
+    ).existsSync();
+    _runtimeCancelRestart(profile, instance);
+
     final String tmuxSession = _tmuxSessionName(profile, instance);
+    if (!Platform.isWindows &&
+        !await _runtimeRunning(profile, instance, fresh: true)) {
+      io.write(
+        restartPending
+            ? '[OK] Runtime not running: $instance (pending restart cancelled)'
+            : '[OK] Runtime not running: $instance',
+      );
+      return;
+    }
+
     final Set<int> pids = <int>{
-      ?_readPid(_runtimeServerPidFile(profile, instance)),
-      ?_readPid(_runtimeConsolePidFile(profile, instance)),
+      if (Platform.isWindows)
+        ?_readPid(_runtimeServerPidFile(profile, instance)),
       if (Platform.isWindows) ?_readPid(_runtimeHostPidFile(profile, instance)),
     };
-    final bool exited = await stopRuntime(
-      timeout: requireGraceful
-          ? const Duration(seconds: 60)
-          : runtimeStopTimeout,
-      allowForce: !requireGraceful,
-      requestStop: () async {
-        final String command = _instanceIsVelocity(profile, instance)
-            ? 'end'
-            : 'stop';
-        if (Platform.isWindows) {
-          if (pids.isEmpty) return;
-          if (_instanceIsVelocity(profile, instance)) {
-            if (await _runtimeProxyCommand(profile, instance, command) !=
-                null) {
+    final Duration timeout = graceful
+        ? localRuntimeGracefulStopTimeout
+        : localRuntimeStopTimeout;
+    final String limit = timeout.inSeconds < 120
+        ? '${timeout.inSeconds}s'
+        : '${timeout.inMinutes}m';
+    final Stopwatch waited = Stopwatch()..start();
+    bool noticed = false;
+    final bool exited;
+    try {
+      exited = await stopRuntime(
+        timeout: timeout,
+        allowForce: !graceful,
+        pollInterval: const Duration(milliseconds: 250),
+        requestStop: () async {
+          final String command = _instanceIsVelocity(profile, instance)
+              ? 'end'
+              : 'stop';
+          if (Platform.isWindows) {
+            if (pids.isEmpty) return;
+            if (_instanceIsVelocity(profile, instance)) {
+              if (await _runtimeProxyCommand(profile, instance, command) !=
+                  null) {
+                return;
+              }
+              throw TimeoutException('Proxy control is unavailable');
+            }
+            if (await _instanceSendRconCommand(profile, instance, 'stop')) {
               return;
             }
-            throw TimeoutException('Proxy control is unavailable');
+            // A native host without RCON has no graceful control channel.
+            throw TimeoutException('RCON is unavailable');
           }
-          if (await _instanceSendRconCommand(profile, instance, 'stop')) return;
-          // A native host without RCON has no graceful control channel.
-          throw TimeoutException('RCON is unavailable');
-        }
-        if (await _tmuxSessionExists(tmuxSession)) {
-          final ProcessResult result = await _runProcess('tmux', <String>[
+          // Copy mode (left by mouse-wheel scrollback) swallows typed keys,
+          // and a half-typed line would prefix the command. Not being in
+          // copy mode makes the cancel fail, which is fine.
+          await _runProcess('tmux', <String>[
             'send-keys',
             '-t',
-            tmuxSession,
+            _tmuxTarget(tmuxSession),
+            '-X',
+            'cancel',
+          ]);
+          await _runProcess('tmux', <String>[
+            'send-keys',
+            '-t',
+            _tmuxTarget(tmuxSession),
+            'C-u',
+          ]);
+          final ProcessResult typed = await _runProcess('tmux', <String>[
+            'send-keys',
+            '-t',
+            _tmuxTarget(tmuxSession),
             '-l',
             command,
           ]);
-          if (result.exitCode == 0) {
-            final ProcessResult submitted = await _runProcess('tmux', <String>[
-              'send-keys',
-              '-t',
-              tmuxSession,
-              'Enter',
-            ]);
-            if (submitted.exitCode == 0) return;
+          if (typed.exitCode == 0 &&
+              (await _runProcess('tmux', <String>[
+                    'send-keys',
+                    '-t',
+                    _tmuxTarget(tmuxSession),
+                    'Enter',
+                  ])).exitCode ==
+                  0) {
+            return;
           }
-        }
-        for (final int pid in pids) {
-          Process.killPid(pid, ProcessSignal.sigterm);
-        }
-      },
-      isStopped: () async {
-        for (final int pid in pids) {
-          if (await _pidRunning(pid)) return false;
-        }
-        return Platform.isWindows ||
-            !await _tmuxSessionHasLivePane(tmuxSession);
-      },
-      forceStop: () async {
-        io.write('[WARN] Graceful stop did not complete; forcing: $instance');
-        await _runtimeForceStop(profile, instance, io);
-      },
-    );
+          // The JVM saves on SIGTERM too, but only a verified pid is signalled.
+          final int? serverPid = _readPid(
+            _runtimeServerPidFile(profile, instance),
+          );
+          if (serverPid != null &&
+              await _runtimeOwnsPid(profile, instance, serverPid)) {
+            Process.killPid(serverPid, ProcessSignal.sigterm);
+            return;
+          }
+          throw TimeoutException('The console did not accept "$command"');
+        },
+        isStopped: () async {
+          if (!noticed && waited.elapsed >= localRuntimeStopNotice) {
+            noticed = true;
+            io.write(
+              '[INFO] Waiting for $instance to save and exit (up to $limit)',
+            );
+          }
+          if (Platform.isWindows) {
+            for (final int pid in pids) {
+              if (await _pidRunning(pid)) return false;
+            }
+            return true;
+          }
+          final _TmuxSnapshot snapshot = await _tmuxSessions(fresh: true);
+          if (snapshot.error != null ||
+              (snapshot.sessions[tmuxSession]?.live ?? false)) {
+            return false;
+          }
+          // A JVM outside the visible tmux server was sent SIGTERM instead.
+          return await _runtimeVerifiedPid(profile, instance) == null;
+        },
+        forceStop: () async {
+          final int? serverPid = Platform.isWindows
+              ? null
+              : await _runtimeVerifiedPid(profile, instance);
+          if (serverPid == null) {
+            io.write('[WARN] $instance did not exit within $limit; forcing it');
+            await _runtimeForceStop(profile, instance, io);
+            return;
+          }
+          io.write(
+            '[WARN] $instance did not exit within $limit; sent SIGTERM so '
+            'it saves, killing it in ${localRuntimeTermGrace.inSeconds}s',
+          );
+          final bool saved = await terminateBeforeKill(
+            terminate: () => Process.killPid(serverPid, ProcessSignal.sigterm),
+            exited: () async => !await _pidRunning(serverPid),
+            kill: () async {
+              io.write('[WARN] $instance ignored SIGTERM; killing it');
+              await _runtimeForceStop(profile, instance, io);
+            },
+          );
+          if (!saved) return;
+          _runtimeCancelRestart(profile, instance);
+          if (await _tmuxSessionExists(tmuxSession)) {
+            await _tmuxKillSession(tmuxSession);
+          }
+          File(_runtimeServerPidFile(profile, instance)).deleteSyncSafe();
+          io.write('[OK] Runtime stopped (SIGTERM): $instance');
+        },
+      );
+    } on TimeoutException {
+      throw _NativeCommandException(
+        '$instance did not stop gracefully within $limit and was not '
+        'killed. Force it with: runtime stop $instance --force',
+        1,
+      );
+    }
     if (!exited) return;
 
+    // The restart script runs during JVM shutdown and may have just written
+    // the marker again; the stamp also covers one it writes after this.
+    _runtimeCancelRestart(profile, instance);
     if (!Platform.isWindows && await _tmuxSessionExists(tmuxSession)) {
-      await _runProcess('tmux', <String>['kill-session', '-t', tmuxSession]);
+      await _tmuxKillSession(tmuxSession);
     }
-
     File(_runtimeServerPidFile(profile, instance)).deleteSyncSafe();
-    File(_runtimeConsolePidFile(profile, instance)).deleteSyncSafe();
     io.write('[OK] Runtime stopped (graceful): $instance');
+  }
+
+  /// The instance's JVM pid when its pid file names a live process that
+  /// passes [_runtimeOwnsPid], otherwise null.
+  Future<int?> _runtimeVerifiedPid(
+    ConsumerProfile profile,
+    String instance,
+  ) async {
+    final int? pid = _readPid(_runtimeServerPidFile(profile, instance));
+    if (pid == null ||
+        !await _pidRunning(pid) ||
+        !await _runtimeOwnsPid(profile, instance, pid)) {
+      return null;
+    }
+    return pid;
+  }
+
+  /// Whether [pid] is this instance's JVM: a `java` executable running in
+  /// the instance directory. Guards every signal against a stale pid file
+  /// whose number now belongs to another process. Windows ownership is
+  /// proven by the host token instead.
+  Future<bool> _runtimeOwnsPid(
+    ConsumerProfile profile,
+    String instance,
+    int pid,
+  ) async {
+    if (Platform.isWindows) return true;
+    try {
+      // busybox ps has no -p/-o, so Linux reads /proc instead.
+      final String comm;
+      if (Platform.isLinux) {
+        try {
+          comm = File('/proc/$pid/comm').readAsStringSync().trim();
+        } on FileSystemException {
+          return false;
+        }
+      } else {
+        final ProcessResult listed = await Process.run('ps', <String>[
+          '-p',
+          '$pid',
+          '-o',
+          'comm=',
+        ]);
+        if (listed.exitCode != 0) return false;
+        comm = p.basename(listed.stdout.toString().trim());
+      }
+      if (comm != 'java') return false;
+      final Set<String> directories = <String>{
+        for (final String path in <String>[
+          _instanceDir(profile, instance),
+          _runtimeLaunchWorkingDir(profile, instance),
+        ])
+          ?_tryResolveRealPath(path),
+      };
+      String? cwd;
+      if (Platform.isLinux) {
+        cwd = _tryResolveRealPath('/proc/$pid/cwd');
+      } else {
+        final ProcessResult lsof = await Process.run('lsof', <String>[
+          '-a',
+          '-p',
+          '$pid',
+          '-d',
+          'cwd',
+          '-Fn',
+        ]);
+        for (final String line in lsof.stdout.toString().split('\n')) {
+          if (line.startsWith('n')) cwd = line.substring(1).trim();
+        }
+      }
+      if (cwd != null) return directories.contains(cwd);
+      final String commandLine;
+      if (Platform.isLinux) {
+        try {
+          commandLine = File(
+            '/proc/$pid/cmdline',
+          ).readAsStringSync().replaceAll('\u0000', ' ');
+        } on FileSystemException {
+          return false;
+        }
+      } else {
+        commandLine = (await Process.run('ps', <String>[
+          '-p',
+          '$pid',
+          '-ww',
+          '-o',
+          'args=',
+        ])).stdout.toString();
+      }
+      return directories.any(commandLine.contains);
+    } on ProcessException {
+      return false;
+    }
   }
 
   Future<void> _runtimeStatus(
@@ -7050,45 +7453,28 @@ class NativeCommandService {
       throw _NativeCommandException('Instance not found: $instance', 2);
     }
 
-    final tmuxSession = _tmuxSessionName(profile, instance);
-    var tmuxRunning =
-        !Platform.isWindows && await _tmuxSessionExists(tmuxSession);
-    if (tmuxRunning && !await _tmuxSessionHasLivePane(tmuxSession)) {
-      await _runProcess('tmux', <String>['kill-session', '-t', tmuxSession]);
-      tmuxRunning = false;
-    }
-    final serverPid = _readPid(_runtimeServerPidFile(profile, instance));
-    final consolePid = _readPid(_runtimeConsolePidFile(profile, instance));
-    final serverRunning =
-        serverPid != null &&
-        await _pidRunning(serverPid) &&
-        !tmuxRunning &&
-        (!Platform.isWindows ||
-            await _runtimeWindowsHostOwned(profile, instance));
-    final consoleRunning =
-        consolePid != null && await _pidRunning(consolePid) && !tmuxRunning;
-
-    final running = tmuxRunning || serverRunning || consoleRunning;
+    final bool running = await _runtimeRunning(profile, instance, fresh: true);
+    final int? serverPid = running
+        ? _readPid(_runtimeServerPidFile(profile, instance))
+        : null;
     if (running) {
       io.write('[OK] Runtime running: $instance');
     } else {
       io.write('[WARN] Runtime stopped: $instance');
     }
 
-    final mode = tmuxRunning
-        ? 'tmux'
-        : consoleRunning
-        ? 'console'
-        : serverRunning
+    final String mode = !running
+        ? 'stopped'
+        : Platform.isWindows
         ? 'background'
-        : 'stopped';
-
+        : 'tmux';
     final state = await _runtimeStateOf(profile, instance);
     io.write('state:        ${state.name}');
     io.write('mode:         $mode');
-    io.write('tmux session: ${tmuxRunning ? tmuxSession : 'none'}');
+    io.write(
+      'tmux session: ${mode == 'tmux' ? _tmuxSessionName(profile, instance) : 'none'}',
+    );
     io.write('server port:  ${_instanceGetServerPort(profile, instance)}');
-    io.write('console pid:  ${consolePid ?? 'none'}');
     io.write('server pid:   ${serverPid ?? 'none'}');
     io.write('log:          ${_runtimeLogFile(profile, instance)}');
   }
@@ -7280,49 +7666,30 @@ class NativeCommandService {
   }
 
   /// Best-effort uptime for a running instance: the tmux session start time,
-  /// falling back to the server PID file mtime. Returns null when neither is
-  /// available.
+  /// or on Windows the server PID file mtime. Null when unknown.
   Future<Duration?> _runtimeUptime(
     ConsumerProfile profile,
     String instance,
   ) async {
-    final session = _tmuxSessionName(profile, instance);
-    if (!Platform.isWindows && await _tmuxSessionExists(session)) {
-      final result = await _runProcess('tmux', <String>[
-        'display-message',
-        '-p',
-        '-t',
-        session,
-        '-F',
-        '#{session_created}',
-      ]);
-      if (result.exitCode == 0) {
-        final epoch = int.tryParse((result.stdout ?? '').toString().trim());
-        if (epoch != null && epoch > 0) {
-          final created = DateTime.fromMillisecondsSinceEpoch(epoch * 1000);
-          final delta = DateTime.now().difference(created);
-          if (!delta.isNegative) {
-            return delta;
-          }
-        }
-      }
+    if (!Platform.isWindows) {
+      final DateTime? created = (await _tmuxSessions())
+          .sessions[_tmuxSessionName(profile, instance)]
+          ?.created;
+      if (created == null) return null;
+      final Duration delta = DateTime.now().difference(created);
+      return delta.isNegative ? null : delta;
     }
 
     // A concurrent `runtime stop` deletes the pid file, so it can vanish
-    // between the existence check and the mtime read. Uptime is best-effort
-    // telemetry: losing that race degrades to "unknown" instead of throwing.
-    final pidFile = File(_runtimeServerPidFile(profile, instance));
+    // before the mtime read. Losing that race degrades to "unknown".
     try {
-      if (pidFile.existsSync()) {
-        final delta = DateTime.now().difference(pidFile.lastModifiedSync());
-        if (!delta.isNegative) {
-          return delta;
-        }
-      }
+      final Duration delta = DateTime.now().difference(
+        File(_runtimeServerPidFile(profile, instance)).lastModifiedSync(),
+      );
+      return delta.isNegative ? null : delta;
     } on FileSystemException {
       return null;
     }
-    return null;
   }
 
   Future<List<String>> _runtimeListRunning(ConsumerProfile profile) async {
@@ -7337,46 +7704,101 @@ class NativeCommandService {
     ];
   }
 
-  Future<bool> _runtimeRunning(ConsumerProfile profile, String instance) async {
+  /// On macOS/Linux a live tmux pane means a running server. Without one,
+  /// a pid file naming this instance's live JVM still does (a session on a
+  /// tmux server we cannot see); any other pid file is stale and removed.
+  /// When tmux cannot be read at all, [fresh] callers, which act on the
+  /// answer, get an error instead of a guess.
+  Future<bool> _runtimeRunning(
+    ConsumerProfile profile,
+    String instance, {
+    bool fresh = false,
+  }) async {
     if (Platform.isWindows) {
       final int? serverPid = _readPid(_runtimeServerPidFile(profile, instance));
       return serverPid != null &&
           await _runtimeWindowsHostOwned(profile, instance) &&
           await _pidRunning(serverPid);
     }
-    final session = _tmuxSessionName(profile, instance);
-    if (!Platform.isWindows && await _tmuxSessionExists(session)) {
-      if (await _tmuxSessionHasLivePane(session)) {
-        return true;
+    final String name = _tmuxSessionName(profile, instance);
+    _TmuxSnapshot snapshot = await _tmuxSessions(fresh: fresh);
+    _TmuxSession? session = snapshot.sessions[name];
+    if (session != null && !session.live) {
+      // remain-on-exit kept a dead pane. Re-check before killing: a cached
+      // snapshot can predate a fresh launch under the same name.
+      snapshot = await _tmuxSessions(fresh: true);
+      session = snapshot.sessions[name];
+      if (session != null && !session.live) {
+        await _tmuxKillSession(name);
+        session = null;
       }
-      await _runProcess('tmux', <String>['kill-session', '-t', session]);
     }
-
-    final serverPid = _readPid(_runtimeServerPidFile(profile, instance));
-    if (serverPid != null &&
-        await _pidRunning(serverPid) &&
-        (!Platform.isWindows ||
-            await _runtimeWindowsHostOwned(profile, instance))) {
-      return true;
+    if (session != null) return true;
+    if (await _runtimeVerifiedPid(profile, instance) != null) return true;
+    final String? error = snapshot.error;
+    if (error != null) {
+      if (!fresh) return false;
+      throw _NativeCommandException(
+        'Cannot tell whether $instance is running: tmux list-panes failed '
+        '($error). Nothing was changed.',
+        1,
+      );
     }
-
-    final consolePid = _readPid(_runtimeConsolePidFile(profile, instance));
-    if (consolePid != null && await _pidRunning(consolePid)) {
-      return true;
-    }
-
+    _runtimeForgetStalePid(profile, instance, before: snapshot.takenAt);
     return false;
   }
 
+  /// Filesystems with 1-2 s timestamps can date a pid file written just
+  /// after a snapshot to before it.
+  static const Duration _pidFileClockSlack = Duration(seconds: 3);
+
+  /// Deletes the server pid file unless it was written after [before], when
+  /// a launch may have started after the snapshot that found no session.
+  void _runtimeForgetStalePid(
+    ConsumerProfile profile,
+    String instance, {
+    required DateTime before,
+  }) {
+    final File file = File(_runtimeServerPidFile(profile, instance));
+    try {
+      if (file.lastModifiedSync().isBefore(
+        before.subtract(_pidFileClockSlack),
+      )) {
+        file.deleteSync();
+      }
+    } on FileSystemException {
+      // Already gone.
+    }
+  }
+
+  /// Cancels a pending in-game /restart. The stamp outlives the marker, so
+  /// a marker the dying JVM's waiter writes after this stop still reads as
+  /// cancelled; the next user start clears it.
+  void _runtimeCancelRestart(ConsumerProfile profile, String instance) {
+    File(_runtimeRestartPendingFile(profile, instance)).deleteSyncSafe();
+    File(_runtimeRestartCancelledFile(profile, instance))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('${DateTime.now().toIso8601String()}\n');
+  }
+
+  bool _runtimeRestartCancelled(ConsumerProfile profile, String instance) =>
+      !File(_runtimeRestartPendingFile(profile, instance)).existsSync() ||
+      File(_runtimeRestartCancelledFile(profile, instance)).existsSync();
+
   bool _runtimeRestartPending(ConsumerProfile profile, String instance) {
     final file = File(_runtimeRestartPendingFile(profile, instance));
-    if (!file.existsSync()) {
+    if (File(_runtimeRestartCancelledFile(profile, instance)).existsSync()) {
+      file.deleteSyncSafe();
       return false;
     }
-    final fresh = runtimeRestartMarkerFresh(
-      file.lastModifiedSync(),
-      DateTime.now(),
-    );
+    final DateTime modified;
+    try {
+      // A concurrent stop may delete the marker at any moment.
+      modified = file.lastModifiedSync();
+    } on FileSystemException {
+      return false;
+    }
+    final fresh = runtimeRestartMarkerFresh(modified, DateTime.now());
     if (!fresh) {
       file.deleteSyncSafe();
     }
@@ -7436,56 +7858,23 @@ class NativeCommandService {
     ConsumerProfile profile,
     String instance,
   ) async {
-    final restartPending = _runtimeRestartPending(profile, instance);
-    final session = _tmuxSessionName(profile, instance);
-    if (!Platform.isWindows && await _tmuxSessionExists(session)) {
-      if (await _tmuxSessionHasLivePane(session)) {
-        final fromLog = classifyRuntimeLogTail(
-          _runtimeLogTail(profile, instance),
-        );
-        if (fromLog == RuntimeState.running) {
-          // Restart completed; any leftover marker is stale.
-          File(_runtimeRestartPendingFile(profile, instance)).deleteSyncSafe();
-          return RuntimeState.running;
-        }
-        // The "Done" marker can scroll out of the tail window on a busy or
-        // long-running server, leaving the tail with no markers. The pane is
-        // live, so if the marker is anywhere in the log head, it is running.
-        if (fromLog == RuntimeState.starting &&
-            _runtimeLogHasReadyMarker(profile, instance)) {
-          File(_runtimeRestartPendingFile(profile, instance)).deleteSyncSafe();
-          return RuntimeState.running;
-        }
-        if (restartPending) {
-          return RuntimeState.restarting;
-        }
-        return fromLog;
-      }
-      await _runProcess('tmux', <String>['kill-session', '-t', session]);
+    final bool restartPending = _runtimeRestartPending(profile, instance);
+    if (!await _runtimeRunning(profile, instance)) {
+      return restartPending ? RuntimeState.restarting : RuntimeState.stopped;
     }
-
-    final serverPid = _readPid(_runtimeServerPidFile(profile, instance));
-    if (serverPid != null &&
-        await _pidRunning(serverPid) &&
-        (!Platform.isWindows ||
-            await _runtimeWindowsHostOwned(profile, instance))) {
-      final RuntimeState fromLog = classifyRuntimeLogTail(
-        _runtimeLogTail(profile, instance),
-      );
-      if (fromLog == RuntimeState.running ||
-          (fromLog == RuntimeState.starting &&
-              _runtimeLogHasReadyMarker(profile, instance))) {
-        File(_runtimeRestartPendingFile(profile, instance)).deleteSyncSafe();
-        return RuntimeState.running;
-      }
-      return restartPending ? RuntimeState.restarting : fromLog;
-    }
-    final consolePid = _readPid(_runtimeConsolePidFile(profile, instance));
-    if (consolePid != null && await _pidRunning(consolePid)) {
+    final RuntimeState fromLog = classifyRuntimeLogTail(
+      _runtimeLogTail(profile, instance),
+    );
+    // The "Done" marker can scroll out of the tail window on a busy or
+    // long-running server, so a marker anywhere in the log head also counts.
+    if (fromLog == RuntimeState.running ||
+        (fromLog == RuntimeState.starting &&
+            _runtimeLogHasReadyMarker(profile, instance))) {
+      // Restart completed; any leftover marker is stale.
+      File(_runtimeRestartPendingFile(profile, instance)).deleteSyncSafe();
       return RuntimeState.running;
     }
-
-    return restartPending ? RuntimeState.restarting : RuntimeState.stopped;
+    return restartPending ? RuntimeState.restarting : fromLog;
   }
 
   Future<bool> _tmuxInstalled() async {
@@ -7493,60 +7882,113 @@ class NativeCommandService {
     return result.exitCode == 0;
   }
 
-  String _tmuxSessionName(ConsumerProfile profile, String instance) {
-    final safeProfile = profile.shortName.replaceAll(
-      RegExp(r'[^A-Za-z0-9_-]'),
-      '-',
-    );
-    final safeInstance = instance.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '-');
-    return 'mc-$safeProfile-$safeInstance';
+  /// Maps every character outside `[A-Za-z0-9_-]` to `-`. Not one-to-one
+  /// ("a.b" and "a-b" share a session), so [_ensureSessionNameFree] refuses
+  /// to create a clashing instance; changing the mapping instead would orphan
+  /// running sessions and the `mc-<consumer>-<name>` targets people script.
+  String _tmuxNamePart(String value) =>
+      value.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '-');
+
+  void _ensureSessionNameFree(ConsumerProfile profile, String name) {
+    // Windows hosts runtimes without tmux sessions.
+    if (Platform.isWindows) return;
+    final String session = _tmuxSessionName(profile, name);
+    for (final String other in _instanceNames(profile)) {
+      if (other != name && _tmuxSessionName(profile, other) == session) {
+        throw _NativeCommandException(
+          'Instance $name would share tmux session $session with $other; '
+          'pick another name',
+          2,
+        );
+      }
+    }
   }
 
-  String _allConsolesSessionName(ConsumerProfile profile) {
-    final safeProfile = profile.shortName.replaceAll(
-      RegExp(r'[^A-Za-z0-9_-]'),
-      '-',
-    );
-    return 'mc-$safeProfile-all-consoles';
-  }
+  String _tmuxSessionName(ConsumerProfile profile, String instance) =>
+      'mc-${_tmuxNamePart(profile.shortName)}-${_tmuxNamePart(instance)}';
+
+  /// The `+` keeps this name out of reach of any instance session name.
+  String _allConsolesSessionName(ConsumerProfile profile) =>
+      'mc-${_tmuxNamePart(profile.shortName)}+consoles';
 
   String _pluginsWatchSessionName(
     ConsumerProfile profile, {
     required bool mods,
-  }) {
-    final safeProfile = profile.shortName.replaceAll(
-      RegExp(r'[^A-Za-z0-9_-]'),
-      '-',
-    );
-    return 'watch-$safeProfile-${mods ? 'mods' : 'plugins'}';
-  }
+  }) =>
+      'watch-${_tmuxNamePart(profile.shortName)}-${mods ? 'mods' : 'plugins'}';
 
-  Future<bool> _tmuxSessionExists(String name) async {
-    final result = await _runProcess('tmux', <String>[
-      'has-session',
-      '-t',
-      name,
-    ]);
-    return result.exitCode == 0;
-  }
+  /// Exact target for a session's current window and active pane. A bare
+  /// name prefix-matches ("test" finds "test2"), and literal `:0` / `:0.0`
+  /// indexes miss under base-index or pane-base-index 1.
+  String _tmuxTarget(String session) => '=$session:';
 
-  Future<bool> _tmuxSessionHasLivePane(String session) async {
-    final result = await _runProcess('tmux', <String>[
-      'list-panes',
-      '-t',
-      session,
-      '-F',
-      '#{pane_dead}',
-    ]);
-    if (result.exitCode != 0) {
-      return false;
+  /// Every tmux session from one `list-panes -a`, shared by all state queries
+  /// for [_tmuxSnapshotTtl] so a dashboard sweep costs one tmux call. Pass
+  /// [fresh] where a command acts on the answer. No server means no sessions.
+  Future<_TmuxSnapshot> _tmuxSessions({bool fresh = false}) {
+    final DateTime now = DateTime.now();
+    final Future<_TmuxSnapshot>? cached = _tmuxSnapshot;
+    if (!fresh &&
+        cached != null &&
+        now.difference(_tmuxSnapshotAt) < _tmuxSnapshotTtl) {
+      return cached;
     }
-    final lines = (result.stdout ?? '')
-        .toString()
-        .split('\n')
-        .map((line) => line.trim())
-        .where((line) => line.isNotEmpty);
-    return lines.any((line) => line == '0');
+    _tmuxSnapshotAt = now;
+    return _tmuxSnapshot = _tmuxListSessions(now);
+  }
+
+  Future<_TmuxSnapshot> _tmuxListSessions(DateTime takenAt) async {
+    final ProcessResult result = await _runProcess('tmux', <String>[
+      'list-panes',
+      '-a',
+      '-F',
+      '#{session_name}\t#{pane_dead}\t#{session_created}',
+    ]);
+    final Map<String, _TmuxSession> sessions = <String, _TmuxSession>{};
+    final String stderr = result.stderr.toString().trim();
+    // No server (or no socket yet) and no tmux at all both mean no sessions.
+    final bool known =
+        result.exitCode == 0 ||
+        result.exitCode == 127 ||
+        stderr.contains('no server running') ||
+        stderr.contains('error connecting to');
+    if (result.exitCode == 0) {
+      for (final String line in (result.stdout ?? '').toString().split('\n')) {
+        final List<String> fields = line.split('\t');
+        if (fields.length < 3 || fields.first.isEmpty) continue;
+        final int? created = int.tryParse(fields[2].trim());
+        sessions[fields.first] = (
+          live:
+              (sessions[fields.first]?.live ?? false) ||
+              fields[1].trim() == '0',
+          created: created == null || created <= 0
+              ? null
+              : DateTime.fromMillisecondsSinceEpoch(created * 1000),
+        );
+      }
+    }
+    return _TmuxSnapshot(
+      takenAt,
+      sessions,
+      error: known
+          ? null
+          : (stderr.isEmpty ? 'exit ${result.exitCode}' : stderr),
+    );
+  }
+
+  void _tmuxInvalidate() => _tmuxSnapshot = null;
+
+  Future<bool> _tmuxSessionExists(String name) async =>
+      (await _tmuxSessions(fresh: true)).sessions.containsKey(name);
+
+  Future<bool> _tmuxKillSession(String name) async {
+    final ProcessResult result = await _runProcess('tmux', <String>[
+      'kill-session',
+      '-t',
+      _tmuxTarget(name),
+    ]);
+    _tmuxInvalidate();
+    return result.exitCode == 0;
   }
 
   Future<bool> _pidRunning(int pid) async {
@@ -9439,20 +9881,34 @@ class NativeCommandService {
 
     final restartCommand = _selfInvocationCommand(
       profile: profile,
-      args: <String>['runtime', 'start', instance, '--no-console'],
+      args: <String>['runtime', 'resume-restart', instance],
     );
     final restartPendingFile = _runtimeRestartPendingFile(profile, instance);
+    final String restartCancelledFile = _runtimeRestartCancelledFile(
+      profile,
+      instance,
+    );
     final waitScript = <String>[
       'printf "%s %s\\n" "\$(date)" '
           '${_shellQuote('Restart requested for ${profile.shortName}/$instance')}',
       'date > ${_shellQuote(restartPendingFile)}',
       'i=0',
       'while command -v tmux >/dev/null 2>&1 && '
-          'tmux has-session -t ${_shellQuote(_tmuxSessionName(profile, instance))} '
+          'tmux has-session -t ${_shellQuote(_tmuxTarget(_tmuxSessionName(profile, instance)))} '
           '>/dev/null 2>&1 && [ "\$i" -lt 180 ]; do',
       '  i=\$((i + 1))',
       '  sleep 1',
       'done',
+      // A stop clears the marker and stamps the cancel, which also covers a
+      // marker written above after the stop finished. The pause lets a stop
+      // that saw the JVM exit finish.
+      'sleep 2',
+      'if [ ! -f ${_shellQuote(restartPendingFile)} ] || '
+          '[ -f ${_shellQuote(restartCancelledFile)} ]; then',
+      '  printf "%s %s\\n" "\$(date)" '
+          '${_shellQuote('Restart cancelled for ${profile.shortName}/$instance')}',
+      '  exit 0',
+      'fi',
       'cd ${_shellQuote(context.rootDir)} || exit 1',
       'exec $restartCommand',
     ].join('\n');
@@ -9471,7 +9927,7 @@ class NativeCommandService {
       '',
     ].join('\n');
 
-    File(scriptPath).writeAsStringSync(script);
+    _writeTextAtomic(File(scriptPath), script);
     final ProcessResult chmod = Process.runSync('chmod', <String>[
       '755',
       scriptPath,
@@ -9495,7 +9951,7 @@ class NativeCommandService {
   ) {
     final restartConfigLine = '  restart-script: $restartScript';
     if (!spigotConfig.existsSync()) {
-      spigotConfig.writeAsStringSync('settings:\n$restartConfigLine\n');
+      _writeTextAtomic(spigotConfig, 'settings:\n$restartConfigLine\n');
       return;
     }
 
@@ -9506,8 +9962,10 @@ class NativeCommandService {
         continue;
       }
       final indent = RegExp(r'^(\s*)').firstMatch(line)?.group(1) ?? '';
-      lines[i] = '${indent}restart-script: $restartScript';
-      spigotConfig.writeAsStringSync('${lines.join('\n')}\n');
+      final String updated = '${indent}restart-script: $restartScript';
+      if (lines[i] == updated) return;
+      lines[i] = updated;
+      _writeTextAtomic(spigotConfig, '${lines.join('\n')}\n');
       return;
     }
 
@@ -9516,7 +9974,7 @@ class NativeCommandService {
         continue;
       }
       lines.insert(i + 1, restartConfigLine);
-      spigotConfig.writeAsStringSync('${lines.join('\n')}\n');
+      _writeTextAtomic(spigotConfig, '${lines.join('\n')}\n');
       return;
     }
 
@@ -9526,7 +9984,7 @@ class NativeCommandService {
       'settings:',
       restartConfigLine,
     ];
-    spigotConfig.writeAsStringSync('${output.join('\n')}\n');
+    _writeTextAtomic(spigotConfig, '${output.join('\n')}\n');
   }
 
   void _instanceCreateBlank(
@@ -9566,6 +10024,7 @@ class NativeCommandService {
         2,
       );
     }
+    _ensureSessionNameFree(profile, name);
     final String ownerToken = creationToken ?? _newPinSalt();
     if (!RegExp(r'^[0-9a-f]{32,128}$').hasMatch(ownerToken)) {
       throw _NativeCommandException('Invalid instance creation token', 2);
@@ -9675,6 +10134,7 @@ class NativeCommandService {
     if (_instanceExists(profile, target)) {
       throw _NativeCommandException('Destination already exists: $target', 2);
     }
+    _ensureSessionNameFree(profile, target);
 
     _copyDirectory(
       Directory(_instanceDir(profile, source)),
@@ -9712,13 +10172,14 @@ class NativeCommandService {
       io ?? _NativeIoBuffer(stream: false),
     );
 
-    if (await _runtimeRunning(profile, name)) {
+    if (await _runtimeRunning(profile, name, fresh: true)) {
       await _runtimeStop(profile, name, io ?? _NativeIoBuffer(stream: false));
     }
 
     await deletePath(instancePath);
     File(_runtimeServerPidFile(profile, name)).deleteSyncSafe();
-    File(_runtimeConsolePidFile(profile, name)).deleteSyncSafe();
+    File(_runtimeRestartPendingFile(profile, name)).deleteSyncSafe();
+    File(_runtimeRestartCancelledFile(profile, name)).deleteSyncSafe();
     File(_runtimeHostPidFile(profile, name)).deleteSyncSafe();
     File(_runtimeHostTokenFile(profile, name)).deleteSyncSafe();
     File(_runtimeHostOwnerFile(profile, name)).deleteSyncSafe();
@@ -9805,9 +10266,11 @@ class NativeCommandService {
     }
     _ensureUnlocked(profile, name, action: 'reset');
 
-    if (await _runtimeRunning(profile, name)) {
+    if (await _runtimeRunning(profile, name, fresh: true)) {
       await _runtimeStop(profile, name, io);
     }
+    // A pending /restart relaunch must not race the reset.
+    _runtimeCancelRestart(profile, name);
 
     final bool wasIsolated = _instanceIsolated(profile, name);
     final instancePath = _instanceDir(profile, name);
@@ -10145,7 +10608,7 @@ class NativeCommandService {
     for (final String key in remaining) {
       next.add('$key=${values[key]}');
     }
-    file.writeAsStringSync('${next.join('\n')}\n');
+    _writeTextAtomic(file, '${next.join('\n')}\n');
   }
 
   /// Enables RCON in server.properties so Windows can issue lifecycle and
@@ -10219,7 +10682,7 @@ class NativeCommandService {
     }
 
     if (changed) {
-      file.writeAsStringSync('${lines.join('\n')}\n');
+      _writeTextAtomic(file, '${lines.join('\n')}\n');
     }
   }
 
@@ -10490,7 +10953,8 @@ class NativeCommandService {
       final String host = bind.host.contains(':')
           ? '[${bind.host}]'
           : bind.host;
-      config.writeAsStringSync(
+      _writeTextAtomic(
+        config,
         config.readAsStringSync().replaceFirst(
           RegExp(r'''^\s*bind\s*=\s*["'][^"']+["'].*$''', multiLine: true),
           'bind = "$host:$port"',
@@ -10519,7 +10983,7 @@ class NativeCommandService {
       next.add('server-port=$port');
     }
 
-    file.writeAsStringSync('${next.join('\n')}\n');
+    _writeTextAtomic(file, '${next.join('\n')}\n');
   }
 
   void _ensureGameInstance(
@@ -10656,14 +11120,75 @@ class NativeCommandService {
     );
   }
 
-  Future<ProcessResult> _runProcess(String executable, List<String> args) {
-    return _processExecutor?.call(executable, args) ??
-        Process.run(
-          executable,
-          args,
-          workingDirectory: context.rootDir,
-          runInShell: true,
-        );
+  /// Runs without a shell on macOS/Linux (one launch per call instead of
+  /// two). A missing executable reads as exit 127, as it did via the shell.
+  Future<ProcessResult> _runProcess(
+    String executable,
+    List<String> args,
+  ) async {
+    final Future<ProcessResult> Function(String, List<String>)? executor =
+        _processExecutor;
+    if (executor != null) return executor(executable, args);
+    final Map<String, String>? environment = executable == 'tmux'
+        ? _tmuxEnvironment
+        : null;
+    try {
+      return await Process.run(
+        executable,
+        args,
+        workingDirectory: context.rootDir,
+        runInShell: Platform.isWindows,
+        environment: environment,
+        includeParentEnvironment: environment == null,
+      );
+    } on ProcessException catch (error) {
+      return ProcessResult(0, 127, '', error.message);
+    }
+  }
+
+  /// For signal handlers, which cannot await. Same server as [_runProcess].
+  ProcessResult _runTmuxSync(List<String> args) {
+    final Map<String, String>? environment = _tmuxEnvironment;
+    try {
+      return Process.runSync(
+        'tmux',
+        args,
+        environment: environment,
+        includeParentEnvironment: environment == null,
+      );
+    } on ProcessException catch (error) {
+      return ProcessResult(0, 127, '', error.message);
+    }
+  }
+
+  /// The environment for every tmux call, or null to inherit ours. A TMUX
+  /// naming another server (`tmux -L work`) would route the calls there,
+  /// away from the default server that hosts the sessions, so it is dropped.
+  static final Map<String, String>? _tmuxEnvironment =
+      (Platform.environment['TMUX'] ?? '').isEmpty || _insideDefaultTmux()
+      ? null
+      : (Map<String, String>.of(Platform.environment)..remove('TMUX'));
+
+  /// Whether we run in a pane of the default tmux server, whose socket is
+  /// `$TMUX_TMPDIR/tmux-<uid>/default` (TMUX_TMPDIR defaults to /tmp).
+  static bool _insideDefaultTmux() {
+    final String socket = (Platform.environment['TMUX'] ?? '').split(',').first;
+    if (socket.isEmpty ||
+        p.basename(socket) != 'default' ||
+        !p.basename(p.dirname(socket)).startsWith('tmux-')) {
+      return false;
+    }
+    final String tmpdir = Platform.environment['TMUX_TMPDIR'] ?? '';
+    String real(String path) {
+      try {
+        return Directory(path).resolveSymbolicLinksSync();
+      } on FileSystemException {
+        return p.normalize(path);
+      }
+    }
+
+    return real(p.dirname(p.dirname(socket))) ==
+        real(tmpdir.isEmpty ? '/tmp' : tmpdir);
   }
 
   void _copyDirectory(Directory src, Directory dst) {
@@ -11055,10 +11580,6 @@ class NativeCommandService {
     return p.join(_runtimeDir(profile), '$instance.server.pid');
   }
 
-  String _runtimeConsolePidFile(ConsumerProfile profile, String instance) {
-    return p.join(_runtimeDir(profile), '$instance.console.pid');
-  }
-
   String _runtimeHostPidFile(ConsumerProfile profile, String instance) {
     return p.join(_runtimeDir(profile), '$instance.host.pid');
   }
@@ -11082,6 +11603,11 @@ class NativeCommandService {
   String _runtimeRestartPendingFile(ConsumerProfile profile, String instance) {
     return p.join(_runtimeDir(profile), '$instance.restart-pending');
   }
+
+  String _runtimeRestartCancelledFile(
+    ConsumerProfile profile,
+    String instance,
+  ) => p.join(_runtimeDir(profile), '$instance.restart-cancelled');
 
   String _runtimeRestartTokenFile(ConsumerProfile profile, String instance) {
     return p.join(_runtimeDir(profile), '$instance.restart.token');
@@ -11116,17 +11642,42 @@ class NativeCommandService {
   }
 
   int? _readPid(String filePath) {
-    final file = File(filePath);
-    if (!file.existsSync()) {
+    final File file = File(filePath);
+    final String raw;
+    try {
+      raw = file.readAsStringSync().trim();
+    } on FileSystemException {
       return null;
     }
-    final raw = file.readAsStringSync().trim();
-    final pid = int.tryParse(raw);
+    final int? pid = int.tryParse(raw);
     if (pid == null || pid <= 0) {
-      file.deleteSyncSafe();
+      // Empty means the launcher is between truncate and write; keep it.
+      if (raw.isNotEmpty) file.deleteSyncSafe();
       return null;
     }
     return pid;
+  }
+
+  /// Replaces [file] through a temp file and rename, so a crash or a
+  /// concurrent reader never sees a half-written config. A symlinked file
+  /// (shared config) is updated at its target and stays a link.
+  void _writeTextAtomic(File file, String content) {
+    String target = file.path;
+    try {
+      if (FileSystemEntity.isLinkSync(target)) {
+        target = file.resolveSymbolicLinksSync();
+      }
+    } on FileSystemException {
+      // A dangling link is replaced like a missing file.
+    }
+    final File temporary = File('$target.$pid.tmp');
+    try {
+      temporary.parent.createSync(recursive: true);
+      temporary.writeAsStringSync(content, flush: true);
+      temporary.renameSync(target);
+    } finally {
+      temporary.deleteSyncSafe();
+    }
   }
 
   List<String> _sharedConfigFilesForInstance(
@@ -11250,6 +11801,20 @@ class _BackupEntry {
     }
     throw _NativeCommandException('Invalid backup manifest: ${file.path}', 1);
   }
+}
+
+typedef _TmuxSession = ({bool live, DateTime? created});
+
+/// One `tmux list-panes -a` result. [takenAt] is when the query was issued:
+/// files written after it cannot be judged by this snapshot. [error] is set
+/// when tmux failed for a reason other than having no server, so an empty
+/// [sessions] proves nothing.
+class _TmuxSnapshot {
+  _TmuxSnapshot(this.takenAt, this.sessions, {this.error});
+
+  final DateTime takenAt;
+  final Map<String, _TmuxSession> sessions;
+  final String? error;
 }
 
 class _NativeCommandException implements Exception {

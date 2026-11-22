@@ -229,6 +229,64 @@ wait
     skip: Platform.isWindows,
     timeout: const Timeout(Duration(seconds: 90)),
   );
+
+  test('recovery fails deliveries a dead worker left running', () async {
+    Directory fixture = Directory(
+      Directory.systemTemp
+          .createTempSync('multiplexor-recovery-')
+          .resolveSymbolicLinksSync(),
+    );
+    ProjectBuildService service = ProjectBuildService(
+      rootDirectory: p.join(fixture.path, 'workspace'),
+    );
+    try {
+      File runFile = service.store.runFile('delivering');
+      String stale = DateTime.now()
+          .toUtc()
+          .subtract(const Duration(minutes: 2))
+          .toIso8601String();
+      projectAtomicJson(runFile, <String, Object?>{
+        'schema': 1,
+        'id': 'delivering',
+        'createdAt': stale,
+        'heartbeatAt': stale,
+        'status': 'running',
+        'jobs': <Object?>[
+          <String, Object?>{
+            'key': 'sample:plugin',
+            'project': 'sample',
+            'target': 'plugin',
+            'status': 'succeeded',
+            'deliveryStatus': 'running',
+            'currentTask': 'Delivering to dropins',
+            'artifacts': <Object?>[],
+          },
+        ],
+      });
+      List<String> errors = <String>[];
+      expect(
+        await service.command(
+          <String>['cancel', 'delivering'],
+          output: (_) {},
+          error: errors.add,
+        ),
+        0,
+        reason: errors.join('\n'),
+      );
+      Map<String, Object?> job = projectObject(
+        (projectReadJson(runFile)['jobs'] as List<Object?>).single,
+      );
+      expect(job['status'], 'succeeded');
+      expect(job['deliveryStatus'], 'failed');
+      expect(job['deliveryWarning'], contains('interrupted'));
+      expect(job['currentTask'], 'Delivery failed');
+    } finally {
+      if (service.store.workDirectory.existsSync()) {
+        service.store.workDirectory.deleteSync(recursive: true);
+      }
+      fixture.deleteSync(recursive: true);
+    }
+  });
 }
 
 Future<void> _waitFor(

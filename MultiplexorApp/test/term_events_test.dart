@@ -211,4 +211,171 @@ void main() {
       expect(events.last.row, 3);
     });
   });
+
+  group('TermEventParser alt keys', () {
+    test('maps Option+Left and Option+Right (ESC b, ESC f) to word moves', () {
+      final TermEventParser parser = TermEventParser();
+      final TermEvent left = feed(parser, '\x1Bb').single;
+      expect(left.kind, TermEventKind.arrowLeft);
+      expect(left.alt, isTrue);
+      final TermEvent right = feed(parser, '\x1Bf').single;
+      expect(right.kind, TermEventKind.arrowRight);
+      expect(right.alt, isTrue);
+      expect(parser.hasPartial, isFalse);
+    });
+
+    test('reads ESC then a letter in one chunk as Escape, then the letter', () {
+      final TermEventParser parser = TermEventParser();
+      final List<TermEvent> events = feed(parser, '\x1Bq');
+      expect(events.map((TermEvent e) => e.kind), <TermEventKind>[
+        TermEventKind.escape,
+        TermEventKind.char,
+      ]);
+      expect(events.last.char, 'q');
+      expect(events.any((TermEvent e) => e.alt), isFalse);
+      expect(parser.hasPartial, isFalse);
+    });
+
+    test('keeps every key after an Escape typed ahead', () {
+      final TermEventParser parser = TermEventParser();
+      final List<TermEvent> events = feed(parser, '\x1Bxq');
+      expect(events.map((TermEvent e) => e.kind), <TermEventKind>[
+        TermEventKind.escape,
+        TermEventKind.char,
+        TermEventKind.char,
+      ]);
+      expect(events.skip(1).map((TermEvent e) => e.char), <String>['x', 'q']);
+    });
+
+    test('reads ESC then a multi-byte character as Escape, then it', () {
+      final TermEventParser parser = TermEventParser();
+      final List<TermEvent> events = <TermEvent>[];
+      for (final int byte in <int>[0x1B, 0xC3, 0xA9]) {
+        events.addAll(parser.add(byte));
+      }
+      expect(events.map((TermEvent e) => e.kind), <TermEventKind>[
+        TermEventKind.escape,
+        TermEventKind.char,
+      ]);
+      expect(events.last.char, '\u00E9');
+      expect(events.last.alt, isFalse);
+    });
+
+    test('reads ESC then a control key as Escape, then that key', () {
+      final TermEventParser parser = TermEventParser();
+      final List<TermEvent> events = feed(parser, '\x1B\r');
+      expect(events.map((TermEvent e) => e.kind), <TermEventKind>[
+        TermEventKind.escape,
+        TermEventKind.enter,
+      ]);
+      expect(events.last.alt, isFalse);
+    });
+
+    test('a stray continuation byte after ESC does not leak alt', () {
+      final TermEventParser parser = TermEventParser();
+      expect(parser.add(0x1B), isEmpty);
+      expect(parser.add(0xA9).map((TermEvent e) => e.kind), <TermEventKind>[
+        TermEventKind.escape,
+        TermEventKind.unknown,
+      ]);
+      expect(feed(parser, '\x1B[D').single.alt, isFalse);
+    });
+
+    test('maps Option+Backspace (ESC DEL, ESC ^H) to an alt backspace', () {
+      final TermEventParser parser = TermEventParser();
+      for (final String chord in <String>['\x1B\x7F', '\x1B\x08']) {
+        final TermEvent event = feed(parser, chord).single;
+        expect(event.kind, TermEventKind.backspace);
+        expect(event.alt, isTrue);
+      }
+      expect(parser.hasPartial, isFalse);
+    });
+
+    test('maps ESC ESC CSI (iTerm2 Esc+) to the key with alt', () {
+      final TermEventParser parser = TermEventParser();
+      final TermEvent event = feed(parser, '\x1B\x1B[D').single;
+      expect(event.kind, TermEventKind.arrowLeft);
+      expect(event.alt, isTrue);
+      final TermEvent up = feed(parser, '\x1B\x1BOA').single;
+      expect(up.kind, TermEventKind.arrowUp);
+      expect(up.alt, isTrue);
+    });
+
+    test('reads the xterm alt modifier on CSI keys', () {
+      final TermEventParser parser = TermEventParser();
+      final TermEvent event = feed(parser, '\x1B[1;3D').single;
+      expect(event.kind, TermEventKind.arrowLeft);
+      expect(event.alt, isTrue);
+      expect(feed(parser, '\x1B[1;2D').single.alt, isFalse);
+      expect(feed(parser, '\x1B[D').single.alt, isFalse);
+    });
+
+    test('a lone escape still resolves to escape on timeout', () {
+      final TermEventParser parser = TermEventParser();
+      expect(feed(parser, '\x1B'), isEmpty);
+      expect(parser.timeout()!.kind, TermEventKind.escape);
+    });
+
+    test('a double escape with nothing after resolves to one escape', () {
+      final TermEventParser parser = TermEventParser();
+      expect(feed(parser, '\x1B\x1B'), isEmpty);
+      expect(parser.timeout()!.kind, TermEventKind.escape);
+      expect(parser.hasPartial, isFalse);
+    });
+
+    test('the alt flag does not leak into the next key', () {
+      final TermEventParser parser = TermEventParser();
+      feed(parser, '\x1B\x1B[D');
+      expect(feed(parser, '\x1B[D').single.alt, isFalse);
+      feed(parser, '\x1B\x1B');
+      parser.timeout();
+      expect(feed(parser, '\x1B[C').single.alt, isFalse);
+    });
+  });
+
+  group('TermEventParser mouse buttons and modifiers', () {
+    test('keeps wheel direction under Shift and Ctrl', () {
+      final TermEventParser parser = TermEventParser();
+      expect(feed(parser, '\x1B[<68;1;1M').single.kind, TermEventKind.wheelUp);
+      expect(
+        feed(parser, '\x1B[<69;1;1M').single.kind,
+        TermEventKind.wheelDown,
+      );
+      expect(feed(parser, '\x1B[<80;1;1M').single.kind, TermEventKind.wheelUp);
+      expect(
+        feed(parser, '\x1B[<81;1;1M').single.kind,
+        TermEventKind.wheelDown,
+      );
+    });
+
+    test('ignores horizontal scrolling', () {
+      final TermEventParser parser = TermEventParser();
+      expect(feed(parser, '\x1B[<66;1;1M').single.kind, TermEventKind.unknown);
+      expect(feed(parser, '\x1B[<67;1;1M').single.kind, TermEventKind.unknown);
+      expect(feed(parser, '\x1B[<70;1;1M').single.kind, TermEventKind.unknown);
+    });
+
+    test('ignores back and forward buttons', () {
+      final TermEventParser parser = TermEventParser();
+      expect(feed(parser, '\x1B[<128;3;4M').single.kind, TermEventKind.unknown);
+      expect(feed(parser, '\x1B[<128;3;4m').single.kind, TermEventKind.unknown);
+      expect(feed(parser, '\x1B[<129;3;4M').single.kind, TermEventKind.unknown);
+    });
+
+    test('reads a modified click as the same button', () {
+      final TermEventParser parser = TermEventParser();
+      final TermEvent event = feed(parser, '\x1B[<16;3;4M').single;
+      expect(event.kind, TermEventKind.mouseDown);
+      expect(event.button, 0);
+      expect(feed(parser, '\x1B[<6;3;4M').single.button, 2);
+    });
+
+    test('applies the same rules to legacy X10 reports', () {
+      final TermEventParser parser = TermEventParser();
+      String x10(int cb) => '\x1B[M${String.fromCharCode(cb + 32)}!!';
+      expect(feed(parser, x10(68)).single.kind, TermEventKind.wheelUp);
+      expect(feed(parser, x10(66)).single.kind, TermEventKind.unknown);
+      expect(feed(parser, x10(128)).single.kind, TermEventKind.unknown);
+    });
+  });
 }
