@@ -197,9 +197,9 @@ class ProjectDeployment {
     });
   }
 
-  /// Delivers the successful jars of run [runId], or with no run the last
-  /// good jars kept for each target, to [destination]. [targets] narrows
-  /// either to those `project:target` keys.
+  /// Delivers the successful jars and resource packs of run [runId], or with
+  /// no run the last good ones kept for each target, to [destination].
+  /// [targets] narrows either to those `project:target` keys.
   Future<Map<String, Object?>> deploy(
     String? runId,
     String destination, {
@@ -572,7 +572,7 @@ class ProjectDeployment {
             await projectFileHash(file) != _hash(artifact['sha256'])) {
           throw StateError(
             runId == null
-                ? 'A newer build of ${job['key']} replaced its kept jars; deliver again'
+                ? 'A newer build of ${job['key']} replaced its kept files; deliver again'
                 : 'A newer build of ${job['key']} replaced the artifacts of $runId; deploy the newer run',
           );
         }
@@ -690,7 +690,7 @@ class ProjectDeployment {
                 as String? ??
             '${artifact['project']}.jar';
       }
-      filename = _filename(filename);
+      filename = _filename(filename, artifact['type']);
       if (!filenames.add(filename.toLowerCase())) {
         throw StateError('Deployment filename collision: $filename');
       }
@@ -781,6 +781,7 @@ class ProjectDeployment {
             'target',
           ])
             key: artifact[key],
+          'type': ?artifact['type'],
           'runId': artifact['runId'],
         });
       }
@@ -820,7 +821,7 @@ class ProjectDeployment {
         File placed = File(p.join(directory, artifact['file'] as String));
         if (!placed.existsSync() || placed.lengthSync() != artifact['size']) {
           throw StateError(
-            'Delivered jar is missing afterwards: ${placed.path}',
+            'Delivered file is missing afterwards: ${placed.path}',
           );
         }
       }
@@ -846,7 +847,9 @@ class ProjectDeployment {
         .map(projectObject)
         .toList();
     for (Map<String, Object?> entry in entries) {
-      if (!names.add(_filename(entry['file'] as String).toLowerCase())) {
+      if (!names.add(
+        _filename(entry['file'] as String, entry['type']).toLowerCase(),
+      )) {
         throw const FormatException('Duplicate deployment ownership filename');
       }
       projectIdentifier(entry['project']);
@@ -935,13 +938,18 @@ class ProjectDeployment {
       ? entry['project'] as String
       : '${entry['project']}:${entry['target']}';
 
-  static String _filename(String name) {
+  /// [name] when it is a bare file name with the extension of an artifact
+  /// [type]: `.zip` for a resource pack, `.jar` otherwise.
+  static String _filename(String name, Object? type) {
+    bool pack = type == 'resourcepack';
     if (name.isEmpty ||
         p.basename(name) != name ||
         name.contains('\\') ||
         name.contains('\u0000') ||
-        !name.toLowerCase().endsWith('.jar')) {
-      throw FormatException('Invalid deployment jar filename: $name');
+        !name.toLowerCase().endsWith(pack ? '.zip' : '.jar')) {
+      throw FormatException(
+        'Invalid deployment ${pack ? 'resource pack' : 'jar'} filename: $name',
+      );
     }
     return name;
   }

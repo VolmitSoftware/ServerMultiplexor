@@ -106,12 +106,14 @@ String projectCommandSummary(
         for (Map<String, Object?> action in projectMaps(result?['actions']))
           if (action['action'] != 'remove') projectText(action['file']),
       ];
-      String jars = files.length == 1 ? files.single : '${files.length} jars';
+      String delivered = files.length == 1
+          ? files.single
+          : projectFilesText(files);
       return result?['kind'] == 'remote'
-          ? 'Uploaded $jars to ${projectText(result!['server'])} '
+          ? 'Uploaded $delivered to ${projectText(result!['server'])} '
                 '${projectText(result['directory'])}'
                 '${result['restarted'] == true ? ' and restarted it' : ''}'
-          : 'Delivered $jars to ${projectText(result?['destination'])}';
+          : 'Delivered $delivered to ${projectText(result?['destination'])}';
     case 'destination':
       Object? removed = result?['removed'];
       return removed is Map<String, Object?>

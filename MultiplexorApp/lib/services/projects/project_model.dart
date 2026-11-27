@@ -88,8 +88,9 @@ bool projectMinecraftCompatible(String minecraft, List<String> supported) {
 }
 
 /// Whether a delivery [destination] accepts [artifact]: a runtime jar for its
-/// platform and Minecraft version, when it names them. A malformed artifact
-/// record matches nothing.
+/// platform and Minecraft version, when it names them. A resource pack goes
+/// only to a folder destination, never into a server's plugins or mods. A
+/// malformed artifact record matches nothing.
 bool projectArtifactMatches(
   Map<String, Object?> destination,
   Map<String, Object?> artifact,
@@ -101,9 +102,12 @@ bool projectArtifactMatches(
       : null;
   Object? platform = destination['platform'];
   Object? minecraft = destination['minecraft'];
+  Object? type = artifact['type'] ?? 'jar';
   List<String>? platforms = strings(artifact['platforms']);
   List<String>? versions = strings(artifact['minecraftVersions']);
   return artifact['role'] == 'runtime' &&
+      (type == 'jar' ||
+          (type == 'resourcepack' && destination['kind'] == 'directory')) &&
       platforms != null &&
       versions != null &&
       (platform is! String || platforms.contains(platform)) &&
@@ -163,10 +167,20 @@ class ProjectArtifact {
   ProjectArtifact.fromJson(Map<String, Object?> json)
     : path = projectRelativePath(json['path']),
       role = json['role'] as String? ?? 'runtime',
+      type = json['type'] as String? ?? 'jar',
       platforms = projectStrings(json['platforms']),
       minecraftVersions = projectStrings(json['minecraftVersions']) {
     if (!<String>{'runtime', 'api', 'library'}.contains(role)) {
       throw FormatException('Unknown artifact role: $role');
+    }
+    if (!<String>{'jar', 'resourcepack'}.contains(type)) {
+      throw FormatException('Unknown artifact type: $type');
+    }
+    if (type == 'resourcepack' &&
+        (!path.toLowerCase().endsWith('.zip') || platforms.isNotEmpty)) {
+      throw FormatException(
+        'Resource pack $path must be a .zip and name no platforms',
+      );
     }
     if (platforms.any(
       (String platform) => !<String>{
@@ -192,12 +206,17 @@ class ProjectArtifact {
 
   final String path;
   final String role;
+
+  /// `jar`, or `resourcepack` for a pack zip.
+  final String type;
   final List<String> platforms;
   final List<String> minecraftVersions;
 
+  // Jars leave the type out so their build fingerprints stay unchanged.
   Map<String, Object?> toJson() => <String, Object?>{
     'path': path,
     'role': role,
+    if (type != 'jar') 'type': type,
     'platforms': platforms,
     'minecraftVersions': minecraftVersions,
   };

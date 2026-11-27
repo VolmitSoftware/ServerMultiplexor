@@ -410,6 +410,9 @@ void writeCommandHelp(
       'After each successful build, its jars go to every destination they fit unless that destination has --auto off.',
     );
     write(
+      'Artifacts with type resourcepack are .zip files and go only to folder destinations.',
+    );
+    write(
       'A delivery that fails is a warning on the build, never a failed build.',
     );
     write(

@@ -11,6 +11,19 @@ String projectText(Object? value) => (value?.toString() ?? '')
 String projectOutputText(String value) =>
     value.split('\n').map(projectText).join('\n');
 
+/// Delivered [files] counted by kind, such as `2 jars` or
+/// `1 jar and 3 resource packs`.
+String projectFilesText(Iterable<String> files) {
+  int packs = files
+      .where((String file) => file.toLowerCase().endsWith('.zip'))
+      .length;
+  int jars = files.length - packs;
+  return <String>[
+    if (jars > 0 || packs == 0) jars == 1 ? '1 jar' : '$jars jars',
+    if (packs > 0) packs == 1 ? '1 resource pack' : '$packs resource packs',
+  ].join(' and ');
+}
+
 String projectRunTiming(Map<String, Object?> run, DateTime now) {
   DateTime? started =
       DateTime.tryParse(projectText(run['createdAt'])) ??

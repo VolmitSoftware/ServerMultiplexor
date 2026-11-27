@@ -147,6 +147,87 @@ void main() {
     );
   });
 
+  test('resource packs match only folder destinations', () {
+    Map<String, Object?> pack = <String, Object?>{
+      'role': 'runtime',
+      'type': 'resourcepack',
+      'platforms': <String>[],
+      'minecraftVersions': <String>['26.1-26.3'],
+    };
+    expect(projectArtifactMatches(desktop, pack), isTrue);
+    expect(
+      projectArtifactMatches(<String, Object?>{
+        ...desktop,
+        'minecraft': '26.3',
+      }, pack),
+      isTrue,
+    );
+    expect(
+      projectArtifactMatches(<String, Object?>{
+        ...desktop,
+        'minecraft': '1.21.1',
+      }, pack),
+      isFalse,
+    );
+    for (Map<String, Object?> server in <Map<String, Object?>>[
+      dropins,
+      <String, Object?>{'name': 'server', 'kind': 'instance'},
+      <String, Object?>{
+        'name': 'panel',
+        'kind': 'remote',
+        'platform': 'plugin',
+      },
+    ]) {
+      expect(projectArtifactMatches(server, pack), isFalse);
+    }
+    expect(
+      projectArtifactMatches(desktop, <String, Object?>{
+        ...pack,
+        'type': 'shader',
+      }),
+      isFalse,
+    );
+    expect(
+      projectArtifactMatches(<String, Object?>{
+        'name': 'server',
+        'kind': 'instance',
+      }, runtime(<String>['plugin'], <String>[])),
+      isTrue,
+    );
+  });
+
+  test('declared artifacts default to jars and check resource packs', () {
+    ProjectArtifact jar = ProjectArtifact.fromJson(<String, Object?>{
+      'path': 'build/app.jar',
+      'platforms': <String>['plugin'],
+    });
+    expect(jar.type, 'jar');
+    expect(jar.toJson().containsKey('type'), isFalse);
+    ProjectArtifact pack = ProjectArtifact.fromJson(<String, Object?>{
+      'path': 'pack/build/packs/Adapt Pack v3.0.0 [26.x].zip',
+      'role': 'runtime',
+      'type': 'resourcepack',
+      'minecraftVersions': <String>['26.1-26.3'],
+    });
+    expect(pack.toJson()['type'], 'resourcepack');
+    expect(ProjectArtifact.fromJson(pack.toJson()).type, 'resourcepack');
+    for (Map<String, Object?> bad in <Map<String, Object?>>[
+      <String, Object?>{'path': 'build/pack.jar', 'type': 'resourcepack'},
+      <String, Object?>{
+        'path': 'build/pack.zip',
+        'type': 'resourcepack',
+        'platforms': <String>['plugin'],
+      },
+      <String, Object?>{'path': 'build/pack.zip', 'type': 'shader'},
+    ]) {
+      expect(
+        () => ProjectArtifact.fromJson(bad),
+        throwsFormatException,
+        reason: '$bad',
+      );
+    }
+  });
+
   test('unreadable versions never match and never throw', () {
     expect(projectMinecraftCompatible('26.3', <String>['1.21.x']), isFalse);
     expect(

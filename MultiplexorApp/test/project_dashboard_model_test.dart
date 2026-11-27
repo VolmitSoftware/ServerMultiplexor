@@ -1764,4 +1764,15 @@ void main() {
       'packaging': 'local',
     });
   });
+
+  test('delivered files count jars and resource packs apart', () {
+    expect(projectFilesText(<String>['a.jar']), '1 jar');
+    expect(projectFilesText(<String>['a.jar', 'b.jar']), '2 jars');
+    expect(projectFilesText(<String>[]), '0 jars');
+    expect(projectFilesText(<String>['a.zip']), '1 resource pack');
+    expect(
+      projectFilesText(<String>['a.jar', 'b.zip', 'c.ZIP']),
+      '1 jar and 2 resource packs',
+    );
+  });
 }

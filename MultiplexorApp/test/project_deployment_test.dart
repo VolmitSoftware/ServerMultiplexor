@@ -80,6 +80,65 @@ void main() {
     });
   }
 
+  /// The resource pack zips of target `adapt:pack`, one per Minecraft family.
+  Future<List<Map<String, Object?>>> packs(
+    String run, {
+    String version = '3.0.0',
+  }) async => <Map<String, Object?>>[
+    for ((String, String) family in <(String, String)>[
+      ('26.x', '26.1-26.3'),
+      ('1.21.1', '1.21.1'),
+    ])
+      <String, Object?>{
+        ...await artifact(
+          run,
+          'adapt',
+          'pack',
+          filename: 'Adapt Pack v$version [${family.$1}].zip',
+          contents: 'pack $version ${family.$1}',
+          versions: <String>[family.$2],
+        ),
+        'type': 'resourcepack',
+        'platforms': <String>[],
+      },
+  ];
+
+  /// Run [id] with one job per target, holding all of that target's
+  /// [artifacts].
+  void saveJobs(String id, List<Map<String, Object?>> artifacts) {
+    Map<String, List<Map<String, Object?>>> jobs =
+        <String, List<Map<String, Object?>>>{};
+    for (Map<String, Object?> item in artifacts) {
+      jobs
+          .putIfAbsent(
+            '${item['project']}:${item['target']}',
+            () => <Map<String, Object?>>[],
+          )
+          .add(item);
+    }
+    projectAtomicJson(store.runFile(id), <String, Object?>{
+      'id': id,
+      'status': 'succeeded',
+      'jobs': <Map<String, Object?>>[
+        for (MapEntry<String, List<Map<String, Object?>>> job in jobs.entries)
+          <String, Object?>{
+            'key': job.key,
+            'status': 'succeeded',
+            'artifacts': job.value,
+          },
+      ],
+    });
+  }
+
+  List<String> filesIn(Directory directory) =>
+      directory
+          .listSync()
+          .whereType<File>()
+          .map((File file) => p.basename(file.path))
+          .where((String name) => !name.startsWith('.'))
+          .toList()
+        ..sort();
+
   Future<void> configure({String? platform, String? minecraft}) =>
       deployment.configure(
         'exports',
@@ -830,6 +889,168 @@ void main() {
     );
   });
 
+  test(
+    'resource packs deliver to a folder and replace their older zips',
+    () async {
+      saveJobs('one', <Map<String, Object?>>[
+        await artifact('one', 'adapt', 'bukkit'),
+        ...await packs('one'),
+      ]);
+      await configure();
+      Map<String, Object?> result = await deployment.deploy('one', 'exports');
+      expect(
+        (result['actions'] as List<Object?>).map(
+          (Object? item) => projectObject(item)['action'],
+        ),
+        <String>['install', 'install', 'install'],
+      );
+      expect(filesIn(destination), <String>[
+        'Adapt Pack v3.0.0 [1.21.1].zip',
+        'Adapt Pack v3.0.0 [26.x].zip',
+        'adapt-bukkit.jar',
+      ]);
+      Map<String, String?> owned = <String, String?>{
+        for (Object? entry
+            in projectReadJson(
+                  File(
+                    p.join(
+                      destination.path,
+                      '.multiplexor-project-artifacts.json',
+                    ),
+                  ),
+                )['artifacts']
+                as List<Object?>)
+          projectObject(entry)['file'] as String:
+              projectObject(entry)['type'] as String?,
+      };
+      expect(owned, <String, String?>{
+        'adapt-bukkit.jar': null,
+        'Adapt Pack v3.0.0 [26.x].zip': 'resourcepack',
+        'Adapt Pack v3.0.0 [1.21.1].zip': 'resourcepack',
+      });
+      saveJobs('two', await packs('two', version: '3.0.1'));
+      await deployment.deploy('two', 'exports');
+      expect(filesIn(destination), <String>[
+        'Adapt Pack v3.0.1 [1.21.1].zip',
+        'Adapt Pack v3.0.1 [26.x].zip',
+        'adapt-bukkit.jar',
+      ]);
+    },
+  );
+
+  test('a folder with a version filter takes only the matching pack', () async {
+    saveJobs('one', await packs('one'));
+    await configure(minecraft: '26.3');
+    await deployment.deploy('one', 'exports');
+    expect(filesIn(destination), <String>['Adapt Pack v3.0.0 [26.x].zip']);
+  });
+
+  test('a folder with a platform filter takes no packs', () async {
+    saveJobs('one', <Map<String, Object?>>[
+      await artifact('one', 'adapt', 'bukkit'),
+      ...await packs('one'),
+    ]);
+    await configure(platform: 'plugin');
+    await deployment.deploy('one', 'exports');
+    expect(filesIn(destination), <String>['adapt-bukkit.jar']);
+  });
+
+  test('resource packs never reach a server instance or dropins', () async {
+    Directory instance = Directory(
+      p.join(root.path, 'consumers', 'plugin-consumers', 'instances', 'demo'),
+    )..createSync(recursive: true);
+    File(
+      p.join(instance.path, '.server-source'),
+    ).writeAsStringSync('type=paper\nmc=26.3\n');
+    await deployment.configure('server', instance: 'demo');
+    Map<String, Object?> dropins = await deployment.configure(
+      'shared',
+      dropins: true,
+      platform: 'plugin',
+      minecraft: '26.3',
+    );
+    saveJobs('one', <Map<String, Object?>>[
+      await artifact('one', 'adapt', 'bukkit'),
+      ...await packs('one'),
+    ]);
+    Map<String, Object?> result = await deployment.deploy('one', 'server');
+    expect(filesIn(Directory(p.join(instance.path, 'plugins'))), <String>[
+      'adapt-bukkit.jar',
+    ]);
+    expect(
+      (result['skipped'] as List<Object?>).map(
+        (Object? item) => projectObject(item)['reason'],
+      ),
+      <String>['incompatible', 'incompatible'],
+    );
+    saveJobs('two', await packs('two'));
+    for (String name in <String>['server', 'shared']) {
+      await expectLater(
+        deployment.deploy('two', name),
+        throwsA(
+          isA<StateError>().having(
+            (StateError error) => error.message,
+            'message',
+            'No successful compatible runtime artifacts selected',
+          ),
+        ),
+      );
+      expect(
+        await deployment.deploy(
+          'two',
+          name,
+          targets: <String>['adapt:pack'],
+          automatic: true,
+        ),
+        containsPair('status', 'skipped'),
+      );
+    }
+    expect(
+      Directory(dropins['path'] as String).existsSync()
+          ? filesIn(Directory(dropins['path'] as String))
+          : <String>[],
+      isEmpty,
+    );
+  });
+
+  test('a file without the extension of its type fails clearly', () async {
+    saveRun('one', <Map<String, Object?>>[
+      await artifact('one', 'adapt', 'bukkit', filename: 'adapt.zip'),
+    ]);
+    await configure();
+    await expectLater(
+      deployment.deploy('one', 'exports'),
+      throwsA(
+        isA<FormatException>().having(
+          (FormatException error) => error.message,
+          'message',
+          'Invalid deployment jar filename: adapt.zip',
+        ),
+      ),
+    );
+    saveRun('two', <Map<String, Object?>>[
+      <String, Object?>{
+        ...await artifact('two', 'adapt', 'pack', filename: 'pack.jar'),
+        'type': 'resourcepack',
+        'platforms': <String>[],
+      },
+    ]);
+    await expectLater(
+      deployment.deploy('two', 'exports'),
+      throwsA(
+        isA<FormatException>().having(
+          (FormatException error) => error.message,
+          'message',
+          'Invalid deployment resource pack filename: pack.jar',
+        ),
+      ),
+    );
+    expect(
+      destination.existsSync() ? filesIn(destination) : <String>[],
+      isEmpty,
+    );
+  });
+
   group('remote destinations', () {
     late FakeProjectRemote remote;
     late ProjectDeployment panel;
@@ -944,6 +1165,27 @@ void main() {
         expect(result['restarted'], isTrue);
       },
     );
+
+    test('resource packs are never uploaded', () async {
+      await panel.configure(
+        'panel',
+        remoteServer: 'Survival',
+        platform: 'plugin',
+        minecraft: '26.3',
+      );
+      saveJobs('one', <Map<String, Object?>>[
+        await artifact('one', 'adapt', 'bukkit'),
+        ...await packs('one'),
+      ]);
+      await panel.deploy('one', 'panel');
+      expect(
+        remote.uploads.single.jars.map((File jar) => p.basename(jar.path)),
+        <String>['adapt-bukkit.jar'],
+      );
+      saveJobs('two', await packs('two'));
+      await expectLater(panel.deploy('two', 'panel'), throwsStateError);
+      expect(remote.uploads, hasLength(1));
+    });
 
     test('upload failures read as plain panel summaries', () async {
       await panel.configure(

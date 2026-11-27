@@ -870,14 +870,11 @@ class ProjectDashboardPrompts {
     }
     List<Map<String, Object?>> actions = projectMaps(preview['actions']);
     _printPreview(name, destination, preview, actions, selection.catalog);
-    int jars = actions
-        .where((Map<String, Object?> action) => action['action'] != 'remove')
-        .length;
-    return await Ui.confirm(
-          'Deliver ${jars == 1 ? '1 jar' : '$jars jars'} to $name?',
-        )
-        ? arguments
-        : null;
+    String files = projectFilesText(<String>[
+      for (Map<String, Object?> action in actions)
+        if (action['action'] != 'remove') projectText(action['file']),
+    ]);
+    return await Ui.confirm('Deliver $files to $name?') ? arguments : null;
   }
 
   void _printPreview(
