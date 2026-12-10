@@ -510,6 +510,16 @@ jobs:
           cd MultiplexorApp/tool/mineflayer
           node --test test/protocol_capability_test.mjs test/viewer_assets_test.mjs
 
+      - name: Render the 32 historical entities and both effects from the extracted package
+        working-directory: workspace/MultiplexorApp/tool/mineflayer
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/viewer-test" --no-audit --no-fund esbuild@0.25.12 playwright-core@1.65.2
+          export NODE_PATH="$RUNNER_TEMP/viewer-test/node_modules"
+          export CHROME_PATH="$(command -v google-chrome)"
+          node node_modules/prismarine-viewer/test/renderEntities264.js
+
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push'

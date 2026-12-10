@@ -21,7 +21,7 @@
     "prismarine-chunk": "file:vendor/prismarine-chunk",
     "prismarine-item": "file:vendor/prismarine-item",
     "prismarine-physics": "file:vendor/prismarine-physics",
-    "prismarine-viewer": "https://codeload.github.com/VolmitSoftware/prismarine-viewer/tar.gz/9c9d4c620f5c4b1595e31da09bd4c621deae9854",
+    "prismarine-viewer": "https://codeload.github.com/VolmitSoftware/prismarine-viewer/tar.gz/d7d689abe89bd0dabecbf3ed7912334f737d3ca3",
     "prismarine-windows": "file:vendor/prismarine-windows",
     "socket.io": "4.8.3",
     "vec3": "0.1.10"

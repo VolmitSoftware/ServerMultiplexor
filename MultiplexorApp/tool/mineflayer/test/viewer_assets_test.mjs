@@ -15,6 +15,21 @@ test('all shipped atlases, block state models and item textures pass the viewer 
   execFileSync(process.execPath, [require.resolve('prismarine-viewer/viewer/verifyAssets.js')], { stdio: 'inherit' })
 })
 
+test('the installed viewer renders the historical 26.4 coverage fixtures', () => {
+  const coverage = JSON.parse(read('textures/26.4/coverage.json'))
+  const ids = require('prismarine-viewer/test/fixtures/missingEntities264.json')
+  assert.equal(new Set(ids.visible).size, 32)
+  assert.equal(new Set(ids.effects).size, 2)
+  assert.deepEqual([...coverage.specialEntityRenderers].sort(), [...ids.visible].sort())
+  assert.deepEqual([...coverage.renderedEntityEffects].sort(), [...ids.effects].sort())
+  assert.deepEqual(coverage.visibleEntitiesWithoutGeometry, [])
+  assert.deepEqual(coverage.effectsWithoutRenderer, [])
+  assert.equal(new Set(coverage.blocksWithSpecialRenderer).size, 59)
+  for (const fixture of ['specialBlocks.js', 'dynamicItems264.js', 'entityEvents264.js']) {
+    execFileSync(process.execPath, [require.resolve('prismarine-viewer/test/' + fixture)], { stdio: 'inherit' })
+  }
+})
+
 test('the shipped 26.4 viewer bundle and worker render a new block below Y zero', () => {
   assert.match(read('index.html'), /src=["'](?:\.\/)?index\.js["']/)
   const browser = read('index.js')

@@ -71,7 +71,9 @@ export function checkViewerAssets(lock = 'node_modules/.package-lock.json') {
   const sizes = JSON.parse(readFileSync(path.join(directory, '26.4-files.json'), 'utf8'))
   for (const file of ['index.html', 'index.js', 'worker.js', 'worldBounds.json', 'textures/26.4.png',
     'blocksStates/26.4.json', 'textures/26.4/items_textures.json', 'textures/26.4/biomeColors.json',
-    'textures/26.4/coverage.json']) {
+    'textures/26.4/coverage.json', 'textures/26.4/specialBlockModels.json', 'textures/26.4/portalShader.json',
+    'textures/26.4/entity_layers.json', 'textures/26.4/particles.json', 'textures/26.4/item_definitions.json',
+    'textures/26.4/models.json']) {
     if (!Object.hasOwn(sizes, file)) throw new Error(`Viewer inventory omits public/${file}. Run gameplay setup.`)
   }
   for (const [file, size] of Object.entries(sizes)) {
