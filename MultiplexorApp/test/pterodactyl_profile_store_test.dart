@@ -232,11 +232,12 @@ profiles:
   });
 
   group('profile for a connect request', () {
+    final String panelCa = p.join(Directory.systemTemp.path, 'panel-ca.pem');
     final PterodactylProfile existing = PterodactylProfile(
       id: 'remote',
       name: 'Production',
       panelUri: Uri.parse('https://panel.example.com'),
-      trustedCertificatePath: '/etc/multiplexor/panel-ca.pem',
+      trustedCertificatePath: panelCa,
     );
 
     test('reuses the profile already pointing at the same panel', () {
@@ -247,7 +248,7 @@ profiles:
 
       expect(profile.id, 'remote');
       expect(profile.name, 'Production');
-      expect(profile.trustedCertificatePath, '/etc/multiplexor/panel-ca.pem');
+      expect(profile.trustedCertificatePath, panelCa);
     });
 
     test('keeps name and certificate when only the URL changes', () {
@@ -259,7 +260,7 @@ profiles:
 
       expect(profile.origin, 'https://new-panel.example.com');
       expect(profile.name, 'Production');
-      expect(profile.trustedCertificatePath, '/etc/multiplexor/panel-ca.pem');
+      expect(profile.trustedCertificatePath, panelCa);
     });
 
     test('derives id and name from a new host', () {
@@ -285,15 +286,16 @@ profiles:
     });
 
     test('explicit name and certificate win', () {
+      final String otherCa = p.join(Directory.systemTemp.path, 'other-ca.pem');
       final PterodactylProfile profile = PterodactylProfile.forConnect(
         existing: <PterodactylProfile>[existing],
         origin: Uri.parse('https://panel.example.com'),
         name: 'Renamed',
-        trustedCertificatePath: '/tmp/other-ca.pem',
+        trustedCertificatePath: otherCa,
       );
 
       expect(profile.name, 'Renamed');
-      expect(profile.trustedCertificatePath, '/tmp/other-ca.pem');
+      expect(profile.trustedCertificatePath, otherCa);
     });
   });
 }

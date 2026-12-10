@@ -794,11 +794,8 @@ void main() {
     });
 
     test('a DER CA file names the file and the PEM conversion', () {
-      final String pem = File(
-        certificates.authorityCertificate,
-      ).readAsStringSync();
-      final String body = pem
-          .split('\n')
+      final String body = File(certificates.authorityCertificate)
+          .readAsLinesSync()
           .where((String line) => !line.startsWith('-----'))
           .join();
       final Directory directory = Directory.systemTemp.createTempSync(

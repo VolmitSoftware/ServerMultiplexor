@@ -18,6 +18,7 @@ final class TestCertificates {
     final String path = directory.path;
     File('$path/leaf.ext').writeAsStringSync(
       'subjectAltName=DNS:localhost,IP:127.0.0.1\n'
+      'authorityKeyIdentifier=keyid:always\n'
       'extendedKeyUsage=serverAuth\n'
       'basicConstraints=CA:FALSE\n'
       'keyUsage=critical,digitalSignature,keyEncipherment\n',
@@ -26,7 +27,8 @@ final class TestCertificates {
       <String>[
         'req', '-x509', '-newkey', 'rsa:2048', '-nodes', //
         '-keyout', '$path/ca_key.pem', '-out', '$path/ca_cert.pem',
-        '-days', '2', '-subj', '/CN=Multiplexor Test CA',
+        '-sha256', '-days', '2', '-subj', '/CN=Multiplexor Test CA',
+        '-addext', 'subjectKeyIdentifier=hash',
         '-addext', 'basicConstraints=critical,CA:TRUE',
         '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
       ],
@@ -39,7 +41,7 @@ final class TestCertificates {
         'x509', '-req', '-in', '$path/leaf.csr', //
         '-CA', '$path/ca_cert.pem', '-CAkey', '$path/ca_key.pem',
         '-CAcreateserial', '-out', '$path/leaf_cert.pem', '-days', '2',
-        '-extfile', '$path/leaf.ext',
+        '-sha256', '-extfile', '$path/leaf.ext',
       ],
     ];
     for (final List<String> step in steps) {
