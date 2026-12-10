@@ -112,6 +112,10 @@ async function install() {
   const require = createRequire(import.meta.url)
   const inventory = require.resolve('mineflayer/lib/plugins/inventory.js')
   const windows = require.resolve('prismarine-windows')
+  for (const target of [inventory, windows]) {
+    const modules = fileURLToPath(new URL('../node_modules/', import.meta.url))
+    if (!target.startsWith(modules)) throw new Error(`Inventory patch requires an installed package copy inside ${modules}; found ${target}`)
+  }
   const inventorySource = await readFile(inventory, 'utf8')
   const windowsSource = await readFile(windows, 'utf8')
   const patches = [

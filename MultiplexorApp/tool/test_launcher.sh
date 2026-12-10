@@ -112,7 +112,7 @@ SH
 for tool in cygpath curl unzip tar sha256sum zstd; do
   cp "$TEMP_ROOT/forbidden" "$BIN_DIR/$tool"
 done
-for tool in java git tmux; do
+for tool in node java git tmux; do
   printf '#!/usr/bin/env bash\nexit 0\n' >"$BIN_DIR/$tool"
 done
 cp "$TEMP_ROOT/dart" "$BIN_DIR/dart"

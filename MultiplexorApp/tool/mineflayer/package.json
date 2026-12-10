@@ -7,7 +7,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "postinstall": "node scripts/patch-mineflayer-inventory.mjs && node scripts/prune-bedrock-data.mjs",
+    "postinstall": "node scripts/patch-mineflayer-inventory.mjs && node scripts/prune-bedrock-data.mjs && node scripts/vendor-stack.mjs postinstall",
     "doctor": "node src/cli.mjs doctor",
     "list": "node src/cli.mjs list",
     "test": "node --test \"test/**/*_test.mjs\""
@@ -15,10 +15,25 @@
   "dependencies": {
     "compression": "1.8.1",
     "express": "4.22.2",
-    "mineflayer": "https://github.com/PrismarineJS/mineflayer/archive/5a252e6d258882b042e60e21c37d552cdf3b3380.tar.gz",
+    "minecraft-data": "https://codeload.github.com/VolmitSoftware/node-minecraft-data/tar.gz/b6ab2dddf0fcbf14599fc61ff3036fcf64dcc78a",
+    "minecraft-protocol": "file:vendor/minecraft-protocol",
+    "mineflayer": "file:vendor/mineflayer",
     "mineflayer-pathfinder": "2.4.5",
+    "prismarine-chunk": "file:vendor/prismarine-chunk",
+    "prismarine-item": "file:vendor/prismarine-item",
+    "prismarine-physics": "file:vendor/prismarine-physics",
     "prismarine-viewer": "1.33.0",
+    "prismarine-windows": "file:vendor/prismarine-windows",
     "socket.io": "4.8.3",
     "vec3": "0.1.10"
+  },
+  "overrides": {
+    "minecraft-data": "$minecraft-data",
+    "minecraft-protocol": "$minecraft-protocol",
+    "mineflayer": "$mineflayer",
+    "prismarine-chunk": "$prismarine-chunk",
+    "prismarine-item": "$prismarine-item",
+    "prismarine-physics": "$prismarine-physics",
+    "prismarine-windows": "$prismarine-windows"
   }
 }

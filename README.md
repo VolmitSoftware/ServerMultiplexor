@@ -20,4 +20,6 @@ All documentation is maintained in the [Volmit docs](https://github.com/VolmitSo
 - [Scenario suites](https://github.com/VolmitSoftware/docs/blob/master/servermultiplexor/11-scenario-suites.md)
 - [Session observer](https://github.com/VolmitSoftware/docs/blob/master/servermultiplexor/12-session-observer.md)
 
+For gameplay with a release executable, extract the matching `multiplexor-v<version>-gameplay.tar.gz` in the Multiplexor workspace and run `multiplexor gameplay setup` with Node.js 22 or newer. Source checkouts initialize the pinned gameplay submodules during setup. Run `multiplexor gameplay doctor --version 26.4` to inspect the installed protocol stack.
+
 Mineflayer setup applies version-checked inventory fixes after dependency installation. Server cursor updates keep the open menu and player inventory in sync; closing a container retains its current cursor and item component changes. Smithing uses the template slot on protocols that support it. Clicking an empty crafting result sends the click without waiting for an unchanged result slot; populated results still wait for the server update.

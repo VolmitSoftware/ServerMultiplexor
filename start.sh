@@ -129,10 +129,12 @@ ensure_tmux() {
 ensure_harness() {
   [[ -f "$HARNESS_DIR/package.json" ]] || return 0
 
+  node "$HARNESS_DIR/scripts/vendor-stack.mjs" prepare || return 1
   local installed_lock="$HARNESS_DIR/node_modules/.package-lock.json"
   if [[ -f "$installed_lock" && -f "$HARNESS_DIR/package-lock.json" ]] &&
     [[ ! "$HARNESS_DIR/package.json" -nt "$installed_lock" ]] &&
-    [[ ! "$HARNESS_DIR/package-lock.json" -nt "$installed_lock" ]]; then
+    [[ ! "$HARNESS_DIR/package-lock.json" -nt "$installed_lock" ]] &&
+    node "$HARNESS_DIR/scripts/vendor-stack.mjs" check; then
     return 0
   fi
 
@@ -232,7 +234,7 @@ needs_build() {
   # no Dart and is pruned rather than walked on every launch.
   local newer
   newer="$(find "$APP_DIR/lib" "$APP_DIR/bin" "$APP_DIR/tool" \
-    -name node_modules -prune -o \
+    -path "$HARNESS_DIR" -prune -o -name node_modules -prune -o \
     -name '*.dart' -newer "$EXE" -print -quit 2>/dev/null)"
   [[ -n "$newer" ]] && return 0
 

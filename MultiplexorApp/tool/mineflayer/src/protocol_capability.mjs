@@ -51,6 +51,9 @@ export async function protocolCapability(version, dependencies) {
 function inspectCapability(result, data, layers) {
   result.dataAvailable = Boolean(data.protocol && data.blocks && data.items && data.entities)
   result.resolvedVersion = data.version.minecraftVersion
+  if (result.requestedVersion === '26.4' && result.resolvedVersion !== result.requestedVersion) {
+    result.errors.push(`26.4 requires native registry data; minecraft-data resolved ${result.resolvedVersion}`)
+  }
   result.protocolVersion = data.version.version
   result.mineflayerTested = layers.mineflayer.testedVersions.includes(result.resolvedVersion)
   if (!result.dataAvailable) result.errors.push('Minecraft protocol, block, item or entity data is missing')

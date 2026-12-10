@@ -41,6 +41,8 @@ void main() {
         },
       }),
     );
+    File(p.join(service.harnessDirectory, 'scripts', 'vendor-stack.mjs'))
+        .createSync(recursive: true);
     File(p.join(service.harnessDirectory, 'report.mjs')).writeAsStringSync(
       "process.stdout.write('cache=' + (process.env.npm_config_cache ?? '') + '\\n')",
     );

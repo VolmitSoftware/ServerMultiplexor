@@ -27,7 +27,10 @@ export async function pruneBedrockData(dataDirectory) {
 }
 
 async function install() {
-  const removed = await pruneBedrockData(minecraftDataDirectory())
+  const data = minecraftDataDirectory()
+  const modules = fileURLToPath(new URL('../node_modules/', import.meta.url))
+  if (!data.startsWith(modules)) throw new Error(`Bedrock pruning requires an installed minecraft-data copy inside ${modules}; found ${data}`)
+  const removed = await pruneBedrockData(data)
   if (removed.length > 0) process.stdout.write(`Removed unused Bedrock data: ${removed.length} versions\n`)
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await install()

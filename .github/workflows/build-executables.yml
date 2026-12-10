@@ -66,6 +66,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.version.outputs.sha }}
+          submodules: recursive
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -93,7 +94,32 @@ jobs:
         run: npm test
 
       - name: Check Mineflayer dependencies
-        run: npm run doctor -- --json
+        run: npm run doctor -- --version 26.4 --json
+
+      - name: Package the gameplay harness and pinned sources
+        if: runner.os == 'Linux'
+        working-directory: .
+        shell: bash
+        env:
+          ARCHIVE: multiplexor-v${{ needs.version.outputs.version }}-gameplay.tar.gz
+        run: |
+          set -euo pipefail
+          git ls-files -z --recurse-submodules -- MultiplexorApp/tool/mineflayer |
+            tar -czf "$RUNNER_TEMP/$ARCHIVE" --null -T -
+          staging="$(mktemp -d)"
+          trap 'rm -rf "$staging"' EXIT
+          tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$staging"
+          cd "$staging/MultiplexorApp/tool/mineflayer"
+          npm ci --no-audit --no-fund
+          node src/cli.mjs doctor --version 26.4 --json
+
+      - name: Upload gameplay archive
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: multiplexor-gameplay
+          path: ${{ runner.temp }}/multiplexor-v${{ needs.version.outputs.version }}-gameplay.tar.gz
+          if-no-files-found: error
 
   build:
     name: Build ${{ matrix.name }}
@@ -490,6 +516,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob dotglob
           archives=(
+            "multiplexor-v$BUILD_VERSION-gameplay.tar.gz"
             "multiplexor-v$BUILD_VERSION-linux-arm64.tar.gz"
             "multiplexor-v$BUILD_VERSION-linux-x64.tar.gz"
             "multiplexor-v$BUILD_VERSION-macos-arm64.tar.gz"

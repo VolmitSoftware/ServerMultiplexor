@@ -1,0 +1,24 @@
+[submodule "MultiplexorApp/tool/mineflayer/vendor/mineflayer"]
+	path = MultiplexorApp/tool/mineflayer/vendor/mineflayer
+	url = https://github.com/VolmitSoftware/mineflayer.git
+	branch = multiplexor-26.4
+[submodule "MultiplexorApp/tool/mineflayer/vendor/prismarine-chunk"]
+	path = MultiplexorApp/tool/mineflayer/vendor/prismarine-chunk
+	url = https://github.com/VolmitSoftware/prismarine-chunk.git
+	branch = multiplexor-26.4
+[submodule "MultiplexorApp/tool/mineflayer/vendor/prismarine-item"]
+	path = MultiplexorApp/tool/mineflayer/vendor/prismarine-item
+	url = https://github.com/VolmitSoftware/prismarine-item.git
+	branch = multiplexor-26.4
+[submodule "MultiplexorApp/tool/mineflayer/vendor/prismarine-physics"]
+	path = MultiplexorApp/tool/mineflayer/vendor/prismarine-physics
+	url = https://github.com/VolmitSoftware/prismarine-physics.git
+	branch = multiplexor-26.4
+[submodule "MultiplexorApp/tool/mineflayer/vendor/prismarine-windows"]
+	path = MultiplexorApp/tool/mineflayer/vendor/prismarine-windows
+	url = https://github.com/VolmitSoftware/prismarine-windows.git
+	branch = multiplexor-26.4
+[submodule "MultiplexorApp/tool/mineflayer/vendor/minecraft-protocol"]
+	path = MultiplexorApp/tool/mineflayer/vendor/minecraft-protocol
+	url = https://github.com/VolmitSoftware/node-minecraft-protocol.git
+	branch = multiplexor-26.4

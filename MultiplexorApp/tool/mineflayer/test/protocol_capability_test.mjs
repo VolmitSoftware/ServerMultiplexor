@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import protocol from 'minecraft-protocol'
 import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -24,6 +25,27 @@ test('metadata without usable data is unsupported and never compiles an older co
   assert.equal(result.resolvedVersion, null)
   assert.deepEqual(result.codecs, [])
   assert.match(result.errors[0], /no usable data for 26\.2/)
+})
+
+test('installed 26.4 codec decodes villager metadata serializer 18', () => {
+  const decoder = protocol.createDeserializer({ version: '26.4', state: 'play', isServer: false })
+  try {
+    const frame = Buffer.from([0x66, 1, 17, 18, 2, 3, 4, 0xff])
+    const decoded = decoder.proto.parsePacketBuffer('packet', frame)
+    assert.equal(decoded.metadata.size, frame.length)
+    assert.equal(decoded.data.name, 'entity_metadata')
+    assert.deepEqual(decoded.data.params.metadata, [
+      { key: 17, type: 'villager_data', value: { villagerType: 2, villagerProfession: 3, level: 4 } }
+    ])
+  } finally {
+    decoder.destroy()
+  }
+})
+
+test('26.4 rejects an alias to a tested release even when its codecs compile', async () => {
+  const result = await protocolCapability('26.4', layers())
+  assert.equal(result.status, 'unsupported')
+  assert.match(result.errors[0], /26.4 requires native registry data/)
 })
 
 test('offline capability requires Mineflayer support in addition to data and codecs', async () => {
@@ -84,12 +106,14 @@ test('dependency and lookup failures retain structured target evidence', async (
   }
 })
 
-for (const version of ['1.21.11', '26.1', '26.1.2']) {
+for (const [version, resolved, protocol] of [
+  ['1.21.11', '1.21.11', 774], ['26.1', '26.1', 775], ['26.1.2', '26.1', 775], ['26.4', '26.4', 778]
+]) {
   test(`${version} compiles installed codecs without connecting and reports real resolution`, async () => {
     const result = await protocolCapability(version)
     assert.equal(result.status, 'supported')
-    assert.equal(result.resolvedVersion, version === '26.1.2' ? '26.1' : version)
-    assert.equal(result.protocolVersion, version === '1.21.11' ? 774 : 775)
+    assert.equal(result.resolvedVersion, resolved)
+    assert.equal(result.protocolVersion, protocol)
     assert.equal(result.codecs.length, 10)
     assert.ok(result.codecs.every(codec => codec.status === 'passed'))
     assert.match(result.scope, /joining and gameplay remain unverified/)
@@ -113,10 +137,11 @@ test('doctor separates dependency health from target support and retains untarge
   assert.equal(ordinaryReport.status, 'passed')
   assert.equal('protocolCapability' in ordinaryReport, false)
   assert.equal('dependencyStatus' in ordinaryReport, false)
-  for (const version of ['26.1.2', '26.2', '26.3']) {
+  for (const version of ['1.21.11', '26.1.2', '26.2', '26.3', '26.4']) {
     const targeted = spawnSync(process.execPath, [cli, 'doctor', '--version', version, '--json'], { encoding: 'utf8', timeout: 15000 })
-    assert.equal(targeted.status, version === '26.1.2' ? 0 : 1, targeted.stderr)
+    assert.equal(targeted.status, ['1.21.11', '26.1.2', '26.4'].includes(version) ? 0 : 1, targeted.stderr)
     const report = JSON.parse(targeted.stdout)
+    assert.equal(report.checks.find(check => check.name === 'prismarine-viewer').assetVersion, version === '1.21.11' ? '1.21.4' : null)
     assert.equal(report.dependencyStatus, 'passed')
     assert.equal(report.protocolCapability.requestedVersion, version)
   }

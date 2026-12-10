@@ -40,6 +40,13 @@ class GameplayTestService {
       error('[ERROR] Mineflayer package lock is missing: $harnessDirectory');
       return 2;
     }
+    final int preparation = await _run(
+      'node',
+      <String>[p.join('scripts', 'vendor-stack.mjs'), 'prepare'],
+      write: write,
+      error: error,
+    );
+    if (preparation != 0) return preparation;
     final Directory? cache = StorageSettings(context.metadataDir).keepDownloads
         ? null
         : Directory.systemTemp.createTempSync('multiplexor-npm-cache-');

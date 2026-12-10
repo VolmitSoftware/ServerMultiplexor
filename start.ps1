@@ -22,6 +22,8 @@ function ConvertTo-NativeArgument([string] $Argument) {
 }
 
 function Install-Harness {
+    $vendorScript = Join-Path $harnessDirectory 'scripts\vendor-stack.mjs'
+    Invoke-SetupCommand 'node' @($vendorScript, 'prepare')
     $installedLock = Join-Path $harnessDirectory 'node_modules\.package-lock.json'
     $manifest = Join-Path $harnessDirectory 'package.json'
     $lock = Join-Path $harnessDirectory 'package-lock.json'
@@ -29,7 +31,8 @@ function Install-Harness {
         (Test-Path -LiteralPath $lock) -and
         (Get-Item -LiteralPath $installedLock).LastWriteTimeUtc -ge (Get-Item -LiteralPath $manifest).LastWriteTimeUtc -and
         (Get-Item -LiteralPath $installedLock).LastWriteTimeUtc -ge (Get-Item -LiteralPath $lock).LastWriteTimeUtc) {
-        return
+        & node $vendorScript check
+        if ($LASTEXITCODE -eq 0) { return }
     }
 
     $npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -85,8 +88,12 @@ function Test-BuildRequired {
             return $true
         }
     }
-    foreach ($sourceDirectory in @('lib', 'bin', 'tool')) {
-        $newer = Get-ChildItem -LiteralPath (Join-Path $appDirectory $sourceDirectory) -Filter '*.dart' -Recurse -File |
+    $toolDirectory = Join-Path $appDirectory 'tool'
+    $sourcePaths = @((Join-Path $appDirectory 'lib'), (Join-Path $appDirectory 'bin'))
+    $sourcePaths += @(Get-ChildItem -LiteralPath $toolDirectory |
+        Where-Object { $_.Name -ne 'mineflayer' -and ($_.PSIsContainer -or $_.Extension -eq '.dart') } | Select-Object -ExpandProperty FullName)
+    foreach ($sourcePath in $sourcePaths) {
+        $newer = Get-ChildItem -LiteralPath $sourcePath -Filter '*.dart' -Recurse -File |
             Where-Object { $_.LastWriteTimeUtc -gt $binaryTime } |
             Select-Object -First 1
         if ($null -ne $newer) {

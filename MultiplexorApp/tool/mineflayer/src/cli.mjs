@@ -6,6 +6,7 @@ import { runScenario } from './runner.mjs'
 import { listScenarios } from './scenario_loader.mjs'
 import { parseSwarmConfiguration, parseSwarmOptions } from './swarm_config.mjs'
 import { runSwarm } from './swarm_runner.mjs'
+import { checkVendorStack } from '../scripts/vendor-stack.mjs'
 import { protocolCapability } from './protocol_capability.mjs'
 
 const parsed = parseArguments(process.argv.slice(2))
@@ -24,6 +25,7 @@ try {
 }
 
 async function dispatch(command, args) {
+  if (['run', 'swarm', 'sessions-run'].includes(command)) checkVendorStack()
   switch (command) {
     case 'doctor':
       if (args.flag('version')) throw new Error('--version requires one Minecraft version')
@@ -138,19 +140,26 @@ async function doctor(json, version) {
     detail: process.version
   })
 
+  let stack
   try {
+    stack = checkVendorStack()
+    const require = createRequire(import.meta.url)
+    const { latestSupportedVersion } = require('mineflayer/lib/version.js')
+    if (!require('minecraft-data').versionsByMinecraftVersion.pc[latestSupportedVersion]) {
+      throw new Error(`Installed minecraft-data has no protocol metadata for Mineflayer's latest version ${latestSupportedVersion}`)
+    }
     const mineflayerModule = await import('mineflayer')
     const mineflayer = mineflayerModule.default ?? mineflayerModule
-    const require = createRequire(import.meta.url)
     const packageMetadata = require('mineflayer/package.json')
     const supportsRequiredVersion = mineflayer.testedVersions.includes('26.1')
     checks.push({
       name: 'mineflayer',
+      stack,
       status: packageMetadata.version === '4.39.0' && supportsRequiredVersion ? 'PASS' : 'FAIL',
-      detail: `${packageMetadata.version}; ${mineflayer.testedVersions.length} tested versions; latest ${mineflayer.latestSupportedVersion}`
+      detail: `vendor/mineflayer ${packageMetadata.version}; ${mineflayer.testedVersions.length} tested versions; latest ${mineflayer.latestSupportedVersion}`
     })
   } catch (error) {
-    checks.push({ name: 'mineflayer', status: 'FAIL', detail: error.message })
+    checks.push({ name: 'mineflayer', status: 'FAIL', detail: error.message, stack })
   }
 
   try {
@@ -171,7 +180,10 @@ async function doctor(json, version) {
     checks.push({
       name: 'prismarine-viewer',
       status: packageMetadata.version === '1.33.0' ? 'PASS' : 'FAIL',
-      detail: packageMetadata.version
+      detail: packageMetadata.version,
+      ...(version === undefined ? {} : {
+        assetVersion: require('prismarine-viewer/viewer/lib/version').getVersion(version)
+      })
     })
   } catch (error) {
     checks.push({ name: 'prismarine-viewer', status: 'FAIL', detail: error.message })
@@ -192,7 +204,8 @@ async function doctor(json, version) {
   } else {
     process.stdout.write('Multiplexor Mineflayer doctor\n')
     for (const check of checks) {
-      process.stdout.write(`[${check.status}] ${check.name}: ${check.detail}\n`)
+      const assets = 'assetVersion' in check ? `; assets for ${version}: ${check.assetVersion ?? 'unavailable'}` : ''
+      process.stdout.write(`[${check.status}] ${check.name}: ${check.detail}${assets}\n`)
     }
     if (result.protocolCapability) {
       const capability = result.protocolCapability
