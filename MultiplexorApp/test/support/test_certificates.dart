@@ -16,7 +16,18 @@ final class TestCertificates {
       'multiplexor-tls-test-',
     );
     final String path = directory.path;
-    File('$path/leaf.ext').writeAsStringSync(
+    // An inherited openssl.cnf can add CA extensions a second time, which
+    // makes the root invalid under Apple's SSL policy.
+    final String config = '$path/openssl.cnf';
+    File(config).writeAsStringSync(
+      '[req]\n'
+      'distinguished_name=dn\n'
+      '[dn]\n'
+      '[ca_ext]\n'
+      'subjectKeyIdentifier=hash\n'
+      'basicConstraints=critical,CA:TRUE\n'
+      'keyUsage=critical,keyCertSign,cRLSign\n'
+      '[leaf_ext]\n'
       'subjectAltName=DNS:localhost,IP:127.0.0.1\n'
       'authorityKeyIdentifier=keyid:always\n'
       'extendedKeyUsage=serverAuth\n'
@@ -28,20 +39,18 @@ final class TestCertificates {
         'req', '-x509', '-newkey', 'rsa:2048', '-nodes', //
         '-keyout', '$path/ca_key.pem', '-out', '$path/ca_cert.pem',
         '-sha256', '-days', '2', '-subj', '/CN=Multiplexor Test CA',
-        '-addext', 'subjectKeyIdentifier=hash',
-        '-addext', 'basicConstraints=critical,CA:TRUE',
-        '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
+        '-config', config, '-extensions', 'ca_ext',
       ],
       <String>[
         'req', '-newkey', 'rsa:2048', '-nodes', //
         '-keyout', '$path/leaf_key.pem', '-out', '$path/leaf.csr',
-        '-subj', '/CN=localhost',
+        '-subj', '/CN=localhost', '-config', config,
       ],
       <String>[
         'x509', '-req', '-in', '$path/leaf.csr', //
         '-CA', '$path/ca_cert.pem', '-CAkey', '$path/ca_key.pem',
         '-CAcreateserial', '-out', '$path/leaf_cert.pem', '-days', '2',
-        '-sha256', '-extfile', '$path/leaf.ext',
+        '-sha256', '-extfile', config, '-extensions', 'leaf_ext',
       ],
     ];
     for (final List<String> step in steps) {
