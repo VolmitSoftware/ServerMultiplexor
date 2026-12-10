@@ -329,7 +329,11 @@ void main() {
         .where((List<String> args) => args.first == 'new-session')
         .toList(growable: false);
     expect(launches, hasLength(1));
-    final String command = launches.single.last;
+    final List<String> launch = launches.single;
+    final int separator = launch.indexOf(';');
+    expect(separator, greaterThan(0));
+    expect(launch[separator + 1], 'pipe-pane');
+    final String command = launch[separator - 1];
     expect(command, contains('-Xmx1G'));
     expect(command, isNot(contains('--nogui')));
     expect(command, isNot(contains('jdk.incubator.vector')));

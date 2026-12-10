@@ -5952,16 +5952,32 @@ class NativeCommandService {
       // rather than kill it.
       File(_runtimeServerPidFile(profile, instance)).deleteSyncSafe();
 
+      final logPathFormat = logFile.path
+          .replaceAll('#', '##')
+          .replaceAll('%', '%%');
       final startResult = await _runProcess('tmux', <String>[
         'new-session',
         '-d',
+        '-P',
+        '-F',
+        '#{session_name}',
         '-s',
         tmuxSession,
         ..._tmuxDetachedSizeArgs(),
         'sh -lc ${_shellQuote(runScript)}',
+        // Queue the pipe before tmux returns to its event loop and reads
+        // the pane's first output, which can already contain the ready line.
+        ';',
+        'pipe-pane',
+        '-o',
+        '-t',
+        _tmuxTarget(tmuxSession),
+        'cat >> ${_shellQuote(logPathFormat)}',
       ]);
       _tmuxInvalidate();
-      if (startResult.exitCode != 0) {
+      // new-session prints its name on success, even if pipe-pane then fails.
+      if (startResult.exitCode != 0 &&
+          startResult.stdout.toString().trim() != tmuxSession) {
         throw _NativeCommandException(
           'Failed to start runtime for $instance: ${startResult.stderr}',
           1,
@@ -5973,7 +5989,7 @@ class NativeCommandService {
         File(_runtimeServerPidFile(profile, instance)).deleteSyncSafe();
         return;
       }
-      if (!await _tmuxEnablePaneLogging(tmuxSession, logFile.path)) {
+      if (startResult.exitCode != 0) {
         io.error(
           '[WARN] Console output is not being captured; state stays "starting": $instance',
         );
@@ -6258,20 +6274,6 @@ class NativeCommandService {
       return;
     }
     await _runtimeStart(profile, instance, io, resumeRestart: true);
-  }
-
-  Future<bool> _tmuxEnablePaneLogging(
-    String tmuxSession,
-    String logFilePath,
-  ) async {
-    final ProcessResult result = await _runProcess('tmux', <String>[
-      'pipe-pane',
-      '-o',
-      '-t',
-      _tmuxTarget(tmuxSession),
-      'cat >> ${_shellQuote(logFilePath)}',
-    ]);
-    return result.exitCode == 0;
   }
 
   Future<void> _runtimeEnsureDropinsWatcher(

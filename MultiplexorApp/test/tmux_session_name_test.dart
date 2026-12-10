@@ -30,7 +30,9 @@ void main() {
   });
 
   test(
-    'refuses an instance whose tmux session another one already uses',
+    Platform.isWindows
+        ? 'Windows hosts allow names that would share a tmux session'
+        : 'refuses an instance whose tmux session another one already uses',
     () async {
       final CapturedResult first = await service.execute(<String>[
         'instance',
@@ -45,6 +47,10 @@ void main() {
         'leaf-26-3',
       ], stream: false);
 
+      if (Platform.isWindows) {
+        expect(clash.exitCode, 0, reason: clash.stderr);
+        return;
+      }
       expect(clash.exitCode, 2);
       expect(clash.stderr, contains('leaf-26.3'));
       expect(clash.stderr, contains('mc-plugin-leaf-26-3'));
