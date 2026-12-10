@@ -318,7 +318,16 @@ Future<void> main(List<String> arguments) async {
           .transform(const LineSplitter())
           .forEach(errors.add);
       try {
-        await ready.future.timeout(const Duration(seconds: 10));
+        // The driver compiles the Dart service before it starts Node. Only
+        // the wait after SIGINT measures shutdown.
+        await Future.any<void>([
+          ready.future,
+          Future.wait([stdoutDone, stderrDone]).then((_) {
+            if (!ready.isCompleted) {
+              fail('Driver exited before CHILD_READY: ${errors.join("\n")}');
+            }
+          }),
+        ]).timeout(const Duration(minutes: 1));
         expect(parent.kill(ProcessSignal.sigint), isTrue);
         expect(await exit.timeout(const Duration(seconds: 10)), 130);
         await Future.wait(<Future<void>>[stdoutDone, stderrDone]);
@@ -345,6 +354,7 @@ Future<void> main(List<String> arguments) async {
         await Future.wait(<Future<void>>[stdoutDone, stderrDone]);
       }
     },
+    timeout: const Timeout(Duration(minutes: 2)),
     skip: Platform.isWindows || !nodeAvailable
         ? 'Requires Node and POSIX process signals'
         : false,
