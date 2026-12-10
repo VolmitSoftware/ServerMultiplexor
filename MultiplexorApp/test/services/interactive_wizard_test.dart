@@ -739,7 +739,10 @@ void main() {
         '/Users/me/My Jars/Iris-4.0.jar',
       ]);
       expect(
-        remoteUploadPaths(r'/Users/me/My\ Jars/Iris-4.0.jar /tmp/Adapt.jar'),
+        remoteUploadPaths(
+          r'/Users/me/My\ Jars/Iris-4.0.jar /tmp/Adapt.jar',
+          backslashEscapes: true,
+        ),
         <String>['/Users/me/My Jars/Iris-4.0.jar', '/tmp/Adapt.jar'],
       );
       expect(remoteUploadPaths('   '), isEmpty);

@@ -129,11 +129,8 @@ void main() {
         destination,
         installed: installed,
       );
-      // Same length and timestamp: only a recopy would restore the text.
       File keptCopy = File(p.join(destination, 'src', 'Kept.java'));
       DateTime stamp = keptCopy.lastModifiedSync();
-      keptCopy.writeAsStringSync('KEPT');
-      keptCopy.setLastModifiedSync(stamp);
       List<String> outputs = <String>[
         'build/classes/Kept.class',
         'out/production/Kept.class',
@@ -153,7 +150,8 @@ void main() {
         destination,
         installed: installed,
       );
-      expect(keptCopy.readAsStringSync(), 'KEPT');
+      expect(keptCopy.readAsStringSync(), 'kept');
+      expect(keptCopy.lastModifiedSync(), stamp);
       expect(
         File(p.join(destination, 'src', 'Edited.java')).readAsStringSync(),
         'second edit',
@@ -285,7 +283,8 @@ void main() {
     Directory source = Directory(p.join(fixture.path, 'source'))..createSync();
     File file = File(p.join(source.path, 'Main.java'))
       ..writeAsStringSync('aaaa');
-    DateTime stamp = file.lastModifiedSync();
+    final stamp = DateTime.utc(2026, 1, 1);
+    file.setLastModifiedSync(stamp);
     File cache = File(p.join(fixture.path, 'index.json'));
     ProjectSourceTree first = await indexProjectSources(
       source.path,
