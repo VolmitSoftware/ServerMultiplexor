@@ -52,14 +52,12 @@ export async function stopWebFeed(bot, state, { instance, scenario }) {
 
 async function startLoopbackViewer(bot, requestedPort) {
   const require = createRequire(import.meta.url)
-  const compression = require('compression')
   const express = require('express')
   const { Server: SocketServer } = require('socket.io')
   const { WorldView } = require('prismarine-viewer/viewer/lib/worldView')
-  const packageDirectory = path.dirname(require.resolve('prismarine-viewer/package.json'))
+  const { setupRoutes } = require('prismarine-viewer/lib/common')
   const app = express()
-  app.use(compression())
-  app.use('/', express.static(path.join(packageDirectory, 'public')))
+  setupRoutes(app)
 
   const httpServer = createServer(app)
   const io = new SocketServer(httpServer, { path: '/socket.io' })
@@ -112,6 +110,7 @@ async function startLoopbackViewer(bot, requestedPort) {
       })
       worldView.updatePosition(bot.entity.position)
     }
+    updatePosition()
     bot.on('move', updatePosition)
     worldView.listenToBot(bot)
     socket.on('disconnect', () => {

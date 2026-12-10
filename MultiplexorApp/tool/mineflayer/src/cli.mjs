@@ -6,7 +6,7 @@ import { runScenario } from './runner.mjs'
 import { listScenarios } from './scenario_loader.mjs'
 import { parseSwarmConfiguration, parseSwarmOptions } from './swarm_config.mjs'
 import { runSwarm } from './swarm_runner.mjs'
-import { checkVendorStack } from '../scripts/vendor-stack.mjs'
+import { checkVendorStack, checkViewerAssets } from '../scripts/vendor-stack.mjs'
 import { protocolCapability } from './protocol_capability.mjs'
 
 const parsed = parseArguments(process.argv.slice(2))
@@ -176,11 +176,13 @@ async function doctor(json, version) {
 
   try {
     const require = createRequire(import.meta.url)
-    const packageMetadata = require('prismarine-viewer/package.json')
+    const viewer = checkViewerAssets()
     checks.push({
       name: 'prismarine-viewer',
-      status: packageMetadata.version === '1.33.0' ? 'PASS' : 'FAIL',
-      detail: packageMetadata.version,
+      status: 'PASS',
+      detail: viewer.version,
+      source: viewer.source,
+      assetFilesVerified: viewer.assetFilesVerified,
       ...(version === undefined ? {} : {
         assetVersion: require('prismarine-viewer/viewer/lib/version').getVersion(version)
       })

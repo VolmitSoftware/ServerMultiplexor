@@ -23,7 +23,21 @@ test('serves and records a loopback web feed', async () => {
 
     assert.match(state.url, /^http:\/\/127\.0\.0\.1:\d+\/$/)
     assert.equal(state.bindAddress, '127.0.0.1')
-    assert.equal((await fetch(state.url)).status, 200)
+    const page = await fetch(state.url)
+    assert.equal(page.status, 200)
+    assert.match(await page.text(), /src="index\.js"/)
+    for (const [asset, type] of [
+      ['index.js', /javascript/], ['worker.js', /javascript/], ['worldBounds.json', /json/],
+      ['blocksStates/26.4.json', /json/], ['textures/26.4.png', /image\/png/],
+      ['textures/26.4/items_textures.json', /json/], ['textures/26.4/biomeColors.json', /json/],
+      ['textures/26.4/items/sulfur_cube_bucket.png', /image\/png/],
+      ['textures/26.4/entity/sulfur_cube/sulfur_cube_outer.png', /image\/png/]
+    ]) {
+      const response = await fetch(new URL(asset, state.url), { method: 'HEAD', headers: { 'accept-encoding': 'identity' } })
+      assert.equal(response.status, 200, asset)
+      assert.match(response.headers.get('content-type'), type, asset)
+      assert.ok(Number(response.headers.get('content-length')) > 0, asset)
+    }
     assert.deepEqual(notices, [`[INFO] Web feed: ${state.url}`])
     const activeState = JSON.parse(await readFile(state.stateFile, 'utf8'))
     assert.equal(activeState.status, 'active')

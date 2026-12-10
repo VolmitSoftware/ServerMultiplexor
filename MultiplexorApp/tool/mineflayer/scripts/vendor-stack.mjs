@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { patchInventorySource } from './patch-mineflayer-inventory.mjs'
@@ -59,6 +59,38 @@ function verifyCopy(name, spec) {
   }
 }
 
+export function checkViewerAssets(lock = 'node_modules/.package-lock.json') {
+  const name = 'prismarine-viewer'
+  const installed = JSON.parse(readFileSync(path.join(root, lock))).packages[`node_modules/${name}`]
+  if (installed?.resolved !== dependencies[name]) {
+    throw new Error('Installed prismarine-viewer differs from the pinned viewer. Run gameplay setup.')
+  }
+  const directory = path.join(path.dirname(require.resolve(`${name}/package.json`)), 'public')
+  const { getVersion, supportedVersions } = require('prismarine-viewer/viewer/lib/version')
+  if (getVersion('26.4') !== '26.4') throw new Error('The viewer is missing Minecraft 26.4 support.')
+  const sizes = JSON.parse(readFileSync(path.join(directory, '26.4-files.json'), 'utf8'))
+  for (const file of ['index.html', 'index.js', 'worker.js', 'worldBounds.json', 'textures/26.4.png',
+    'blocksStates/26.4.json', 'textures/26.4/items_textures.json', 'textures/26.4/biomeColors.json',
+    'textures/26.4/coverage.json']) {
+    if (!Object.hasOwn(sizes, file)) throw new Error(`Viewer inventory omits public/${file}. Run gameplay setup.`)
+  }
+  for (const [file, size] of Object.entries(sizes)) {
+    if (path.isAbsolute(file) || /[\\:]|(?:^|\/)\.\.(?:\/|$)/.test(file) || !Number.isSafeInteger(size) || size <= 0) {
+      throw new Error(`Invalid viewer asset inventory entry: ${file}. Run gameplay setup.`)
+    }
+    const stat = statSync(path.join(directory, file), { throwIfNoEntry: false })
+    if (!stat?.isFile() || stat.size !== size) throw new Error(`Missing or incomplete viewer asset public/${file}. Run gameplay setup.`)
+  }
+  for (const version of supportedVersions) {
+    for (const file of [`blocksStates/${version}.json`, `textures/${version}.png`]) {
+      if (!statSync(path.join(directory, file), { throwIfNoEntry: false })?.size) {
+        throw new Error(`Missing viewer asset public/${file}. Run gameplay setup.`)
+      }
+    }
+  }
+  return { version: installed.version, source: installed.resolved, assetFilesVerified: Object.keys(sizes).length }
+}
+
 export function checkVendorStack(lock = 'node_modules/.package-lock.json') {
   const installed = JSON.parse(readFileSync(path.join(root, lock)))
   const data = installed.packages['node_modules/minecraft-data']
@@ -91,8 +123,11 @@ export function checkVendorStack(lock = 'node_modules/.package-lock.json') {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     if (process.argv[2] === 'prepare') prepare()
-    else if (process.argv[2] === 'postinstall') checkVendorStack('package-lock.json')
-    else checkVendorStack()
+    else {
+      const lock = process.argv[2] === 'postinstall' ? 'package-lock.json' : undefined
+      checkVendorStack(lock)
+      checkViewerAssets(lock)
+    }
   } catch (error) {
     process.stderr.write(`${error.message}\n`)
     process.exitCode = 1

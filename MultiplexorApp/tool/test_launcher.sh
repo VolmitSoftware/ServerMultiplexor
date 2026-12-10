@@ -175,6 +175,8 @@ fi
 run_launcher gameplay doctor
 assert_equal 'absent' "$([[ -f "$TEMP_ROOT/npm.log" ]] && printf present || printf absent)" 'fresh installed lock skips npm'
 rm "$HARNESS_DIR/node_modules/.package-lock.json"
+run_launcher gameplay setup
+assert_equal absent "$([[ -f "$TEMP_ROOT/npm.log" ]] && printf present || printf absent)" 'gameplay setup delegates its install to the executable'
 run_launcher gameplay doctor
 npm_arguments="$(cat "$TEMP_ROOT/npm.log")"
 assert_equal 'ci --no-audit --no-fund --cache' "${npm_arguments% *}" 'missing installed lock uses npm ci with a temporary cache'

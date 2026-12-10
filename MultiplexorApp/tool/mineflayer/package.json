@@ -13,16 +13,15 @@
     "test": "node --test \"test/**/*_test.mjs\""
   },
   "dependencies": {
-    "compression": "1.8.1",
     "express": "4.22.2",
-    "minecraft-data": "https://codeload.github.com/VolmitSoftware/node-minecraft-data/tar.gz/b6ab2dddf0fcbf14599fc61ff3036fcf64dcc78a",
+    "minecraft-data": "https://codeload.github.com/VolmitSoftware/node-minecraft-data/tar.gz/944290258a5118cf0cf9c384cd1f702ee6b8f160",
     "minecraft-protocol": "file:vendor/minecraft-protocol",
     "mineflayer": "file:vendor/mineflayer",
     "mineflayer-pathfinder": "2.4.5",
     "prismarine-chunk": "file:vendor/prismarine-chunk",
     "prismarine-item": "file:vendor/prismarine-item",
     "prismarine-physics": "file:vendor/prismarine-physics",
-    "prismarine-viewer": "1.33.0",
+    "prismarine-viewer": "https://codeload.github.com/VolmitSoftware/prismarine-viewer/tar.gz/cda74f9a660032eb19e2eec521a5c258ac2f09e3",
     "prismarine-windows": "file:vendor/prismarine-windows",
     "socket.io": "4.8.3",
     "vec3": "0.1.10"

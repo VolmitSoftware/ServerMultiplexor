@@ -106,12 +106,6 @@ jobs:
           set -euo pipefail
           git ls-files -z --recurse-submodules -- MultiplexorApp/tool/mineflayer |
             tar -czf "$RUNNER_TEMP/$ARCHIVE" --null -T -
-          staging="$(mktemp -d)"
-          trap 'rm -rf "$staging"' EXIT
-          tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$staging"
-          cd "$staging/MultiplexorApp/tool/mineflayer"
-          npm ci --no-audit --no-fund
-          node src/cli.mjs doctor --version 26.4 --json
 
       - name: Upload gameplay archive
         if: runner.os == 'Linux'
@@ -484,13 +478,45 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  gameplay-release:
+    name: Verify gameplay from the Linux release archives
+    needs: [version, build, gameplay]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v8
+        with:
+          name: multiplexor-gameplay
+          path: archives
+      - uses: actions/download-artifact@v8
+        with:
+          name: multiplexor-v${{ needs.version.outputs.version }}-linux-x64.tar.gz
+          path: archives
+      - name: Install the extracted harness with the shipped executable
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir workspace
+          cd workspace
+          tar -xzf "../archives/multiplexor-v$BUILD_VERSION-linux-x64.tar.gz"
+          tar -xzf "../archives/multiplexor-v$BUILD_VERSION-gameplay.tar.gz"
+          ./multiplexor gameplay setup
+          ./multiplexor gameplay doctor --version 26.4 --json
+          cd MultiplexorApp/tool/mineflayer
+          node --test test/protocol_capability_test.mjs test/viewer_assets_test.mjs
+
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push'
     needs:
       - version
       - build
-      - gameplay
+      - gameplay-release
     runs-on: ubuntu-latest
     concurrency:
       group: executable-releases-${{ github.repository }}
@@ -525,7 +551,7 @@ jobs:
           )
           downloaded=(*)
           if [[ ${#downloaded[@]} -ne ${#archives[@]} ]]; then
-            echo "Expected exactly ${#archives[@]} executable archives, got ${#downloaded[@]}." >&2
+            echo "Expected exactly ${#archives[@]} release archives, got ${#downloaded[@]}." >&2
             exit 1
           fi
           for archive in "${archives[@]}"; do

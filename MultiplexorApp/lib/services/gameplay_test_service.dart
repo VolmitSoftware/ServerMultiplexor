@@ -51,7 +51,7 @@ class GameplayTestService {
         ? null
         : Directory.systemTemp.createTempSync('multiplexor-npm-cache-');
     try {
-      return await _run(
+      final int installation = await _run(
         'npm',
         <String>[
           'ci',
@@ -64,6 +64,13 @@ class GameplayTestService {
         // src/cli.mjs`) go to a real executable and stay off the shell, where
         // scenario arguments cannot be re-parsed on the way through.
         shell: Platform.isWindows,
+        write: write,
+        error: error,
+      );
+      if (installation != 0) return installation;
+      return await _run(
+        'node',
+        <String>[p.join('scripts', 'vendor-stack.mjs'), 'check'],
         write: write,
         error: error,
       );

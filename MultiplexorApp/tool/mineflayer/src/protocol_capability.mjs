@@ -66,7 +66,13 @@ function inspectCapability(result, data, layers) {
         if (!data.protocol?.[state]?.[direction]) throw new Error('Protocol state or direction is missing')
         const options = { state, version: result.requestedVersion, isServer: false }
         const codec = direction === 'toServer' ? layers.protocol.createSerializer(options) : layers.protocol.createDeserializer(options)
-        codec.destroy()
+        try {
+          if (state === 'play' && direction === 'toServer' && result.requestedVersion === '26.4') {
+            checkSpectatorAction(codec, layers.protocol, options)
+          }
+        } finally {
+          codec.destroy()
+        }
         result.codecs.push({ state, direction, status: 'passed' })
       } catch (error) {
         result.codecs.push({ state, direction, status: 'failed', error: error.message })
@@ -76,4 +82,19 @@ function inspectCapability(result, data, layers) {
   }
   if (result.errors.length === 0) result.status = 'supported'
   return result
+}
+
+// Vanilla 26.4 STREAM_CODEC fixture for spectator_action targeting entity 127.
+function checkSpectatorAction(writer, protocol, options) {
+  const frame = Buffer.from('3f8001', 'hex')
+  const reader = protocol.createDeserializer({ ...options, isServer: true })
+  try {
+    const { data, metadata } = reader.parsePacketBuffer(frame)
+    if (metadata.size !== frame.length || data.name !== 'spectator_action' || data.params.entityId !== 127 ||
+        !writer.createPacketBuffer(data).equals(frame)) {
+      throw new Error('26.4 spectator_action did not round-trip the vanilla nullableVarInt fixture')
+    }
+  } finally {
+    reader.destroy()
+  }
 }

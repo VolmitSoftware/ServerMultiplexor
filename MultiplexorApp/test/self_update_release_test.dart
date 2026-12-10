@@ -205,7 +205,17 @@ void main() {
     });
 
     test('resolves exact platform asset and verifies its download', () async {
-      assets.insert(0, asset('multiplexor-v0.2.10-windows-x64.zip', 7));
+      for (final suffix in <String>[
+        'gameplay.tar.gz',
+        'linux-arm64.tar.gz',
+        'linux-x64.tar.gz',
+        'macos-x64.tar.gz',
+        'windows-x64.zip',
+      ]) {
+        final name = 'multiplexor-v0.2.10-$suffix';
+        assets.insert(0, asset(name, 7));
+        setChecksums('$checksums${sha256.convert(utf8.encode(name))}  $name\n');
+      }
       final SelfUpdateRelease release = (await latest())!;
       expect(release.version.text, '0.2.10');
       expect(release.assetName, _assetName);

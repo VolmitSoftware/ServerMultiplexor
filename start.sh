@@ -164,6 +164,7 @@ ensure_harness() {
     warn 'the Mineflayer harness failed to install; run ./start.sh doctor'
     return 1
   fi
+  node "$HARNESS_DIR/scripts/vendor-stack.mjs" check
 }
 
 # Runtimes big enough that installing them behind the user's back would be a
@@ -175,24 +176,19 @@ report_runtimes() {
     warn 'git is not on PATH; upstream version lookup has no release-branch fallback'
 }
 
-# True when the command being run is a gameplay one. The value after --root
-# or --consumer is skipped so a path or profile that happens to be spelled
-# `gameplay` cannot trigger a large install on its own.
-wants_gameplay() {
-  local skip=0 arg
-  for arg in "$@"; do
-    if [[ "$skip" == '1' ]]; then
-      skip=0
-      continue
-    fi
-    case "$arg" in
+# The setup command installs the harness itself.
+needs_gameplay_bootstrap() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
       --root | --consumer)
-        skip=1
+        shift
         ;;
       gameplay)
-        return 0
+        [[ "${2:-}" != setup ]]
+        return
         ;;
     esac
+    [[ $# -gt 0 ]] && shift
   done
   return 1
 }
@@ -203,7 +199,7 @@ ensure_dependencies() {
   # Every one of these is a check first and an install only on a miss, so the
   # common case costs a handful of PATH lookups.
   ensure_tmux || true
-  if wants_gameplay "$@"; then
+  if needs_gameplay_bootstrap "$@"; then
     ensure_harness || return 1
   fi
   report_runtimes

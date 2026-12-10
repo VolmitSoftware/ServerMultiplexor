@@ -52,6 +52,7 @@ function Install-Harness {
     Push-Location -LiteralPath $harnessDirectory
     try {
         Invoke-SetupCommand $npmCommand.Source $installer
+        Invoke-SetupCommand 'node' @($vendorScript, 'check')
     } finally {
         Pop-Location
         if ($null -ne $cache -and (Test-Path -LiteralPath $cache)) {
@@ -60,17 +61,13 @@ function Install-Harness {
     }
 }
 
-function Test-GameplayCommand {
-    $skip = $false
-    foreach ($argument in $launcherArguments) {
-        if ($skip) {
-            $skip = $false
-            continue
-        }
+function Test-GameplayBootstrapRequired {
+    for ($i = 0; $i -lt $launcherArguments.Count; $i++) {
+        $argument = $launcherArguments[$i]
         if ($argument -eq '--root' -or $argument -eq '--consumer') {
-            $skip = $true
+            $i++
         } elseif ($argument -eq 'gameplay') {
-            return $true
+            return $launcherArguments[$i + 1] -ne 'setup'
         }
     }
     return $false
@@ -189,7 +186,7 @@ try {
         Write-LauncherMessage 'Bootstrap complete'
         exit 0
     }
-    if (!$env:MULTIPLEXOR_NO_BOOTSTRAP -and (Test-GameplayCommand)) {
+    if (!$env:MULTIPLEXOR_NO_BOOTSTRAP -and (Test-GameplayBootstrapRequired)) {
         Install-Harness
     }
     if (Test-BuildRequired) {
