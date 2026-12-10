@@ -88,9 +88,8 @@ final class PterodactylTransferService {
       'another SFTP client can still change Remote files during the operation.';
   static const Duration _startOfflineAcceptanceGrace = Duration(seconds: 10);
   static final Set<String> _heldTransferLocks = <String>{};
-  static final Map<String, Directory> _tempSessions = <String, Directory>{};
-  static final Set<String> _ownTempSessionNames = <String>{};
-  static final List<RandomAccessFile> _tempSessionLocks = <RandomAccessFile>[];
+  static final Map<String, ({Directory folder, RandomAccessFile lock})>
+  _tempSessions = {};
   static const Duration _legacyTempAge = Duration(days: 1);
 
   static Stream<Object?> _processInterrupts() {
@@ -2376,6 +2375,16 @@ final class PterodactylTransferService {
     await directory.delete(recursive: true);
   }
 
+  /// Releases this process's session lock after all transfers using the
+  /// workspace have finished. The next session reclaims any leftover files.
+  static void releaseTempSession(String metadataDirectoryPath) {
+    final String key = p.normalize(p.absolute(metadataDirectoryPath));
+    final session = _tempSessions[key];
+    if (session == null) return;
+    session.lock.closeSync();
+    _tempSessions.remove(key);
+  }
+
   Directory _createPrivateTempDirectory(String prefix) {
     final Directory root = _ensurePrivateDirectory(
       p.join(_metadataDirectoryPath, 'pterodactyl-transfers', 'tmp'),
@@ -2386,12 +2395,14 @@ final class PterodactylTransferService {
   }
 
   /// This process's folder for snapshots and staging under [root]. A session
-  /// keeps its sibling `.lock` locked until the process exits, so a session
-  /// whose lock can be taken was left by a crashed or killed process.
+  /// holds its sibling `.lock` until workspace release or process exit.
   Directory _tempSession(Directory root) {
-    final String key = p.normalize(root.path);
-    final Directory? existing = _tempSessions[key];
-    if (existing != null && existing.existsSync()) return existing;
+    final String key = p.normalize(p.absolute(_metadataDirectoryPath));
+    final existing = _tempSessions[key];
+    if (existing != null) {
+      if (existing.folder.existsSync()) return existing.folder;
+      releaseTempSession(_metadataDirectoryPath);
+    }
     _removeAbandonedTempSessions(root);
     final Random random = Random.secure();
     final String suffix = List<String>.generate(
@@ -2402,22 +2413,30 @@ final class PterodactylTransferService {
     final RandomAccessFile lock = File(
       p.join(root.path, '$name.lock'),
     ).openSync(mode: FileMode.write);
-    lock.lockSync(FileLock.exclusive);
-    _tempSessionLocks.add(lock);
-    _ownTempSessionNames.add(name);
-    final Directory session = Directory(p.join(root.path, name))..createSync();
-    _tempSessions[key] = session;
-    return session;
+    try {
+      lock.lockSync(FileLock.exclusive);
+      final Directory session = Directory(p.join(root.path, name))
+        ..createSync();
+      _tempSessions[key] = (folder: session, lock: lock);
+      return session;
+    } catch (_) {
+      lock.closeSync();
+      rethrow;
+    }
   }
 
   void _removeAbandonedTempSessions(Directory root) {
+    final Set<String> owned = {
+      for (final session in _tempSessions.values)
+        p.basename(session.folder.path),
+    };
     for (final FileSystemEntity entity in root.listSync(followLinks: false)) {
       final String name = p.basename(entity.path);
       if (entity is File &&
           name.startsWith('session-') &&
           name.endsWith('.lock')) {
         final String session = name.substring(0, name.length - 5);
-        if (_ownTempSessionNames.contains(session)) continue;
+        if (owned.contains(session)) continue;
         final RandomAccessFile handle;
         try {
           handle = entity.openSync(mode: FileMode.append);

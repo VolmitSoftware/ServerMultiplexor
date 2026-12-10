@@ -14,6 +14,9 @@ void main() {
     local = _Local(p.join(root.path, 'instances'));
   });
   tearDown(() {
+    PterodactylTransferService.releaseTempSession(
+      p.join(root.path, '.multiplexor'),
+    );
     root.deleteSync(recursive: true);
   });
   PterodactylTransferService service(
@@ -32,6 +35,27 @@ void main() {
     serverIdentifier: 'server',
     localInstanceName: 'copy',
   );
+
+  test('a reopened workspace reclaims its released temp session', () async {
+    final PterodactylTransferService transfers = service(
+      (Directory directory) async => directory.delete(recursive: true),
+    );
+    await preview(transfers);
+    final String metadata = p.join(root.path, '.multiplexor');
+    final Directory tmp = Directory(
+      p.join(metadata, 'pterodactyl-transfers', 'tmp'),
+    );
+    final Directory previous = tmp.listSync().whereType<Directory>().single;
+    final File lock = File('${previous.path}.lock');
+    expect(lock.existsSync(), isTrue);
+
+    PterodactylTransferService.releaseTempSession(metadata);
+    await preview(transfers);
+
+    expect(previous.existsSync(), isFalse);
+    expect(lock.existsSync(), isFalse);
+    expect(tmp.listSync().whereType<Directory>(), hasLength(1));
+  });
 
   test(
     'snapshot cleanup retries transient ENOTEMPTY after backend closes',

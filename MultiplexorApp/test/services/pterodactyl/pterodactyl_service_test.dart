@@ -566,10 +566,16 @@ void main() {
           server: 'server01',
           jars: <File>[
             pluginJar('Good.jar', 'Good'),
-            pluginJar('Bad"Name.jar', 'Bad'),
+            pluginJar('Bad\x7fName.jar', 'Bad'),
           ],
         ),
-        throwsArgumentError,
+        throwsA(
+          isA<ArgumentError>().having(
+            (ArgumentError error) => error.invalidValue,
+            'rejected file name',
+            'Bad\x7fName.jar',
+          ),
+        ),
       );
       expect(transport.requests, isEmpty);
     });

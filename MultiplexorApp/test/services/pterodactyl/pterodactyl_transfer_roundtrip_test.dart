@@ -51,7 +51,12 @@ void main() {
     );
   });
 
-  tearDown(() => root.deleteSync(recursive: true));
+  tearDown(() {
+    PterodactylTransferService.releaseTempSession(
+      p.join(root.path, 'metadata'),
+    );
+    root.deleteSync(recursive: true);
+  });
 
   test('pull then push sends no files and does not stop Remote', () async {
     expect(

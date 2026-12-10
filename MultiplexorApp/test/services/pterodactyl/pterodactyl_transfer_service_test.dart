@@ -586,6 +586,9 @@ void main() {
     });
 
     tearDown(() {
+      PterodactylTransferService.releaseTempSession(
+        p.join(temporary.path, '.multiplexor'),
+      );
       temporary.deleteSync(recursive: true);
     });
 
