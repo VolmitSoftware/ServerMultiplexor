@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "express": "4.22.2",
-    "minecraft-data": "https://codeload.github.com/VolmitSoftware/node-minecraft-data/tar.gz/944290258a5118cf0cf9c384cd1f702ee6b8f160",
+    "minecraft-data": "https://codeload.github.com/VolmitSoftware/node-minecraft-data/tar.gz/e8c58c85d54b281bf0d93a18a27b38bf659a9d5f",
     "minecraft-protocol": "file:vendor/minecraft-protocol",
     "mineflayer": "file:vendor/mineflayer",
     "mineflayer-pathfinder": "2.4.5",
