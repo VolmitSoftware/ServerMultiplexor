@@ -16,6 +16,25 @@ final List<int> _jar = base64Decode(
 const String _downloadUrl = 'https://cdn.modrinth.com/data/example.jar';
 
 void main() {
+  test('Paper ProtocolLib builds match each Minecraft API version', () async {
+    final root = Directory.systemTemp.createTempSync('multiplexor-catalog-');
+    final resolver = AddonResolver(root.path);
+    try {
+      final addon = AddonCatalog.load(root.path).entries['protocollib']!;
+      for (final entry in {'26.2': 762, '26.3': 776, '26.4': 779}.entries) {
+        final result = await resolver.resolve(addon, 'paper', entry.key);
+        expect(
+          result.location,
+          endsWith('/${entry.value}/artifact/build/libs/ProtocolLib.jar'),
+        );
+        expect(result.hash, matches(RegExp(r'^[a-f0-9]{64}$')));
+      }
+    } finally {
+      resolver.close();
+      root.deleteSync(recursive: true);
+    }
+  });
+
   group('addon providers', () {
     late Directory root;
     late _HttpFixture fixture;
@@ -71,7 +90,7 @@ void main() {
       });
     }
 
-    for (final String minecraft in <String>['26.2', '26.3']) {
+    for (final String minecraft in <String>['26.2', '26.3', '26.4']) {
       test(
         'EssentialsX falls back to an immutable official CI artifact on $minecraft',
         () async {
@@ -142,22 +161,19 @@ void main() {
       );
     }
 
-    test(
-      'ProtocolLib rejects 26.3 without verified upstream support',
-      () async {
-        await resolveWith((AddonResolver resolver) async {
-          await expectLater(
-            resolver.resolve(
-              AddonCatalog.load(root.path).entries['protocollib']!,
-              'paper',
-              '26.3',
-            ),
-            throwsStateError,
-          );
-        });
-        expect(fixture.requests, isEmpty);
-      },
-    );
+    test('ProtocolLib has no Spigot 26.4 artifact', () async {
+      await resolveWith((AddonResolver resolver) async {
+        await expectLater(
+          resolver.resolve(
+            AddonCatalog.load(root.path).entries['protocollib']!,
+            'spigot',
+            '26.4',
+          ),
+          throwsStateError,
+        );
+      });
+      expect(fixture.requests, isEmpty);
+    });
 
     test('selects the BlueMap Paper artifact for Leaf 26.2', () async {
       const String blueMapUrl =
@@ -487,12 +503,6 @@ void main() {
             server: 'paper',
             tag: 'dev-build',
             asset: 'ProtocolLib-Spigot.jar',
-          ),
-          (
-            minecraft: '26.2',
-            server: 'paper',
-            tag: 'dev-build',
-            asset: 'ProtocolLib.jar',
           ),
           (
             minecraft: '26.2',

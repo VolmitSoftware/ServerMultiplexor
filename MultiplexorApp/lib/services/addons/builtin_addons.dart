@@ -27,7 +27,7 @@ const List<Map<String, Object?>> builtinAddons = <Map<String, Object?>>[
         'type': 'jenkins',
         'url': 'https://ci.ender.zone/job/EssentialsX/',
         'artifactPattern': r'^EssentialsX-[^/]+\.jar$',
-        'minecraftVersions': <String>['26.2', '26.3'],
+        'minecraftVersions': <String>['26.2', '26.3', '26.4'],
         'label': 'development',
       },
     ],
@@ -182,13 +182,37 @@ const List<Map<String, Object?>> builtinAddons = <Map<String, Object?>>[
         ],
       },
       <String, Object?>{
-        'type': 'github',
-        'repo': 'dmulloy2/ProtocolLib',
-        'tag': 'dev-build',
-        'asset': 'ProtocolLib.jar',
+        'type': 'url',
+        'url':
+            'https://ci.dmulloy2.net/job/ProtocolLib/762/artifact/build/libs/ProtocolLib.jar',
+        'sha256':
+            'b9c817430d86688241c316bab8045ec94d234d586e1702968973018ec7793238',
+        'version': '#762 (development)',
         'label': 'development',
         'serverTypes': <String>['paper', 'purpur', 'canvas', 'leaf', 'folia'],
         'minecraftVersions': <String>['26.2'],
+      },
+      <String, Object?>{
+        'type': 'url',
+        'url':
+            'https://ci.dmulloy2.net/job/ProtocolLib/776/artifact/build/libs/ProtocolLib.jar',
+        'sha256':
+            'ffbd666c3939622001bad1d47e044ad656ec71bccc1b1ccb043c61cd690c8a75',
+        'version': '#776 (development)',
+        'label': 'development',
+        'serverTypes': <String>['paper', 'purpur', 'canvas', 'leaf', 'folia'],
+        'minecraftVersions': <String>['26.3'],
+      },
+      <String, Object?>{
+        'type': 'url',
+        'url':
+            'https://ci.dmulloy2.net/job/ProtocolLib/779/artifact/build/libs/ProtocolLib.jar',
+        'sha256':
+            'aa35fdddb288c0d76838605e5af8d5f86fd90af85c4835212158ef0c0ce8ce5c',
+        'version': '#779 (development)',
+        'label': 'development',
+        'serverTypes': <String>['paper', 'purpur', 'canvas', 'leaf', 'folia'],
+        'minecraftVersions': <String>['26.4'],
       },
       <String, Object?>{
         'type': 'github',
@@ -197,7 +221,7 @@ const List<Map<String, Object?>> builtinAddons = <Map<String, Object?>>[
         'asset': 'ProtocolLib-Spigot.jar',
         'label': 'development',
         'serverTypes': <String>['spigot'],
-        'minecraftVersions': <String>['26.2'],
+        'minecraftVersions': <String>['26.2', '26.3'],
       },
     ],
   },

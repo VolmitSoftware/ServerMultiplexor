@@ -3660,70 +3660,21 @@ class NativeCommandService {
     String mc,
     _NativeIoBuffer io,
   ) async {
-    final payload = await _httpGetJsonObject(
-      'https://api.leafmc.one/v2/projects/leaf/versions/$mc/builds',
+    final release = await _httpGetJsonObject(
+      '$_leafReleases/tags/ver-${Uri.encodeComponent(mc)}',
     );
-    final builds = payload['builds'];
-    if (builds is! List || builds.isEmpty) {
-      throw _NativeCommandException('No Leaf builds available for mc=$mc', 1);
+    final asset = _leafJar(release, mc);
+    if (asset == null) {
+      throw _NativeCommandException('No downloadable Leaf jar for mc=$mc', 1);
     }
-
-    // Prefer the highest stable ("default" channel) build, falling back to the
-    // highest build of any channel when a version only has experimental builds.
-    // Leaf's v2 API exposes the jar name under downloads.primary.name (Paper
-    // uses downloads.application), so the URL is assembled explicitly.
-    var bestStableBuild = -1;
-    String? stableJarName;
-    var bestAnyBuild = -1;
-    String? anyJarName;
-    for (final raw in builds) {
-      if (raw is! Map) {
-        continue;
-      }
-      final build = raw['build'];
-      final downloads = raw['downloads'];
-      if (build is! num || downloads is! Map) {
-        continue;
-      }
-      final primary = downloads['primary'];
-      if (primary is! Map) {
-        continue;
-      }
-      final jarName = primary['name'];
-      if (jarName is! String || jarName.trim().isEmpty) {
-        continue;
-      }
-      final buildNumber = build.toInt();
-      if (buildNumber > bestAnyBuild) {
-        bestAnyBuild = buildNumber;
-        anyJarName = jarName.trim();
-      }
-      final isStable =
-          raw['channel']?.toString().trim().toLowerCase() == 'default';
-      if (isStable && buildNumber > bestStableBuild) {
-        bestStableBuild = buildNumber;
-        stableJarName = jarName.trim();
-      }
-    }
-
-    final bestBuild = bestStableBuild > 0 ? bestStableBuild : bestAnyBuild;
-    final jarName = bestStableBuild > 0 ? stableJarName : anyJarName;
-    if (bestBuild <= 0 || jarName == null) {
-      throw _NativeCommandException(
-        'No downloadable Leaf build found for mc=$mc',
-        1,
-      );
-    }
-
-    final downloadUrl =
-        'https://api.leafmc.one/v2/projects/leaf/versions/$mc/builds/$bestBuild/downloads/$jarName';
-    final output = p.join(
-      _buildDir(profile, 'leaf'),
-      'leaf-$mc-$bestBuild.jar',
+    final output = p.join(_buildDir(profile, 'leaf'), asset['name'] as String);
+    await _downloadToFile(
+      asset['browser_download_url'] as String,
+      output,
+      io: io,
     );
-    await _downloadToFile(downloadUrl, output, io: io);
     _registerBuiltJar(profile, 'leaf', output);
-    io.write('[OK] Cached leaf build $bestBuild for mc=$mc');
+    io.write('[OK] Cached ${asset['name']} for mc=$mc');
     io.write('[INFO] Jar: $output');
     return output;
   }
@@ -3865,35 +3816,16 @@ class NativeCommandService {
     String mc,
     _NativeIoBuffer io,
   ) async {
-    final Map<String, dynamic> payload = await _httpGetJsonObject(
-      'https://mohistmc.com/api/v2/projects/mohist/$mc/builds',
-    );
-    final Object? buildsValue = payload['builds'];
-    final List<dynamic> builds = buildsValue is List<dynamic>
-        ? buildsValue
-        : const <dynamic>[];
-    int latestBuild = -1;
-    String? expectedSha256;
-    for (final dynamic raw in builds) {
-      if (raw is! Map) {
-        continue;
-      }
-      // Mohist's newer GitHub-backed records currently return empty download
-      // bodies. Numeric Jenkins records are mirrored in builds-raw and remain
-      // directly downloadable, so select the newest of those.
-      final int? build = int.tryParse(raw['number']?.toString() ?? '');
-      if (build == null || build <= latestBuild) {
-        continue;
-      }
-      latestBuild = build;
-      final String checksum = raw['fileSha256']?.toString().trim() ?? '';
-      expectedSha256 = RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(checksum)
-          ? checksum.toLowerCase()
-          : null;
-    }
-    if (latestBuild <= 0) {
+    final base = '$_mohistProject/${Uri.encodeComponent(mc)}/builds';
+    final latest = await _httpGetJsonObject('$base/latest');
+    final latestBuild = latest['id'];
+    final expectedSha256 = latest['file_sha256'];
+    if (latestBuild is! int ||
+        latestBuild <= 0 ||
+        expectedSha256 is! String ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(expectedSha256)) {
       throw _NativeCommandException(
-        'No downloadable Mohist build found for mc=$mc',
+        'Invalid Mohist build metadata for mc=$mc',
         1,
       );
     }
@@ -3902,11 +3834,7 @@ class NativeCommandService {
       _buildDir(profile, 'mohist'),
       'mohist-$mc-$latestBuild.jar',
     );
-    await _downloadToFile(
-      'https://mohistmc.com/builds-raw/Mohist-$mc/Mohist-$mc-$latestBuild.jar',
-      output,
-      io: io,
-    );
+    await _downloadToFile('$base/$latestBuild/download', output, io: io);
     if (File(output).lengthSync() == 0) {
       File(output).deleteSyncSafe();
       throw _NativeCommandException(
@@ -3914,15 +3842,12 @@ class NativeCommandService {
         1,
       );
     }
-    if (expectedSha256 != null) {
-      final String actualSha256 = _sha256File(File(output));
-      if (actualSha256 != expectedSha256) {
-        File(output).deleteSyncSafe();
-        throw _NativeCommandException(
-          'Mohist build $latestBuild failed SHA-256 verification',
-          1,
-        );
-      }
+    if (_sha256File(File(output)) != expectedSha256) {
+      File(output).deleteSyncSafe();
+      throw _NativeCommandException(
+        'Mohist build $latestBuild failed SHA-256 verification',
+        1,
+      );
     }
     _registerBuiltJar(profile, 'mohist', output);
     io.write('[OK] Cached Mohist build $latestBuild for mc=$mc');
@@ -4959,15 +4884,45 @@ class NativeCommandService {
     return _stableSortedMcVersions(versionsRaw);
   }
 
-  Future<List<String>> _resolveLeafMcVersions() async {
-    final payload = await _httpGetJsonObject(
-      'https://api.leafmc.one/v2/projects/leaf',
-    );
-    final versionsRaw = payload['versions'];
-    if (versionsRaw is! List) {
-      return const <String>[];
+  static const _leafReleases =
+      'https://api.github.com/repos/Winds-Studio/Leaf/releases';
+
+  Map? _leafJar(Map release, String mc) {
+    if (!_isStableMcVersion(mc) ||
+        release['tag_name'] != 'ver-$mc' ||
+        release['draft'] == true ||
+        release['assets'] is! List) {
+      return null;
     }
-    return _stableSortedMcVersions(versionsRaw);
+    final jar = RegExp(
+      '^leaf-${RegExp.escape(mc)}(?:-[0-9]+|-mojmap)?\\.jar\$',
+    );
+    return (release['assets'] as List)
+        .whereType<Map>()
+        .where(
+          (asset) =>
+              asset['name'] is String &&
+              jar.hasMatch(asset['name'] as String) &&
+              asset['browser_download_url'] is String,
+        )
+        .firstOrNull;
+  }
+
+  Future<List<String>> _resolveLeafMcVersions() async {
+    final versions = <String>[];
+    for (var page = 1; ; page++) {
+      final releases = await _httpGetJsonList(
+        '$_leafReleases?per_page=100&page=$page',
+      );
+      for (final release in releases.whereType<Map>()) {
+        final tag = release['tag_name'];
+        if (tag is! String || !tag.startsWith('ver-')) continue;
+        final mc = tag.substring(4);
+        if (_leafJar(release, mc) != null) versions.add(mc);
+      }
+      if (releases.length < 100) break;
+    }
+    return _stableSortedMcVersions(versions);
   }
 
   Future<String?> _resolveLatestLeafMcVersion() async {
@@ -5083,37 +5038,26 @@ class NativeCommandService {
     return versions.isEmpty ? null : versions.last;
   }
 
+  static const _mohistProject = 'https://api.mohistmc.com/project/mohist';
+
   Future<List<String>> _resolveMohistMcVersions() async {
-    final Map<String, dynamic> payload = await _httpGetJsonObject(
-      'https://mohistmc.com/api/v2/projects/mohist',
-    );
-    final Object? versionsValue = payload['versions'];
-    if (versionsValue is! List) {
-      return const <String>[];
-    }
-    final List<String> advertised = _stableSortedMcVersions(versionsValue);
-    final List<String> downloadable = <String>[];
-    for (final String version in advertised) {
+    final advertised = await _httpGetJsonList('$_mohistProject/versions');
+    final downloadable = <String>[];
+    for (final version in _stableSortedMcVersions(
+      advertised.whereType<Map>().map((entry) => entry['name']),
+    )) {
       try {
-        final Map<String, dynamic> buildsPayload = await _httpGetJsonObject(
-          'https://mohistmc.com/api/v2/projects/mohist/$version/builds',
+        final builds = await _httpGetJsonList(
+          '$_mohistProject/$version/builds',
         );
-        final Object? buildsValue = buildsPayload['builds'];
-        if (buildsValue is! List) {
-          continue;
-        }
-        final bool hasDownloadableBuild = buildsValue.whereType<Map>().any(
-          (Map<dynamic, dynamic> raw) =>
-              int.tryParse(raw['number']?.toString() ?? '') != null,
-        );
-        if (hasDownloadableBuild) {
+        if (builds.whereType<Map>().any((build) => build['id'] is int)) {
           downloadable.add(version);
         }
-      } catch (_) {
+      } on _NativeCommandException {
         continue;
       }
     }
-    return _stableSortedMcVersions(downloadable);
+    return downloadable;
   }
 
   Future<String?> _resolveLatestNeoForgeMcVersion() async {
