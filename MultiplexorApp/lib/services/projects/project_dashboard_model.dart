@@ -1,4 +1,7 @@
+import 'package:path/path.dart' as p;
+
 import '../../utils/duration_format.dart';
+import 'project_source.dart';
 
 List<Map<String, Object?>> projectMaps(Object? value) => value is List
     ? value.whereType<Map<String, Object?>>().toList(growable: false)
@@ -51,6 +54,49 @@ String projectAge(DateTime then, DateTime now) {
   if (age.inHours < 1) return '${age.inMinutes}m ago';
   if (age.inDays < 1) return '${age.inHours}h ago';
   return '${age.inDays}d ago';
+}
+
+/// The source a job, run or kept jar was built from, such as
+/// `branch dev 4f2c1a9e0` or `worktree feature-x 4f2c1a9e0`; empty for the
+/// working tree.
+String projectSourceText(Object? json) {
+  if (json is! Map<String, Object?>) return '';
+  ProjectSource source;
+  try {
+    source = ProjectSource.fromJson(json);
+  } on FormatException {
+    return '';
+  }
+  if (source.isWorkingTree) {
+    return source.warning == null ? '' : 'working tree (fallback)';
+  }
+  return <String>[
+    source.kind == projectSourceWorktree
+        ? 'worktree ${p.basename(source.path!)}'
+        : 'branch ${source.name}',
+    ?source.shortCommit,
+  ].map(projectText).join(' ');
+}
+
+/// The projects of [run] built from somewhere other than their working
+/// tree, such as `Adapt branch dev 4f2c1a9e0`.
+String projectRunSources(Map<String, Object?> run) {
+  Map<String, String> names = <String, String>{
+    for (Map<String, Object?> project in projectMaps(run['projects']))
+      projectText(project['id']): projectText(project['name'] ?? project['id']),
+  };
+  Object? recorded = run['sources'];
+  Map<String, Object?> sources = recorded is Map<String, Object?>
+      ? recorded
+      : <String, Object?>{
+          for (Map<String, Object?> job in projectMaps(run['jobs']))
+            projectText(job['project']): job['source'],
+        };
+  return <String>[
+    for (MapEntry<String, Object?> entry in sources.entries)
+      if (projectSourceText(entry.value) case String text when text.isNotEmpty)
+        '${names[entry.key] ?? projectText(entry.key)} $text',
+  ].join(', ');
 }
 
 /// What a job did, in the dashboard's words. A good build reads `built` when
@@ -315,6 +361,9 @@ class ProjectDashboardRow {
   ProjectDelivery get delivery => ProjectDelivery.of(job);
   String get warning => delivery.failure;
   String get logPath => projectText(job['logPath']);
+
+  /// Where [job] was built from; see [projectSourceText].
+  String get source => projectSourceText(job['source']);
   bool get active => const <String>{
     'queued',
     'preparing',
@@ -324,14 +373,18 @@ class ProjectDashboardRow {
 
   /// The one fact that explains [displayStatus]: the Gradle task of a running
   /// job, what a queued one waits behind, why a failed one failed, or where
-  /// a finished one's jars went.
-  String get detail => switch (displayStatus) {
-    'queued' => waiting,
-    'preparing' || 'running' || 'delivering' => task,
-    'built' || 'reused' || 'undelivered' => delivery.text,
-    'not built' => '',
-    _ => projectText((job['error']?.toString() ?? '').split('\n').first),
-  };
+  /// a finished one's jars went; then the source it was built from when that
+  /// is not the working tree.
+  String get detail => <String>[
+    switch (displayStatus) {
+      'queued' => waiting,
+      'preparing' || 'running' || 'delivering' => task,
+      'built' || 'reused' || 'undelivered' => delivery.text,
+      'not built' => '',
+      _ => projectText((job['error']?.toString() ?? '').split('\n').first),
+    },
+    source,
+  ].where((String part) => part.isNotEmpty).join(' / ');
 
   String elapsed(DateTime now) {
     DateTime? started = DateTime.tryParse(projectText(job['startedAt']));

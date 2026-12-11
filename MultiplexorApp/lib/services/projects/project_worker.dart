@@ -13,6 +13,7 @@ import 'project_model.dart';
 import 'project_process.dart';
 import 'project_remote.dart';
 import 'project_schedule.dart';
+import 'project_source.dart';
 import 'project_store.dart';
 import 'project_workspace.dart';
 
@@ -27,7 +28,8 @@ class ProjectWorker {
   final Map<String, ProjectSourceTree> _trees = <String, ProjectSourceTree>{};
   final Map<String, ProjectSourceTree> _inputTrees =
       <String, ProjectSourceTree>{};
-  final Map<String, String?> _heads = <String, String?>{};
+  final Map<String, ProjectSourceOrigin> _origins =
+      <String, ProjectSourceOrigin>{};
   final Map<String, String> _inputHashes = <String, String>{};
   final Map<String, String> _sourceHashes = <String, String>{};
   final Map<String, String> _toolchain = <String, String>{};
@@ -236,8 +238,14 @@ class ProjectWorker {
       store,
       capBytes: limits.cacheGiB << 30,
       floorBytes: projectFreeSpaceFloorGiB << 30,
-      inUse: <String>{for (String key in plan.keys) key.replaceFirst(':', '/')},
+      inUse: <String>{
+        for (String key in plan.keys)
+          '${_folder(plan.projectFor(key).id)}/${plan.targetFor(key).id}',
+      },
     );
+    pruneProjectCheckouts(store, <String>{
+      for (String id in _origins.keys) _folder(id),
+    });
     if (evicted.isEmpty) return;
     _workerLog(
       'Evicted least recently built workspaces: ${evicted.join(', ')}',
@@ -266,14 +274,19 @@ class ProjectWorker {
         for (String sourceId in pending) {
           if (cancelled) return;
           BuildProject source = projects[sourceId]!;
+          ProjectSourceOrigin origin = await prepareProjectSource(
+            store,
+            source,
+            source.source ?? ProjectSourceState(store).selection(source.id),
+          );
+          _origins[sourceId] = origin;
           ProjectSourceTree tree = await indexProjectSources(
-            source.directory,
-            boundary: source.sourceRoot,
-            cache: store.sourceIndex(source.directory),
+            origin.directory,
+            boundary: origin.boundary,
+            cache: store.sourceIndex(origin.directory),
           );
           _trees[sourceId] = tree;
           _sourceHashes[sourceId] = tree.hash;
-          _heads[sourceId] = await projectGitHead(source.directory);
           if (source.definitionHash.isNotEmpty &&
               source.definitionHash != tree.definitionHash) {
             stale.add(sourceId);
@@ -282,10 +295,10 @@ class ProjectWorker {
         for (String sourceId in stale) {
           if (cancelled) return;
           try {
-            BuildProject declared = await _declare(
+            BuildProject declared = (await _declare(
               projects[sourceId]!,
               projects,
-            );
+            )).withSource(projects[sourceId]!.source);
             previousHashes[sourceId] = projects[sourceId]!.definitionHash;
             projects[sourceId] = declared;
           } catch (error, trace) {
@@ -307,10 +320,31 @@ class ProjectWorker {
       run['projects'] = <Object?>[
         for (BuildProject project in projects.values) project.toJson(),
       ];
-      await _registerDeclarations(previousHashes, <BuildProject>[
-        for (String id in previousHashes.keys) projects[id]!,
-      ]);
+      // Declarations read from a branch or worktree stay out of the catalog,
+      // which describes the working tree.
+      Map<String, String> catalogHashes = <String, String>{
+        for (MapEntry<String, String> entry in previousHashes.entries)
+          if (_origins[entry.key]!.source.isWorkingTree) entry.key: entry.value,
+      };
+      if (catalogHashes.isNotEmpty) {
+        await _registerDeclarations(catalogHashes, <BuildProject>[
+          for (String id in catalogHashes.keys) projects[id]!,
+        ]);
+      }
+      for (String id in previousHashes.keys) {
+        if (catalogHashes.containsKey(id)) continue;
+        await _retryLocked(
+          'Source declaration of $id',
+          () => ProjectSourceState(
+            store,
+          ).saveDeclaration(_origins[id]!.source.key, projects[id]!),
+        );
+      }
     }
+    run['sources'] = <String, Object?>{
+      for (MapEntry<String, ProjectSourceOrigin> entry in _origins.entries)
+        entry.key: entry.value.source.toJson(),
+    };
     run['targets'] = plan.keys;
     for (String key in plan.keys) {
       if (jobs.any((Map<String, Object?> job) => job['key'] == key)) continue;
@@ -321,6 +355,10 @@ class ProjectWorker {
         'status': 'queued',
         'artifacts': <Object?>[],
       });
+    }
+    for (Map<String, Object?> job in jobs) {
+      ProjectSourceOrigin? origin = _origins[job['project']];
+      if (origin != null) job['source'] = origin.source.toJson();
     }
     Map<String, ProjectSourceInput> inputs = <String, ProjectSourceInput>{
       for (String key in plan.keys)
@@ -358,6 +396,7 @@ class ProjectWorker {
         store,
         project.id,
         plan.targetFor(key).id,
+        source: _sourceKey(project.id),
       );
       Map<String, Map<String, String>> installed = workspace.installedTrees();
       void need(Set<String> wanted, ProjectSourceTree tree, String path) {
@@ -494,10 +533,20 @@ class ProjectWorker {
   Future<void> _registerDeclarations(
     Map<String, String> previousHashes,
     List<BuildProject> declared,
+  ) => _retryLocked(
+    'Catalog declarations',
+    () => store.registerDeclarations(previousHashes, declared),
+  );
+
+  /// Runs [action], which takes the operation lock, retrying while another
+  /// project command holds it. A lasting failure is only logged.
+  Future<void> _retryLocked(
+    String label,
+    Future<void> Function() action,
   ) async {
     for (int attempt = 1; ; attempt++) {
       try {
-        await store.registerDeclarations(previousHashes, declared);
+        await action();
         return;
       } on FileSystemException catch (error, trace) {
         if (attempt < 40) {
@@ -505,13 +554,20 @@ class ProjectWorker {
           continue;
         }
         File(p.join(work.path, 'worker.log')).writeAsStringSync(
-          'Catalog declarations were not updated: $error\n$trace\n',
+          '$label were not updated: $error\n$trace\n',
           mode: FileMode.append,
         );
         return;
       }
     }
   }
+
+  /// The resolved source key of a captured project; empty for the working
+  /// tree.
+  String _sourceKey(String project) => _origins[project]?.source.key ?? '';
+
+  String _folder(String project) =>
+      projectSourceFolder(project, _sourceKey(project));
 
   Future<void> _inspectTools() async {
     for (String tool in <String>['java', 'rustc', 'cargo']) {
@@ -664,14 +720,11 @@ class ProjectWorker {
     Duration duration,
     Duration priority,
   ) {
-    BuildProject project = plan.projectFor(key);
     ProjectTarget target = plan.targetFor(key);
     return ProjectScheduleEntry(
       key: key,
-      project: project.id,
       memoryMiB: target.memoryMiB,
       workers: min(target.workers, run['workers'] as int),
-      exclusive: project.sandbox != 'per-target' || !project.parallelTargets,
       duration: duration,
       priority: priority,
     );
@@ -741,6 +794,7 @@ class ProjectWorker {
         store,
         project.id,
         target.id,
+        source: _sourceKey(project.id),
       );
       job['currentTask'] = 'Syncing sources';
       await workspace.sync(<String, ProjectSourceTree>{
@@ -751,12 +805,13 @@ class ProjectWorker {
       });
       log.parent.createSync(recursive: true);
       for (String sourceId in sources) {
-        BuildProject source = plan.projects[sourceId]!;
-        String? head = _heads[sourceId];
-        if (head == null) continue;
+        ProjectSourceOrigin origin = _origins[sourceId]!;
+        String? head = origin.gitHead;
+        String? repository = origin.gitDirectory;
+        if (head == null || repository == null) continue;
         String? note = await workspace.attachGit(
-          source.directory,
-          source.relativePath,
+          repository,
+          plan.projects[sourceId]!.relativePath,
           head,
         );
         if (note != null) {
@@ -870,6 +925,8 @@ class ProjectWorker {
         runId: id,
         fingerprint: fingerprint,
         artifacts: built,
+        source:
+            _origins[project.id]?.source ?? const ProjectSource.workingTree(),
       );
       job['status'] = 'succeeded';
     } catch (error, trace) {
@@ -971,9 +1028,16 @@ class ProjectWorker {
   ) async {
     String project = job['project'] as String;
     String target = job['target'] as String;
-    Map<String, Object?>? record = store.retainedRecord(project, target);
+    String source = _sourceKey(project);
+    Map<String, Object?>? record = store.retainedRecord(
+      project,
+      target,
+      source: source,
+    );
     if (record == null || record['fingerprint'] != fingerprint) return false;
-    String retained = store.artifactDirectory(project, target).path;
+    String retained = store
+        .artifactDirectory(project, target, source: source)
+        .path;
     List<Map<String, Object?>> artifacts =
         (record['artifacts'] as List<Object?>).map(projectObject).toList();
     for (Map<String, Object?> artifact in artifacts) {

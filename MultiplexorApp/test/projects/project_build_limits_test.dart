@@ -637,8 +637,6 @@ Map<String, Object?> _project(
   'schema': 1,
   'id': id,
   'name': id,
-  'sandbox': 'per-target',
-  'parallelTargets': true,
   'sourceDependencies': <String>[],
   'sourceRoot': root,
   'relativePath': id,

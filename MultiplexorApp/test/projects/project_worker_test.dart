@@ -63,7 +63,6 @@ void main() {
     List<Map<String, Object?>> targets, {
     List<String> sources = const <String>[],
     List<String> inputs = const <String>[],
-    bool parallel = true,
   }) {
     Directory directory = Directory(p.join(fixture.path, 'sources', id))
       ..createSync(recursive: true);
@@ -85,8 +84,6 @@ printf '> Task :assemble\\n'
       'schema': 1,
       'id': id,
       'name': id,
-      'sandbox': 'per-target',
-      'parallelTargets': parallel,
       'sourceDependencies': sources,
       'sourceInputs': inputs,
       'sourceRoot': p.join(fixture.path, 'sources'),
@@ -327,16 +324,20 @@ printf '> Task :assemble\\n'
     skip: Platform.isWindows,
   );
 
-  test('project policy serializes siblings even with spare capacity', () async {
+  test('old queued project settings cannot serialize independent targets', () async {
     BuildProject app = project('app', <Map<String, Object?>>[
       target('one'),
       target('two'),
-    ], parallel: false);
+    ]);
     Map<String, Object?> state = run(
-      'serial',
+      'legacy-settings',
       <BuildProject>[app],
       <String>['app:one', 'app:two'],
     );
+    (state['projects'] as List<Map<String, Object?>>).single.addAll({
+      'sandbox': 'project',
+      'parallelTargets': false,
+    });
     expect(await ProjectWorker(store, state).execute(), 0);
     List<Map<String, Object?>> jobs = (state['jobs'] as List<Object?>)
         .map(projectObject)
@@ -345,7 +346,7 @@ printf '> Task :assemble\\n'
       DateTime.parse(
         jobs[1]['startedAt'] as String,
       ).isBefore(DateTime.parse(jobs[0]['finishedAt'] as String)),
-      isFalse,
+      isTrue,
     );
   }, skip: Platform.isWindows);
 
@@ -1612,8 +1613,6 @@ fi
     'schema': 1,
     'id': id,
     'name': id,
-    'sandbox': 'per-target',
-    'parallelTargets': true,
     'sourceDependencies': sources,
     'sourceInputs': <String>[],
     'targets': targets,

@@ -6,7 +6,9 @@ import 'package:multiplexor/services/manager_context.dart';
 import 'package:multiplexor/services/native_command_service.dart';
 import 'package:multiplexor/utils/process_runner.dart';
 import 'package:path/path.dart' as p;
+import 'package:multiplexor/services/networks/network_configuration.dart';
 import 'package:test/test.dart';
+import 'package:yaml/yaml.dart';
 
 void main() {
   late Directory root;
@@ -173,6 +175,89 @@ void main() {
     expect(FileSystemEntity.isLinkSync(spigot), isTrue);
     expect(shared.readAsStringSync(), contains('multiplexor-restart'));
   }, skip: Platform.isWindows ? 'Symlinks need privileges' : false);
+
+  group('spigot.yml network and restart-script writes', () {
+    late File spigot;
+
+    setUp(() {
+      spigot = File(p.join(instanceDirectory, 'spigot.yml'));
+    });
+
+    void joinNetwork() {
+      final NetworkConfigDocument document = NetworkConfigDocument(
+        NetworkConfigFormat.yaml,
+        spigot.existsSync() ? spigot.readAsStringSync() : '',
+      )..set('settings.bungeecord', false);
+      spigot.writeAsStringSync(document.render());
+    }
+
+    Future<void> writeRestartScript() async {
+      await service.execute(<String>[
+        'runtime',
+        'start',
+        'port-test',
+      ], stream: false);
+    }
+
+    Map<Object?, Object?> settings() {
+      final String text = spigot.readAsStringSync();
+      expect(text, isNot(startsWith('{')), reason: text);
+      final Object? document = loadYaml(text);
+      expect(document, isA<Map<Object?, Object?>>(), reason: text);
+      final Object? value = (document as Map<Object?, Object?>)['settings'];
+      expect(value, isA<Map<Object?, Object?>>(), reason: text);
+      return value as Map<Object?, Object?>;
+    }
+
+    void expectBothKeys(Map<Object?, Object?> values) {
+      expect(values['bungeecord'], isFalse);
+      expect(values['restart-script'], contains('multiplexor-restart'));
+    }
+
+    test('joining a network on a new file, then restart-script', () async {
+      if (spigot.existsSync()) spigot.deleteSync();
+      joinNetwork();
+      await writeRestartScript();
+      expectBothKeys(settings());
+    });
+
+    test('restart-script on a new file, then joining a network', () async {
+      if (spigot.existsSync()) spigot.deleteSync();
+      await writeRestartScript();
+      joinNetwork();
+      expectBothKeys(settings());
+    });
+
+    for (final bool networkFirst in <bool>[true, false]) {
+      test(
+        'existing block file keeps other keys, network first: $networkFirst',
+        () async {
+          spigot.writeAsStringSync(
+            '# Spigot settings\n'
+            'config-version: 12\n'
+            'messages:\n'
+            '  whitelist: Not allowed\n',
+          );
+          if (networkFirst) {
+            joinNetwork();
+            await writeRestartScript();
+          } else {
+            await writeRestartScript();
+            joinNetwork();
+          }
+          final String text = spigot.readAsStringSync();
+          expect(text, startsWith('# Spigot settings\n'));
+          final Map<Object?, Object?> document =
+              loadYaml(text) as Map<Object?, Object?>;
+          expect(document['config-version'], 12);
+          expect(document['messages'], <String, Object?>{
+            'whitelist': 'Not allowed',
+          });
+          expectBothKeys(settings());
+        },
+      );
+    }
+  });
 
   for (final int errorCode in <int>[47, 49, 10047, 10049]) {
     test('runtime keeps IPv4 usable after IPv6 error $errorCode', () async {

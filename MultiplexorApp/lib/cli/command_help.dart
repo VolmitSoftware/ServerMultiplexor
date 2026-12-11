@@ -87,9 +87,13 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
     'init <path> [--id <id>] [--name <name>] [--java <major>] [--apply] [--json]',
     'scan <path> [--json]',
     'list [--json]',
+    'sources <project> [--json]',
+    'source <project> (--working-tree|--branch <name>|--worktree <path|branch>) [--json]',
     'plan [project] [--all] [--target <id,...>] [--all-targets] [--json]',
+    'plan <project> (--working-tree|--branch <name>|--worktree <path|branch>) [--target <id,...>] [--json]',
     'plan --targets <project:target,...> [--json]',
     'build [project] [--all] [--target <id,...>] [--all-targets] [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
+    'build <project> (--working-tree|--branch <name>|--worktree <path|branch>) [--target <id,...>] [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
     'build --targets <project:target,...> [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
     'limits [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--cache-size <GiB>] [--json]',
     'status [run] [--json]',
@@ -395,16 +399,22 @@ void writeCommandHelp(
     );
     write('A build started while another runs waits in a queue.');
     write(
+      'Each project builds from its source: the working tree, another Git worktree, or the committed tree of a branch. plan and build with --working-tree, --branch or --worktree pick one for that run only.',
+    );
+    write(
+      'A saved worktree or branch that no longer exists builds the working tree with a warning.',
+    );
+    write(
       'Builds use ~/.gradle and keep one workspace per target, so later builds are incremental.',
     );
     write(
       'Workspaces stay under limits --cache-size (default 40 GiB) and leave 20 GiB of disk free; the least recently built go first.',
     );
     write(
-      'The last successful jars of each target are kept for deploy and instance delivery.',
+      'The last successful jars of each target and source are kept for deploy and instance delivery.',
     );
     write(
-      'deploy without a run delivers those last good jars; with a run, that run\'s jars.',
+      'deploy without a run delivers the last good jars of each project\'s selected source; with a run, that run\'s jars.',
     );
     write(
       'After each successful build, its jars go to every destination they fit unless that destination has --auto off.',

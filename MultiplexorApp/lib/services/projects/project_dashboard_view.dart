@@ -8,6 +8,7 @@ import '../../utils/terminal/panel.dart';
 import '../../utils/terminal/theme.dart';
 import 'project_build_limits.dart';
 import 'project_dashboard_model.dart';
+import 'project_dashboard_sources.dart';
 import 'project_dashboard_tree.dart';
 
 /// How the lines pinned above a target's output read.
@@ -18,6 +19,19 @@ typedef ProjectOutputSummary = ({
   List<String> lines,
   ProjectSummaryTone tone,
 });
+
+/// The note above the output of a single-target project that builds from
+/// somewhere other than its working tree.
+ProjectOutputSummary? projectSourceSummary(ProjectDashboardSource? source) =>
+    source == null
+    ? null
+    : (
+        title: 'source: ${source.label}',
+        lines: <String>[?source.warning],
+        tone: source.warning == null
+            ? ProjectSummaryTone.note
+            : ProjectSummaryTone.warning,
+      );
 
 class ProjectDashboardFrame {
   const ProjectDashboardFrame({
@@ -167,6 +181,8 @@ ProjectDashboardFrame renderProjectDashboard({
   required MonitorTheme theme,
   required DateTime now,
   List<Map<String, Object?>> runs = const <Map<String, Object?>>[],
+  Map<String, ProjectDashboardSource> sources =
+      const <String, ProjectDashboardSource>{},
   bool reuse = false,
   String? pressedButton,
   bool showOutput = true,
@@ -198,10 +214,12 @@ ProjectDashboardFrame renderProjectDashboard({
         : 'No build runs. b build · s scan';
     if (run != null) {
       String timing = projectRunTiming(run, now);
+      String built = projectRunSources(run);
       String identity =
           '${pinnedRun ? 'HISTORY ' : ''}'
           '${projectRunStatus(run).toUpperCase()}  '
           '${projectRunOutcome(run)} / ${projectRunProjects(run)}'
+          '${built.isEmpty ? '' : ' / $built'}'
           '${run['changed'] == true ? ' / reuse on' : ''}';
       runLabel = '${_fit(identity, width - timing.length - 2)}  $timing';
     }
@@ -237,12 +255,20 @@ ProjectDashboardFrame renderProjectDashboard({
     int tableHeight = !outputShown || lateral ? bodyHeight : stackedTableHeight;
     int capacity = tableHeight - 3;
     List<int> visible = projectTreeViewport(nodes, selected, capacity);
+    // A top-level row names the source its project builds from when that is
+    // not the working tree.
+    ProjectDashboardSource? sourceOf(ProjectDashboardNode node) =>
+        node.depth == 0 ? sources[node.project] : null;
+    String nodeLabel(ProjectDashboardNode node) {
+      String tag = sourceOf(node)?.tag ?? '';
+      return '${node.isBranch ? '${node.displayLabel} (${node.targets.length})' : node.displayLabel}'
+          '${tag.isEmpty ? '' : '  $tag'}';
+    }
+
     int naturalIdentityWidth = 11;
     for (int index in visible) {
       ProjectDashboardNode node = nodes[index];
-      String label = node.isBranch
-          ? '${node.displayLabel} (${node.targets.length})'
-          : node.displayLabel;
+      String label = nodeLabel(node);
       naturalIdentityWidth = math.max(
         naturalIdentityWidth,
         8 + node.depth * 3 + Ansi.visibleLength(label),
@@ -311,16 +337,23 @@ ProjectDashboardFrame renderProjectDashboard({
           ? '>'
           : '▸';
       String prefix = '${index == selected ? '>' : ' '} $branch';
-      String label = node.isBranch
-          ? '${node.displayLabel} (${node.targets.length})'
-          : node.displayLabel;
+      String label = nodeLabel(node);
+      ProjectDashboardSource? source = sourceOf(node);
+      if (source?.warning != null) {
+        int cut = label.lastIndexOf(source!.tag);
+        label =
+            '${label.substring(0, cut)}${theme.paint(source.tag, theme.warn)}';
+      }
       String identity = '$prefix$disclosure ${node.checkbox(checked)} $label';
       String state = node.status;
       String tone = _stateTone(theme, state, current: node.current);
       String rest =
           '${showTime ? ' ${_fit(row?.time(now) ?? '-', _timeWidth)}' : ''}'
           '${showDetail ? ' ${_fit(node.detail, detailWidth)}' : ''}';
-      String lead = _fit(identity, identityWidth);
+      // A warning tone cut short by the column must not run on.
+      String lead =
+          '${_fit(identity, identityWidth)}'
+          '${source?.warning == null ? '' : theme.reset}';
       String weight = index == selected
           ? '${theme.bold}${theme.textStrong}'
           : node.isBranch
@@ -494,6 +527,7 @@ ProjectDashboardFrame renderProjectDashboard({
                 'd deliver',
                 'i convert',
                 'u reuse',
+                'g source',
                 'a/x all/none',
                 'e/z tree',
                 't output',
@@ -504,6 +538,7 @@ ProjectDashboardFrame renderProjectDashboard({
                 'r rebuild failed',
                 'd deliver',
                 'u reuse',
+                'g source',
                 'l full log',
                 'h history',
                 'a all',

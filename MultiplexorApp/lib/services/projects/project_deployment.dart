@@ -478,7 +478,8 @@ class ProjectDeployment {
   }
 
   /// The run [runId], or with none a run of the last good jars kept for
-  /// [targets] (every catalog target when null).
+  /// [targets] (every catalog target when null) from each project's selected
+  /// source.
   Map<String, Object?> _source(String? runId, List<String>? targets) {
     if (runId != null) {
       File runFile = store.runFile(runId);
@@ -504,12 +505,14 @@ class ProjectDeployment {
       Map<String, Object?>? record = store.retainedRecord(
         projectIdentifier(parts.first),
         projectIdentifier(parts.last),
+        source: store.selectedSourceKey(parts.first),
       );
       if (record == null) continue;
       jobs.add(<String, Object?>{
         'key': key,
         'status': 'succeeded',
         'runId': record['runId'],
+        'source': record['source'],
         'artifacts': record['artifacts'],
       });
     }
@@ -554,9 +557,19 @@ class ProjectDeployment {
         String project = projectIdentifier(artifact['project']);
         String target = projectIdentifier(artifact['target']);
         String source = _safePath(artifact['file'] as String);
+        Object? built = artifact['buildSource'];
+        Object? key = built is Map<String, Object?> ? built['key'] : null;
         if (!p.isWithin(
           p.normalize(
-            p.absolute(store.artifactDirectory(project, target).path),
+            p.absolute(
+              store
+                  .artifactDirectory(
+                    project,
+                    target,
+                    source: key is String ? key : '',
+                  )
+                  .path,
+            ),
           ),
           source,
         )) {
@@ -626,6 +639,7 @@ class ProjectDeployment {
             'file': artifact['file'],
             'project': artifact['project'],
             'target': artifact['target'],
+            'source': ?artifact['buildSource'],
           },
       ],
       'skipped': chosen.$2,
@@ -758,6 +772,7 @@ class ProjectDeployment {
           'project': entry['project'],
           'target': entry['target'],
           'sha256': entry['sha256'],
+          'source': ?entry['buildSource'],
         },
     ];
     if (!preview) {

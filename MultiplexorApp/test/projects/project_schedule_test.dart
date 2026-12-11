@@ -8,15 +8,12 @@ void main() {
     String key, {
     int memoryMiB = 1024,
     int workers = 2,
-    bool exclusive = false,
     Duration duration = const Duration(minutes: 1),
     Duration? priority,
   }) => ProjectScheduleEntry(
     key: key,
-    project: key.split(':').first,
     memoryMiB: memoryMiB,
     workers: workers,
-    exclusive: exclusive,
     duration: duration,
     priority: priority ?? duration,
   );
@@ -41,8 +38,6 @@ void main() {
         'schema': 1,
         'id': id,
         'name': id,
-        'sandbox': 'per-target',
-        'parallelTargets': true,
         'sourceRoot': '/sources',
         'relativePath': id,
         'targets': targets,
@@ -108,21 +103,17 @@ void main() {
     );
   });
 
-  test('exclusive projects never overlap their own targets', () {
+  test('a running target allows ready siblings within the shared budget', () {
     expect(
       projectScheduleStarts(
         budget: ProjectBuildLimits(jobs: 4, memoryMiB: 8192, workers: 8),
-        running: <ProjectScheduleEntry>[entry('serial:one', exclusive: true)],
+        running: <ProjectScheduleEntry>[entry('app:one')],
         ready: <ProjectScheduleEntry>[
-          entry(
-            'serial:two',
-            exclusive: true,
-            duration: const Duration(minutes: 9),
-          ),
+          entry('app:two', duration: const Duration(minutes: 9)),
           entry('other:one'),
         ],
       ),
-      <String>['other:one'],
+      <String>['app:two', 'other:one'],
     );
   });
 

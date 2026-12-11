@@ -1,5 +1,7 @@
 import 'package:path/path.dart' as p;
 
+import 'project_source.dart';
+
 Map<String, Object?> projectObject(Object? value) {
   if (value is! Map<String, Object?>) {
     throw const FormatException('Expected a project object');
@@ -282,8 +284,6 @@ class BuildProject {
   BuildProject.fromJson(Map<String, Object?> json)
     : id = projectIdentifier(json['id']),
       name = json['name'] as String,
-      sandbox = json['sandbox'] as String,
-      parallelTargets = json['parallelTargets'] as bool? ?? false,
       sourceDependencies = projectStrings(json['sourceDependencies']),
       sourceInputs = projectStrings(json['sourceInputs']).map((String value) {
         String path = p.posix.normalize(projectRelativePath(value));
@@ -297,12 +297,14 @@ class BuildProject {
       sourceRoot = json['sourceRoot'] as String,
       definitionHash = json['definitionHash'] as String? ?? '',
       relativePath = projectRelativePath(json['relativePath']),
+      source = json['source'] == null
+          ? null
+          : ProjectSource.fromJson(projectObject(json['source'])),
       targets = (json['targets'] as List<Object?>)
           .map((Object? item) => ProjectTarget.fromJson(projectObject(item)))
           .toList() {
-    if (json['schema'] != 1 ||
-        !<String>{'per-target', 'project'}.contains(sandbox)) {
-      throw const FormatException('Invalid project schema or sandbox policy');
+    if (json['schema'] != 1) {
+      throw const FormatException('Invalid project schema');
     }
     if (sourceInputs.toSet().length != sourceInputs.length) {
       throw FormatException('Project $id requires unique source inputs');
@@ -316,15 +318,20 @@ class BuildProject {
 
   final String id;
   final String name;
-  final String sandbox;
-  final bool parallelTargets;
   final List<String> sourceDependencies;
   final List<String> sourceInputs;
   final String sourceRoot;
   final String definitionHash;
   final String relativePath;
+
+  /// The source a run builds this project from; null in the catalog.
+  final ProjectSource? source;
   final List<ProjectTarget> targets;
   String get directory => p.join(sourceRoot, relativePath);
+
+  BuildProject withSource(ProjectSource? source) => BuildProject.fromJson(
+    <String, Object?>{...toJson(), 'source': source?.toJson()},
+  );
   ProjectTarget target(String id) => targets.firstWhere(
     (ProjectTarget target) => target.id == id,
     orElse: () => throw FormatException('Unknown target: ${this.id}:$id'),
@@ -334,13 +341,12 @@ class BuildProject {
     'schema': 1,
     'id': id,
     'name': name,
-    'sandbox': sandbox,
-    'parallelTargets': parallelTargets,
     'sourceDependencies': sourceDependencies,
     'sourceInputs': sourceInputs,
     'sourceRoot': sourceRoot,
     'relativePath': relativePath,
     'definitionHash': definitionHash,
+    'source': ?source?.toJson(),
     'targets': targets.map((ProjectTarget target) => target.toJson()).toList(),
   };
 }

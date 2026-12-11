@@ -73,6 +73,7 @@ String projectCommandSummary(
       'deploy' => 'Delivery',
       'destination' => 'Saving the destination',
       'limits' => 'Saving limits',
+      'source' => 'Saving the source',
       'scan' => 'Scan',
       'cancel' => 'Cancel',
       'kill' => 'Kill',
@@ -125,6 +126,16 @@ String projectCommandSummary(
     case 'scan':
       int count = projectMaps(result?['projects']).length;
       return 'Scanned ${count == 1 ? '1 project' : '$count projects'}';
+    case 'source':
+      String project = projectText(result?['project']);
+      String name = projectText(
+        catalog
+                .where((Map<String, Object?> item) => item['id'] == project)
+                .firstOrNull?['name'] ??
+            project,
+      );
+      String source = projectSourceText(result?['source']);
+      return '$name source: ${source.isEmpty ? 'working tree' : source}';
     case 'cancel':
       return 'Cancelling the running build';
     case 'kill':

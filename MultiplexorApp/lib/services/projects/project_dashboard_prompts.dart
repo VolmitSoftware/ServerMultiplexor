@@ -4,6 +4,7 @@ import 'dart:io';
 import '../../utils/user_prompt.dart';
 import 'project_build_limits.dart';
 import 'project_dashboard_model.dart';
+import 'project_dashboard_sources.dart';
 import 'project_dashboard_summary.dart';
 import 'project_dashboard_tree.dart';
 import 'project_destination_editor.dart';
@@ -25,6 +26,7 @@ enum ProjectDashboardAction {
   limits,
   locations,
   reuse,
+  source,
 }
 
 typedef ProjectDashboardCommand =
@@ -120,6 +122,12 @@ class ProjectDashboardPrompts {
         return _deploy(selection);
       case ProjectDashboardAction.logs:
         return _logs(selection);
+      case ProjectDashboardAction.source:
+        return projectSourcePrompt(
+          command,
+          project: selection.registered ? selection.project : null,
+          name: selection.projectName,
+        );
       case ProjectDashboardAction.reuse:
         ProjectBuildOptions options = _options(selection);
         options.reuse = !options.reuse;
@@ -162,6 +170,12 @@ class ProjectDashboardPrompts {
             '${selection.limits.jobs} jobs / ${selection.limits.memoryMiB} MiB / ${selection.limits.workers} workers',
         shortcut: 'p',
       ),
+      if (selection.registered)
+        MenuEntry<String>(
+          '${selection.projectName} source',
+          value: 'source',
+          shortcut: 'g',
+        ),
       const MenuEntry<String>(
         'Manage destinations',
         value: 'locations',
@@ -646,7 +660,11 @@ class ProjectDashboardPrompts {
         MenuEntry<String>(
           projectRunLabel(run, now),
           value: projectText(run['id']),
-          detail: '${projectRunStatus(run)} / ${projectRunTiming(run, now)}',
+          detail: <String>[
+            projectRunStatus(run),
+            projectRunTiming(run, now),
+            projectRunSources(run),
+          ].where((String part) => part.isNotEmpty).join(' / '),
         ),
       const MenuEntry<String>('Back', value: 'back', shortcut: 'q'),
     ]);
@@ -896,7 +914,8 @@ class ProjectDashboardPrompts {
     for (Map<String, Object?> action in actions) {
       String owner = action['project'] == null
           ? ''
-          : '  ${projectTargetsText(<String>['${action['project']}:${action['target']}'], catalog)}';
+          : '  ${projectTargetsText(<String>['${action['project']}:${action['target']}'], catalog)}'
+                '${projectSourceText(action['source']).isEmpty ? '' : ' / ${projectSourceText(action['source'])}'}';
       stdout.writeln(
         '  ${projectText(action['action']).padRight(8)} '
         '${projectText(action['file'])}$owner',

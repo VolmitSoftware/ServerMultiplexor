@@ -11,6 +11,7 @@ import 'project_files.dart';
 import 'project_initializer.dart';
 import 'project_model.dart';
 import 'project_process.dart';
+import 'project_source.dart';
 import 'project_store.dart';
 import 'project_worker.dart';
 
@@ -41,6 +42,78 @@ class ProjectBuildService {
 
   List<Map<String, Object?>> destinations() =>
       ProjectDeployment(store).destinations();
+
+  /// The saved source selection of [project] (an id or name), without asking
+  /// Git, so it is cheap to poll.
+  ProjectSource sourceSelection(String project) =>
+      ProjectSourceState(store).selection(_project(project).id);
+
+  /// What the saved selection of [project] resolves to now; the working tree
+  /// with a warning when the saved worktree or branch is gone.
+  Future<ProjectSource> currentSource(String project) {
+    BuildProject selected = _project(project);
+    return resolveProjectSource(
+      selected,
+      ProjectSourceState(store).selection(selected.id),
+    );
+  }
+
+  /// What [project] can build from, its saved selection, and what that
+  /// selection resolves to now.
+  Future<ProjectSourceListing> sources(String project) async {
+    BuildProject selected = _project(project);
+    ProjectSource saved = ProjectSourceState(store).selection(selected.id);
+    return ProjectSourceListing(
+      project: selected.id,
+      selection: saved,
+      current: await resolveProjectSource(selected, saved),
+      choices: await projectSourceChoices(selected),
+    );
+  }
+
+  /// Saves which source [project] builds from. Exactly one of [workingTree],
+  /// [branch] or [worktree] (a directory or a worktree's branch) must be
+  /// given, and it must exist. Returns the resolved source.
+  Future<ProjectSource> selectSource(
+    String project, {
+    bool workingTree = false,
+    String? branch,
+    String? worktree,
+  }) async {
+    BuildProject selected = _project(project);
+    ProjectSource source = await projectSourceRequest(
+      selected,
+      workingTree: workingTree,
+      branch: branch,
+      worktree: worktree,
+    );
+    await ProjectSourceState(store).select(selected.id, source);
+    return source;
+  }
+
+  /// The catalog with each project's selected source resolved through Git.
+  Future<List<Map<String, Object?>>> catalogWithSources() async {
+    ProjectSourceState state = ProjectSourceState(store);
+    return <Map<String, Object?>>[
+      for (BuildProject project in store.projects())
+        <String, Object?>{
+          ...project.toJson(),
+          'source': (await resolveProjectSource(
+            project,
+            state.selection(project.id),
+          )).toJson(),
+        },
+    ];
+  }
+
+  BuildProject _project(String selection) {
+    String wanted = selection.toLowerCase();
+    return store.projects().firstWhere(
+      (BuildProject project) =>
+          project.id == wanted || project.name.toLowerCase() == wanted,
+      orElse: () => throw FormatException('Unknown project: $selection'),
+    );
+  }
 
   Map<String, Object?> status([String? id]) {
     List<Map<String, Object?>> runs = id == null
@@ -127,14 +200,47 @@ class ProjectBuildService {
           );
           return 0;
         case 'list':
-          _emit(<String, Object?>{'projects': catalog()}, args, output);
+          _emit(
+            <String, Object?>{'projects': await catalogWithSources()},
+            args,
+            output,
+          );
           return 0;
-        case 'plan':
-          ProjectPlan plan = _plan(args);
+        case 'sources':
+          _emit(
+            (await sources(args.requiredPosition(0))).toJson(),
+            args,
+            output,
+          );
+          return 0;
+        case 'source':
+          String project = args.requiredPosition(0);
+          ProjectSource selected = await selectSource(
+            project,
+            workingTree: args.flag('working-tree'),
+            branch: args.option('branch'),
+            worktree: args.option('worktree'),
+          );
           _emit(
             <String, Object?>{
-              'targets': plan.keys,
-              'projects': plan.projects.values
+              'project': _project(project).id,
+              'source': selected.toJson(),
+            },
+            args,
+            output,
+          );
+          return 0;
+        case 'plan':
+          (ProjectPlan, Map<String, ProjectSource>) planned = await _plan(args);
+          _emit(
+            <String, Object?>{
+              'targets': planned.$1.keys,
+              'sources': <String, Object?>{
+                for (MapEntry<String, ProjectSource> entry
+                    in planned.$2.entries)
+                  entry.key: entry.value.toJson(),
+              },
+              'projects': planned.$1.projects.values
                   .map((BuildProject project) => project.toJson())
                   .toList(),
             },
@@ -143,8 +249,8 @@ class ProjectBuildService {
           );
           return 0;
         case 'build':
-          ProjectPlan plan = _plan(args);
-          String id = await _start(plan, args);
+          (ProjectPlan, Map<String, ProjectSource>) planned = await _plan(args);
+          String id = await _start(planned.$1, args, sources: planned.$2);
           _emit(<String, Object?>{'id': id, 'status': 'queued'}, args, output);
           return args.flag('wait') ? await _wait(id) : 0;
         case 'retry':
@@ -304,14 +410,26 @@ class ProjectBuildService {
   }
 
   /// Plans the targets of [old] that did not finish, from the current catalog
-  /// so the retry builds today's sources and declarations.
+  /// so the retry builds today's sources and declarations. Each project keeps
+  /// the source [old] built it from.
   ProjectPlan _retryPlan(Map<String, Object?> old) {
-    Map<String, BuildProject> projects = <String, BuildProject>{
+    ProjectSourceState state = ProjectSourceState(store);
+    Map<String, BuildProject> previous = <String, BuildProject>{
       for (Object? item in old['projects'] as List<Object?>? ?? <Object?>[])
         BuildProject.fromJson(projectObject(item)).id: BuildProject.fromJson(
           projectObject(item),
         ),
-      for (BuildProject project in store.projects()) project.id: project,
+    };
+    Map<String, BuildProject> projects = <String, BuildProject>{
+      ...previous,
+      for (BuildProject project in store.projects())
+        project.id: switch (previous[project.id]?.source) {
+          ProjectSource source =>
+            (state.declaration(project.id, source.key) ?? project).withSource(
+              source.selection,
+            ),
+          null => project,
+        },
     };
     List<String> unfinished = <String>[
       for (Object? item in old['jobs'] as List<Object?>)
@@ -351,16 +469,80 @@ class ProjectBuildService {
     return true;
   });
 
-  ProjectPlan _plan(ProjectArguments args) {
+  /// Plans the requested targets. Each project builds from its saved source
+  /// unless `--branch`, `--worktree` or `--working-tree` picks one for this
+  /// run; a project with a source other than its working tree plans from the
+  /// declaration last read there. Returns the plan with the resolved source
+  /// of every project it captures.
+  Future<(ProjectPlan, Map<String, ProjectSource>)> _plan(
+    ProjectArguments args,
+  ) async {
     List<BuildProject> projects = store.projects();
     if (projects.isEmpty) {
       throw const FormatException(
         'Register projects with projects scan <source-directory>',
       );
     }
+    ProjectSourceState state = ProjectSourceState(store);
+    Map<String, ProjectSource> selections = <String, ProjectSource>{};
+    Map<String, ProjectSource> resolved = <String, ProjectSource>{};
+    if (args.flag('working-tree') ||
+        args.option('branch') != null ||
+        args.option('worktree') != null) {
+      if (args.positions.length != 1 ||
+          args.flag('all') ||
+          args.option('targets') != null) {
+        throw const FormatException(
+          '--branch, --worktree and --working-tree need one project',
+        );
+      }
+      BuildProject project = _project(args.positions.single);
+      ProjectSource source = await projectSourceRequest(
+        project,
+        workingTree: args.flag('working-tree'),
+        branch: args.option('branch'),
+        worktree: args.option('worktree'),
+      );
+      selections[project.id] = source.selection;
+      resolved[project.id] = source;
+    }
+    for (BuildProject project in projects) {
+      ProjectSource saved = state.selection(project.id);
+      if (selections.containsKey(project.id) || saved.isWorkingTree) continue;
+      selections[project.id] = saved;
+      resolved[project.id] = await resolveProjectSource(project, saved);
+    }
     Map<String, BuildProject> catalog = <String, BuildProject>{
-      for (BuildProject project in projects) project.id: project,
+      for (BuildProject project in projects)
+        project.id:
+            state.declaration(project.id, resolved[project.id]?.key ?? '') ??
+            project,
     };
+    ProjectPlan plan = _planTargets(args, projects, catalog);
+    Set<String> captured = <String>{
+      for (String key in plan.keys) ...plan.sourcesFor(plan.projectFor(key).id),
+    };
+    Map<String, ProjectSource> sources = <String, ProjectSource>{};
+    for (String id in captured) {
+      BuildProject project = plan.projects[id]!;
+      sources[id] =
+          resolved[id] ??
+          await resolveProjectSource(
+            project,
+            const ProjectSource.workingTree(),
+          );
+      catalog[id] = project.withSource(
+        selections[id] ?? const ProjectSource.workingTree(),
+      );
+    }
+    return (ProjectPlan(catalog, plan.keys), sources);
+  }
+
+  ProjectPlan _planTargets(
+    ProjectArguments args,
+    List<BuildProject> projects,
+    Map<String, BuildProject> catalog,
+  ) {
     String? explicitTargets = args.option('targets');
     if (explicitTargets != null) {
       if (args.positions.isNotEmpty ||
@@ -397,6 +579,7 @@ class ProjectBuildService {
               project.id == selection ||
               project.name.toLowerCase() == selection,
         )
+        .map((BuildProject project) => catalog[project.id]!)
         .toList();
     if (selected.isEmpty) throw FormatException('Unknown project: $selection');
     String? target = args.option('target');
@@ -436,6 +619,7 @@ class ProjectBuildService {
     ProjectPlan plan,
     ProjectArguments args, {
     Map<String, Object?>? previous,
+    Map<String, ProjectSource> sources = const <String, ProjectSource>{},
   }) => store.locked(() async {
     await _recoverInterrupted();
     ProjectBuildLimits configured = previous == null
@@ -471,6 +655,7 @@ class ProjectBuildService {
           'target': plan.targetFor(key).id,
           'status': 'queued',
           'artifacts': <Object?>[],
+          'source': ?sources[plan.projectFor(key).id]?.toJson(),
         },
     ];
     Map<String, Object?> run = <String, Object?>{
@@ -760,6 +945,7 @@ class ProjectArguments {
         'remove',
         'apply',
         'restart',
+        'working-tree',
       }.contains(key)) {
         values[key] = 'true';
       } else {

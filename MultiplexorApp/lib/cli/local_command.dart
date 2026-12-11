@@ -241,6 +241,7 @@ const Set<String> _booleanOptions = <String>{
   'remove',
   'changed',
   'restart',
+  'working-tree',
 };
 
 const Map<String, List<String>> _positionalOptions = <String, List<String>>{
@@ -282,6 +283,8 @@ const Map<String, int> _maximumPositionals = <String, int>{
   'projects init': 1,
   'projects scan': 1,
   'projects list': 0,
+  'projects sources': 1,
+  'projects source': 1,
   'projects plan': 1,
   'projects build': 1,
   'projects limits': 0,
@@ -423,6 +426,8 @@ const Map<String, int> _minimumPositionals = <String, int>{
   'storage keep-downloads': 1,
   'projects init': 1,
   'projects scan': 1,
+  'projects sources': 1,
+  'projects source': 1,
   'projects logs': 1,
   'projects cancel': 1,
   'projects kill': 1,

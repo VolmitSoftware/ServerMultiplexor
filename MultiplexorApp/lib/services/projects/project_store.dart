@@ -7,6 +7,7 @@ import 'project_files.dart';
 import 'project_java_homes.dart';
 import 'project_model.dart';
 import 'project_process.dart';
+import 'project_source.dart';
 import '../../utils/async_work_pool.dart';
 import '../../utils/delete_path.dart';
 
@@ -36,6 +37,7 @@ class ProjectStore {
   // Parsed state keyed by file stamp, so polling readers such as the
   // dashboard re-parse only files that changed.
   (String, List<BuildProject>)? _catalogCache;
+  (String, Map<String, ProjectSource>)? _sourcesCache;
   final Map<String, (String, Map<String, Object?>)> _runCache =
       <String, (String, Map<String, Object?>)>{};
   List<Map<String, Object?>>? _runsCache;
@@ -44,6 +46,9 @@ class ProjectStore {
   File get limitsFile => File(p.join(directory.path, 'limits.json'));
   File get destinationsFile =>
       File(p.join(directory.path, 'destinations.json'));
+  File get sourcesFile => File(p.join(directory.path, 'sources.json'));
+  File get sourceDeclarationsFile =>
+      File(p.join(directory.path, 'source-declarations.json'));
   File get workerFile => File(p.join(directory.path, 'worker.json'));
   File get warningsFile => File(p.join(directory.path, 'warnings.log'));
   Directory get quarantineDirectory =>
@@ -62,12 +67,25 @@ class ProjectStore {
   Directory get workspacesDirectory =>
       Directory(p.join(workDirectory.path, 'workspaces'));
 
-  /// Where the last successful outputs of a target are kept between runs.
-  Directory artifactDirectory(String project, String target) => Directory(
+  Directory get checkoutsDirectory =>
+      Directory(p.join(workDirectory.path, 'checkouts'));
+
+  /// Where the committed tree of a branch source is checked out.
+  Directory sourceCheckout(String project, String source) => Directory(
+    p.join(checkoutsDirectory.path, projectSourceFolder(project, source)),
+  );
+
+  /// Where the last successful outputs of a target built from [source], a
+  /// [ProjectSource.key], are kept between runs.
+  Directory artifactDirectory(
+    String project,
+    String target, {
+    String source = '',
+  }) => Directory(
     p.join(
       workDirectory.path,
       'artifacts',
-      projectIdentifier(project),
+      projectSourceFolder(project, source),
       projectIdentifier(target),
     ),
   );
@@ -117,6 +135,44 @@ class ProjectStore {
     }
     return <BuildProject>[];
   }
+
+  /// The saved source selection of each project that does not build its
+  /// working tree; the same map until the file changes.
+  Map<String, ProjectSource> sourceSelections() {
+    String? stamp = _stamp(sourcesFile);
+    if (stamp == null) return const <String, ProjectSource>{};
+    if (_sourcesCache case (
+      String cached,
+      Map<String, ProjectSource> selections,
+    ) when cached == stamp) {
+      return selections;
+    }
+    try {
+      Map<String, Object?> saved = projectReadJson(sourcesFile);
+      Object? selections = saved['selections'];
+      if (saved['schema'] != 1 || selections is! Map<String, Object?>) {
+        throw const FormatException('Invalid project source selections');
+      }
+      Map<String, ProjectSource> parsed =
+          Map<String, ProjectSource>.unmodifiable(<String, ProjectSource>{
+            for (MapEntry<String, Object?> entry in selections.entries)
+              projectIdentifier(entry.key): ProjectSource.fromJson(
+                projectObject(entry.value),
+              ),
+          });
+      _sourcesCache = (stamp, parsed);
+      return parsed;
+    } on FormatException catch (error) {
+      _quarantine(sourcesFile, 'sources', error);
+    } on FileSystemException catch (error) {
+      if (sourcesFile.existsSync()) _quarantine(sourcesFile, 'sources', error);
+    }
+    return const <String, ProjectSource>{};
+  }
+
+  /// The [ProjectSource.key] of [project]'s saved selection.
+  String selectedSourceKey(String project) =>
+      sourceSelections()[project]?.key ?? '';
 
   /// Every run record, newest first. Unchanged records are the same maps as
   /// the last call, and the list itself is the same while nothing changed.
@@ -206,11 +262,18 @@ class ProjectStore {
     );
   }
 
-  /// The record of a target's retained artifacts, or null before its first
-  /// successful build.
-  Map<String, Object?>? retainedRecord(String project, String target) {
+  /// The record of a target's retained artifacts from [source], or null
+  /// before its first successful build from there.
+  Map<String, Object?>? retainedRecord(
+    String project,
+    String target, {
+    String source = '',
+  }) {
     File record = File(
-      p.join(artifactDirectory(project, target).path, _artifactRecord),
+      p.join(
+        artifactDirectory(project, target, source: source).path,
+        _artifactRecord,
+      ),
     );
     if (!record.existsSync()) return null;
     try {
@@ -225,59 +288,73 @@ class ProjectStore {
     }
   }
 
-  /// Catalog targets with kept build outputs, as `project:target`. Checks
-  /// only that the record exists, so the dashboard can poll it.
+  /// Catalog targets with kept build outputs from their project's selected
+  /// source, as `project:target`. Checks only that the record exists, so the
+  /// dashboard can poll it.
   Set<String> retainedTargets() => <String>{
     for (BuildProject project in projects())
       for (ProjectTarget target in project.targets)
         if (File(
           p.join(
-            artifactDirectory(project.id, target.id).path,
+            artifactDirectory(
+              project.id,
+              target.id,
+              source: selectedSourceKey(project.id),
+            ).path,
             _artifactRecord,
           ),
         ).existsSync())
           '${project.id}:${target.id}',
   };
 
-  /// The output files kept from the last successful build of a target.
-  List<File> retainedArtifacts(String project, String target) => <File>[
+  /// The output files kept from the last successful build of a target from
+  /// [source].
+  List<File> retainedArtifacts(
+    String project,
+    String target, {
+    String source = '',
+  }) => <File>[
     for (Object? item
-        in retainedRecord(project, target)?['artifacts'] as List<Object?>? ??
+        in retainedRecord(project, target, source: source)?['artifacts']
+                as List<Object?>? ??
             const <Object?>[])
       if (item is Map<String, Object?> && item['file'] is String)
         if (File(item['file'] as String) case File file when file.existsSync())
           file,
   ];
 
-  /// Replaces the retained outputs of a target with [artifacts], each naming
-  /// its built file as `source`. Returns the records pointing at the copies.
+  /// Replaces the retained outputs of a target built from [source] with
+  /// [artifacts], each naming its built file as `source`. Returns the records
+  /// pointing at the copies, each carrying the source as `buildSource`.
   Future<List<Map<String, Object?>>> retainArtifacts(
     String project,
     String target, {
     required String runId,
     required String fingerprint,
     required List<Map<String, Object?>> artifacts,
+    ProjectSource source = const ProjectSource.workingTree(),
   }) async {
-    Directory retained = artifactDirectory(project, target);
+    Directory retained = artifactDirectory(project, target, source: source.key);
     Directory staging = Directory(
       '${retained.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.tmp',
     )..createSync(recursive: true);
     try {
       List<Map<String, Object?>> records = <Map<String, Object?>>[];
       for (Map<String, Object?> artifact in artifacts) {
-        File source = File(artifact['source'] as String);
-        String name = p.basename(source.path);
+        File output = File(artifact['source'] as String);
+        String name = p.basename(output.path);
         File staged = File(p.join(staging.path, name));
         if (name == _artifactRecord || staged.existsSync()) {
           throw StateError('Artifact filename collision: $name');
         }
-        await source.copy(staged.path);
+        await output.copy(staged.path);
         records.add(<String, Object?>{
           for (MapEntry<String, Object?> entry in artifact.entries)
             if (entry.key != 'source') entry.key: entry.value,
           'file': p.join(retained.path, name),
           'sha256': await projectFileHash(staged),
           'size': staged.lengthSync(),
+          'buildSource': source.toJson(),
         });
       }
       projectAtomicJson(
@@ -288,6 +365,7 @@ class ProjectStore {
           'target': target,
           'runId': runId,
           'fingerprint': fingerprint,
+          'source': source.toJson(),
           'retainedAt': DateTime.now().toUtc().toIso8601String(),
           'artifacts': records,
         },
@@ -607,7 +685,7 @@ class ProjectStore {
           if (byId[saved.id] case BuildProject current
               when saved.definitionHash == previousHashes[saved.id] &&
                   saved.directory == current.directory)
-            current.toJson()
+            current.withSource(null).toJson()
           else
             saved.toJson(),
       ],

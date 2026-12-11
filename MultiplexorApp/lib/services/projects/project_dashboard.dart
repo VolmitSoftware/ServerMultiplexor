@@ -13,10 +13,12 @@ import 'project_build_service.dart';
 import 'project_build_limits.dart';
 import 'project_dashboard_model.dart';
 import 'project_dashboard_prompts.dart';
+import 'project_dashboard_sources.dart';
 import 'project_dashboard_summary.dart';
 import 'project_dashboard_tree.dart';
 import 'project_dashboard_view.dart';
 import 'project_remote.dart';
+import 'project_source.dart';
 import 'project_terminal.dart';
 
 typedef ProjectDashboardPrompt =
@@ -33,6 +35,8 @@ class ProjectDashboard {
         loadLimits: service.limits,
         loadDestinations: service.destinations,
         loadRetained: service.store.retainedTargets,
+        loadSources: service.store.sourceSelections,
+        resolveSource: service.currentSource,
         loadState: service.store.dashboardState,
         saveState: service.store.saveDashboardState,
         command: service.command,
@@ -46,6 +50,8 @@ class ProjectDashboard {
     ProjectBuildLimits Function()? loadLimits,
     List<Map<String, Object?>> Function()? loadDestinations,
     Set<String> Function()? loadRetained,
+    Map<String, ProjectSource> Function()? loadSources,
+    Future<ProjectSource> Function(String project)? resolveSource,
     Map<String, Object?> Function()? loadState,
     void Function(Map<String, Object?>)? saveState,
     ProjectDashboardPrompt? prompt,
@@ -60,6 +66,10 @@ class ProjectDashboard {
        _loadLimits = loadLimits ?? ProjectBuildLimits.defaults,
        _loadDestinations = loadDestinations ?? (() => <Map<String, Object?>>[]),
        _loadRetained = loadRetained ?? (() => <String>{}),
+       _sourceTracker = ProjectSourceTracker(
+         loadSources ?? (() => const <String, ProjectSource>{}),
+         resolveSource,
+       ),
        _loadState = loadState ?? (() => <String, Object?>{}),
        _saveState = saveState ?? ((Map<String, Object?> state) {}),
        _command = command,
@@ -81,6 +91,9 @@ class ProjectDashboard {
   final ProjectBuildLimits Function() _loadLimits;
   final List<Map<String, Object?>> Function() _loadDestinations;
   final Set<String> Function() _loadRetained;
+  final ProjectSourceTracker _sourceTracker;
+  Map<String, ProjectDashboardSource> _sources =
+      <String, ProjectDashboardSource>{};
   final Map<String, Object?> Function() _loadState;
   final void Function(Map<String, Object?>) _saveState;
   final ProjectDashboardCommand _command;
@@ -262,11 +275,16 @@ class ProjectDashboard {
       ProjectBuildLimits limits = _loadLimits();
       List<Map<String, Object?>> destinations = _loadDestinations();
       Set<String> retained = _loadRetained();
+      Map<String, ProjectDashboardSource> sources = _sourceTracker.poll(now);
       String extras = jsonEncode(<Object?>[
         limits.toJson(),
         destinations,
         _runId,
         retained.toList()..sort(),
+        sources.map(
+          (String id, ProjectDashboardSource source) =>
+              MapEntry<String, Object?>(id, source.toJson()),
+        ),
       ]);
       List<Map<String, Object?>> runs = projectMaps(rawRuns);
       // Unchanged files come back as the same objects, so identical inputs
@@ -286,6 +304,7 @@ class ProjectDashboard {
       _dirty = true;
       _catalog = projectDashboardCatalog(catalog);
       _limits = limits;
+      _sources = sources;
       _destinations = destinations;
       _runs = runs;
       _reportFinished(runs);
@@ -448,9 +467,14 @@ class ProjectDashboard {
     ProjectDashboardNode node = _nodes[_selected];
     if (node.isBranch) {
       _summary = null;
+      ProjectDashboardSource? source = node.isProject
+          ? _sources[node.project]
+          : null;
       _logs = <String>[
         '${node.displayLabel}: ${node.buildKeys.where(_checked.contains).length}'
             ' / ${node.buildKeys.length} targets checked',
+        if (source != null) 'source: ${source.label}',
+        ?source?.warning,
         for (ProjectDashboardRow row in node.targets)
           '${row.target}: ${row.displayStatus}'
               '${row.detail.isEmpty ? '' : ' / ${row.detail}'}',
@@ -483,7 +507,7 @@ class ProjectDashboard {
             lines: const <String>[],
             tone: ProjectSummaryTone.note,
           )
-        : null;
+        : projectSourceSummary(node.depth == 0 ? _sources[node.project] : null);
     if (row.logPath.isEmpty) {
       _logs = <String>[
         if (_summary == null)
@@ -721,6 +745,7 @@ class ProjectDashboard {
           'l' => ProjectDashboardAction.logs,
           'p' => ProjectDashboardAction.limits,
           'o' => ProjectDashboardAction.locations,
+          'g' => ProjectDashboardAction.source,
           _ => null,
         };
         if (event.char == 'q') _active = false;
@@ -893,6 +918,7 @@ class ProjectDashboard {
       selected: _selected,
       run: _run,
       runs: _runs,
+      sources: _sources,
       reuse: _options.reuse,
       logs: _logs
           .take(math.max(0, _logs.length - _logOffset))

@@ -154,8 +154,6 @@ void main() {
     'schema': 1,
     'id': id,
     'name': id,
-    'sandbox': 'per-target',
-    'parallelTargets': true,
     'sourceDependencies': <String>[],
     'sourceInputs': <String>[],
     'targets': <Object?>[

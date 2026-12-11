@@ -6,19 +6,15 @@ const int projectEstimateSamples = 5;
 class ProjectScheduleEntry {
   const ProjectScheduleEntry({
     required this.key,
-    required this.project,
     required this.memoryMiB,
     required this.workers,
-    required this.exclusive,
     required this.duration,
     this.priority = Duration.zero,
   });
 
   final String key;
-  final String project;
   final int memoryMiB;
   final int workers;
-  final bool exclusive;
   final Duration duration;
   final Duration priority;
 }
@@ -46,12 +42,6 @@ List<String> projectScheduleStarts({
   Duration? shadow;
   _Capacity? extra;
   for (ProjectScheduleEntry entry in ordered) {
-    if (entry.exclusive &&
-        active.any(
-          (ProjectScheduleEntry item) => item.project == entry.project,
-        )) {
-      continue;
-    }
     bool fits = free.fits(entry);
     if (shadow == null) {
       if (fits) {
@@ -161,13 +151,9 @@ int _byPriority(ProjectScheduleEntry a, ProjectScheduleEntry b) {
           a.duration.compareTo(b.duration),
     );
   _Capacity available = free;
-  int sameProject = active
-      .where((ProjectScheduleEntry item) => item.project == entry.project)
-      .length;
   for (ProjectScheduleEntry item in finishing) {
     available = available.plus(item);
-    if (item.project == entry.project) sameProject--;
-    if (available.fits(entry) && (!entry.exclusive || sameProject == 0)) {
+    if (available.fits(entry)) {
       return (item.duration, available);
     }
   }

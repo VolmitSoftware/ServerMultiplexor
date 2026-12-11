@@ -306,7 +306,6 @@ gradle.projectsEvaluated {
     }
     rootProject.ext.multiplexor = [
         schema: 1, id: declaration.id, name: declaration.name,
-        sandbox: 'per-target', parallelTargets: true,
         sourceDependencies: [], sourceInputs: [], targets: targets
     ]
 }

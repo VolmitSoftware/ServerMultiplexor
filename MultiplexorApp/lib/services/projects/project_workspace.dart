@@ -5,19 +5,27 @@ import 'package:path/path.dart' as p;
 import '../../utils/delete_path.dart';
 import 'project_files.dart';
 import 'project_process.dart';
+import 'project_source.dart';
 import 'project_store.dart';
 
-/// A persistent build directory for one target. Sources are synced into
-/// [tree] before each build; Gradle's output and state stay between builds.
+/// A persistent build directory for one target built from one source. Sources
+/// are synced into [tree] before each build; Gradle's output and state stay
+/// between builds.
 class ProjectWorkspace {
-  ProjectWorkspace(this.store, this.project, this.target);
+  ProjectWorkspace(this.store, this.project, this.target, {this.source = ''});
 
   final ProjectStore store;
   final String project;
   final String target;
 
+  /// The [ProjectSource.key] the workspace builds; empty for the working tree.
+  final String source;
+
+  /// The folder under the workspaces directory, shared by the source's targets.
+  String get folder => projectSourceFolder(project, source);
+
   Directory get root =>
-      Directory(p.join(store.workspacesDirectory.path, project, target));
+      Directory(p.join(store.workspacesDirectory.path, folder, target));
   String get tree => p.join(root.path, 'tree');
   File get _stateFile => File(p.join(root.path, 'state.json'));
 
@@ -152,7 +160,7 @@ Future<String?> projectGitHead(String source) async {
     'git',
     <String>['rev-parse', '--show-toplevel', 'HEAD'],
     workingDirectory: source,
-    environment: _gitEnvironment(),
+    environment: projectGitEnvironment(),
     timeout: const Duration(seconds: 30),
   );
   if (result == null || result.exitCode != 0) return null;
@@ -175,7 +183,7 @@ Future<void> _git(List<String> arguments, String directory) async {
     'git',
     arguments,
     workingDirectory: directory,
-    environment: _gitEnvironment(),
+    environment: projectGitEnvironment(),
     timeout: const Duration(minutes: 5),
   );
   if (result == null || result.exitCode != 0) {
@@ -189,17 +197,18 @@ Future<void> _git(List<String> arguments, String directory) async {
 }
 
 /// Inherited Git variables could point commands at another repository.
-Map<String, String> _gitEnvironment() =>
-    <String, String>{...Platform.environment}..removeWhere(
-      (String key, String _) => <String>{
-        'GIT_CONFIG_COUNT',
-        'GIT_DIR',
-        'GIT_WORK_TREE',
-        'GIT_INDEX_FILE',
-        'GIT_OBJECT_DIRECTORY',
-        'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-      }.contains(key),
-    );
+Map<String, String> projectGitEnvironment() =>
+    <String, String>{...Platform.environment, 'GIT_OPTIONAL_LOCKS': '0'}
+      ..removeWhere(
+        (String key, String _) => <String>{
+          'GIT_CONFIG_COUNT',
+          'GIT_DIR',
+          'GIT_WORK_TREE',
+          'GIT_INDEX_FILE',
+          'GIT_OBJECT_DIRECTORY',
+          'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+        }.contains(key),
+      );
 
 class _WorkspaceUsage {
   _WorkspaceUsage(this.key, this.directory, this.builtAt, this.size);
@@ -210,7 +219,8 @@ class _WorkspaceUsage {
 }
 
 /// Evicts least recently built workspaces outside [inUse] until they fit in
-/// [capBytes] and the disk keeps [floorBytes] free. Returns evicted keys.
+/// [capBytes] and the disk keeps [floorBytes] free. Keys are
+/// `folder/target` with [ProjectWorkspace.folder]. Returns evicted keys.
 Future<List<String>> evictProjectWorkspaces(
   ProjectStore store, {
   required int capBytes,
@@ -221,19 +231,21 @@ Future<List<String>> evictProjectWorkspaces(
   Directory root = store.workspacesDirectory;
   if (!root.existsSync()) return <String>[];
   List<_WorkspaceUsage> usage = <_WorkspaceUsage>[];
-  for (Directory project in root.listSync().whereType<Directory>()) {
-    for (Directory target in project.listSync().whereType<Directory>()) {
+  for (Directory folder in root.listSync().whereType<Directory>()) {
+    (String, String) owner = projectSourceFolderParts(p.basename(folder.path));
+    for (Directory target in folder.listSync().whereType<Directory>()) {
       ProjectWorkspace workspace = ProjectWorkspace(
         store,
-        p.basename(project.path),
+        owner.$1,
         p.basename(target.path),
+        source: owner.$2,
       );
       Map<String, Object?> state = workspace.readState();
       Object? built = state['builtAt'];
       Object? size = state['sizeBytes'];
       usage.add(
         _WorkspaceUsage(
-          '${workspace.project}/${workspace.target}',
+          '${workspace.folder}/${workspace.target}',
           target,
           (built is String ? DateTime.tryParse(built) : null) ??
               DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),

@@ -48,8 +48,6 @@ wait
             'schema': 1,
             'id': 'sample',
             'name': 'Sample',
-            'sandbox': 'per-target',
-            'parallelTargets': true,
             'sourceDependencies': <String>[],
             'sourceRoot': p.dirname(source.path),
             'relativePath': 'sample',

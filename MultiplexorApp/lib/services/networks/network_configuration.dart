@@ -27,7 +27,7 @@ class NetworkConfigDocument {
           throw const FormatException('Configuration must be a mapping');
         }
         _data = yaml == null ? <String, Object?>{} : _map(yaml as Map);
-        _editor = YamlEditor(text.trim().isEmpty ? '{}\n' : text);
+        _editor = YamlEditor(text);
       case NetworkConfigFormat.toml:
         _data = TomlDocument.parse(text).toMap();
     }
@@ -94,10 +94,13 @@ class NetworkConfigDocument {
     for (int index = 0; index < segments.length - 1; index++) {
       final String segment = segments[index];
       if (!parent.containsKey(segment)) {
-        parent[segment] = <String, Object?>{};
-        _edit(
-          () => _editor?.update(segments.take(index + 1), <String, Object?>{}),
+        final Map<String, Object?> branch = _branch(
+          segments.skip(index + 1),
+          value,
         );
+        parent[segment] = branch;
+        _editYaml(segments.take(index + 1), branch);
+        return;
       }
       final Object? child = parent[segment];
       if (child is! Map<String, Object?>) {
@@ -108,7 +111,7 @@ class NetworkConfigDocument {
       parent = child;
     }
     parent[segments.last] = value;
-    _edit(() => _editor?.update(segments, value));
+    _editYaml(segments, value);
     if (format == NetworkConfigFormat.properties) _propertyChanges[key] = value;
   }
 
@@ -137,6 +140,30 @@ class NetworkConfigDocument {
       if (current is Map && current.isEmpty) remove(parent);
     }
   }
+
+  static Map<String, Object?> _branch(Iterable<String> path, Object? value) {
+    final List<String> segments = path.toList();
+    Object? node = value;
+    for (final String segment in segments.reversed) {
+      node = <String, Object?>{segment: node};
+    }
+    return node! as Map<String, Object?>;
+  }
+
+  void _editYaml(Iterable<String> path, Object? value) {
+    final YamlEditor? editor = _editor;
+    if (editor == null) return;
+    _edit(() {
+      if (editor.parseAt(const <Object>[]).value == null) {
+        editor.update(const <Object>[], _block(_branch(path, value)));
+      } else {
+        editor.update(path, _block(value));
+      }
+    });
+  }
+
+  static YamlNode _block(Object? value) =>
+      wrapAsYamlNode(value, collectionStyle: CollectionStyle.BLOCK);
 
   void _edit(void Function() operation) {
     try {

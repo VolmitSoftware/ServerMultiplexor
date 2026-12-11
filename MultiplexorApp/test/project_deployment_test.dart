@@ -5,6 +5,7 @@ import 'package:multiplexor/services/projects/project_remote.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_errors.dart';
 import 'package:multiplexor/services/projects/project_files.dart';
 import 'package:multiplexor/services/projects/project_model.dart';
+import 'package:multiplexor/services/projects/project_source.dart';
 import 'package:multiplexor/services/projects/project_store.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -1221,6 +1222,17 @@ class _TestStore extends ProjectStore {
   Directory runWork(String id) => Directory(p.join(workspace, 'work', id));
 
   @override
-  Directory artifactDirectory(String project, String target) =>
-      Directory(p.join(workspace, 'work', 'artifacts', project, target));
+  Directory artifactDirectory(
+    String project,
+    String target, {
+    String source = '',
+  }) => Directory(
+    p.join(
+      workspace,
+      'work',
+      'artifacts',
+      projectSourceFolder(project, source),
+      target,
+    ),
+  );
 }

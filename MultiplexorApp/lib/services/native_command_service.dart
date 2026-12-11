@@ -40,6 +40,7 @@ import 'minimal_log4j_config.dart';
 import 'monitor/metric_sample.dart';
 import 'native_console_terminal.dart';
 import 'network_operation_lock.dart';
+import 'networks/network_configuration.dart';
 import 'networks/network_definition.dart';
 import 'networks/network_store.dart';
 import 'networks/velocity_download.dart';
@@ -9895,42 +9896,13 @@ class NativeCommandService {
     File spigotConfig,
     String restartScript,
   ) {
-    final restartConfigLine = '  restart-script: $restartScript';
-    if (!spigotConfig.existsSync()) {
-      _writeTextAtomic(spigotConfig, 'settings:\n$restartConfigLine\n');
-      return;
-    }
-
-    final lines = spigotConfig.readAsLinesSync();
-    for (var i = 0; i < lines.length; i++) {
-      final line = lines[i];
-      if (!RegExp(r'^\s*restart-script\s*:').hasMatch(line)) {
-        continue;
-      }
-      final indent = RegExp(r'^(\s*)').firstMatch(line)?.group(1) ?? '';
-      final String updated = '${indent}restart-script: $restartScript';
-      if (lines[i] == updated) return;
-      lines[i] = updated;
-      _writeTextAtomic(spigotConfig, '${lines.join('\n')}\n');
-      return;
-    }
-
-    for (var i = 0; i < lines.length; i++) {
-      if (!RegExp(r'^settings\s*:\s*(?:#.*)?$').hasMatch(lines[i])) {
-        continue;
-      }
-      lines.insert(i + 1, restartConfigLine);
-      _writeTextAtomic(spigotConfig, '${lines.join('\n')}\n');
-      return;
-    }
-
-    final output = <String>[
-      ...lines,
-      if (lines.isNotEmpty && lines.last.trim().isNotEmpty) '',
-      'settings:',
-      restartConfigLine,
-    ];
-    _writeTextAtomic(spigotConfig, '${output.join('\n')}\n');
+    final NetworkConfigDocument document = NetworkConfigDocument(
+      NetworkConfigFormat.yaml,
+      spigotConfig.existsSync() ? spigotConfig.readAsStringSync() : '',
+    );
+    if (document.value('settings.restart-script') == restartScript) return;
+    document.set('settings.restart-script', restartScript);
+    _writeTextAtomic(spigotConfig, document.render());
   }
 
   void _instanceCreateBlank(
