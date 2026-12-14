@@ -171,7 +171,12 @@ void main() {
     expect(help, contains('--target <id,...>'));
     expect(help, contains('projects plan --targets <project:target,...>'));
     expect(help, contains('projects build --targets <project:target,...>'));
-    expect(help, contains('projects limits [--jobs <count>]'));
+    expect(
+      help,
+      contains(
+        'projects limits [--mode <auto|quiet|hold>] [--auto] [--jobs <count>]',
+      ),
+    );
     expect(help, contains('--workers <total-count>'));
     expect(help, contains('projects deploy [run] --to <name>'));
     expect(help, contains('--server <name|id>'));
@@ -183,7 +188,7 @@ void main() {
     expect(help, contains('Retry preserves the saved packaging mode'));
     expect(help, contains('--cache-size <GiB>'));
     expect(help, contains('Retry rebuilds the failed, blocked, interrupted'));
-    expect(help, contains('waits in a queue'));
+    expect(help, contains('queued runs share available workers and memory'));
     expect(help, isNot(contains('keep-downloads')));
     expect(help, contains('projects destinations [--json]'));
     expect(help, contains('destination <name> --remove'));

@@ -110,6 +110,13 @@ class FakeRcon {
     } while (offset < bytes.length);
   }
 
+  // Send EOF and keep reading until the pool closes its end of each socket.
+  Future<void> finishReplies() async {
+    for (final socket in _clients.toList()) {
+      await socket.close();
+    }
+  }
+
   Future<void> dropClients() async {
     final List<Socket> clients = List<Socket>.from(_clients);
     _clients.clear();

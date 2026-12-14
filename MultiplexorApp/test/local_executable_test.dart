@@ -42,7 +42,7 @@ void main() {
   );
 
   test(
-    'monitor snapshot lists every group without changing CLI profile',
+    'snapshot labels each server by consumer without changing CLI profile',
     () async {
       for (final String profile in <String>['plugin', 'forge']) {
         final ProcessResult create = await run(<String>[
@@ -81,14 +81,15 @@ void main() {
       ]);
       expect(frame.exitCode, 0, reason: '${frame.stderr}');
       final String output = frame.stdout.toString();
-      expect(output, contains('Plugins'));
-      expect(output, contains('Fabric'));
-      expect(output, contains('Forge'));
-      expect(output, contains('NeoForge'));
-      expect(output, contains('25571'));
-      expect(output, contains('25572'));
+      final servers = output.split('\n').where((line) => line.contains('demo'));
+      expect(servers, hasLength(2));
+      expect(servers.first, matches(r'demo\s+\[PLUGIN\].*25571'));
+      expect(servers.last, matches(r'demo\s+\[FORGE\].*25572'));
+      expect(output, isNot(contains('[FABRIC]')));
+      expect(output, isNot(contains('[NEOFORGE]')));
       expect(output, contains('PRIMARY'));
-      expect(output, contains('Create first server'));
+      expect(output, contains('+ NEW'));
+      expect(output, isNot(contains('Create first server')));
       expect(output, isNot(contains('\u001b')));
       expect((await run(<String>['consumer', 'current'])).stdout, 'plugin\n');
     },

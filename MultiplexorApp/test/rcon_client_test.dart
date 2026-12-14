@@ -252,10 +252,11 @@ void main() {
       expect(parseTps(first), closeTo(19.5, 0.001));
       expect(server.acceptCount, 1);
 
-      await server.dropClients();
-      // Give the pool a chance to observe the FIN before the next command so it
-      // reconnects cleanly rather than writing into a dead socket.
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await server.finishReplies();
+      await _waitUntil(
+        () => server.liveClientCount == 0,
+        describe: 'the pool to observe EOF and close its socket',
+      );
 
       final second = await pool.command(
         '127.0.0.1',

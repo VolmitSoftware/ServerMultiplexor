@@ -297,7 +297,7 @@ void main() {
       expect(line('Iris / bukkit'), contains('Iris / bukkit  worktree hydro'));
       expect(line('React / bukkit'), isNot(contains('branch')));
       expect(line('React / bukkit'), isNot(contains('worktree')));
-      expect(frame.join('\n'), contains('g source'));
+      expect(frame.last, contains('Ctrl+K commands'));
     },
   );
 
@@ -372,7 +372,7 @@ void main() {
       ),
       'working tree (fallback)',
     );
-    List<String> frame = renderProjectDashboard(
+    List<String> frame({required bool pinned}) => renderProjectDashboard(
       columns: 140,
       lines: 30,
       nodes: projectDashboardTree(rows, <String>{}),
@@ -380,13 +380,19 @@ void main() {
       limits: ProjectBuildLimits.defaults(),
       selected: 0,
       run: run,
+      pinnedRun: pinned,
       logs: const <String>[],
       notice: '',
       stale: false,
       theme: MonitorTheme.plainAscii(),
       now: DateTime.utc(2026),
     ).lines;
-    expect(frame[1], contains('/ Adapt branch dev aaaaaaaaa'));
+    final current = frame(pinned: false);
+    expect(current[1], contains('PROJECTS / 2 TARGETS'));
+    expect(current.join('\n'), contains('branch dev aaaaaaaaa'));
+    final history = frame(pinned: true);
+    expect(history[1], contains('HISTORY'));
+    expect(history[1], contains('/ Adapt branch dev aaaaaaaaa'));
   });
 
   test('g opens the source prompt for the selected project', () async {

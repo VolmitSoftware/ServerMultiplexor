@@ -1564,6 +1564,11 @@ void main() {
     terminal.input.add(const TermEvent(TermEventKind.char, char: '?'));
     await _until(() => terminal.output.contains('Project shortcuts'));
     terminal.input.addAll([
+      for (final c in 'select source'.split(''))
+        TermEvent(TermEventKind.char, char: c),
+    ]);
+    await _until(() => RegExp(r'Select source +g\b').hasMatch(terminal.output));
+    terminal.input.addAll([
       const TermEvent(TermEventKind.escape),
       const TermEvent(TermEventKind.ctrlK),
       for (final c in 'expand'.split(''))
