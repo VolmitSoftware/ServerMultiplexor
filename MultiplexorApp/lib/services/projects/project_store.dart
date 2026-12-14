@@ -8,6 +8,7 @@ import 'project_build_limits.dart';
 import 'package:path/path.dart' as p;
 
 import 'project_files.dart';
+import 'project_host.dart';
 import 'project_java_homes.dart';
 import 'project_model.dart';
 import 'project_process.dart';
@@ -621,11 +622,12 @@ class ProjectStore {
   }
 
   /// Registers every project under [path]. Projects whose build files match
-  /// the catalog keep their entry; the rest are read in parallel.
+  /// the catalog keep their entry. The rest share available host capacity.
   Future<List<BuildProject>> scan(
     String path,
     void Function(String) report, {
     int concurrency = 1,
+    Future<ProjectHostSample> Function(Set<int>)? probe,
   }) async {
     Directory requested = Directory(path);
     if (!requested.existsSync()) {
@@ -714,6 +716,7 @@ class ProjectStore {
         }
         final admission = ProjectAdmission(
           () => policy,
+          probe: probe,
           serverTps: recentServerTps,
           freeDiskBytes: () => projectFreeBytes(workDirectory.path),
         );

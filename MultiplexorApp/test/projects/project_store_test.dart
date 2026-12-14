@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:multiplexor/services/projects/project_files.dart';
+import 'package:multiplexor/services/projects/project_host.dart';
 import 'package:multiplexor/services/projects/project_model.dart';
 import 'package:multiplexor/services/projects/project_store.dart';
 import 'package:path/path.dart' as p;
@@ -174,9 +175,16 @@ void main() {
     File(p.join(directory.path, 'build.gradle')).writeAsStringSync('// $id');
     File wrapper = File(p.join(directory.path, 'gradlew'))
       ..writeAsStringSync('''#!/bin/sh
-printf 'start $id %s\\n' "\$(perl -MTime::HiRes=time -e 'printf "%d", time * 1000')" >> '${calls.path}'
-sleep 1
-printf 'end $id %s\\n' "\$(perl -MTime::HiRes=time -e 'printf "%d", time * 1000')" >> '${calls.path}'
+echo 'start $id' >> '${calls.path}'
+if [ -f '${calls.path}.parallel' ]; then
+  remaining=200
+  while [ "\$(grep -c '^start ' '${calls.path}')" -lt 2 ]; do
+    remaining=\$((remaining - 1))
+    [ "\$remaining" -gt 0 ] || { echo 'Second scan never started' >&2; exit 1; }
+    sleep 0.05
+  done
+fi
+echo 'end $id' >> '${calls.path}'
 printf '%s\\n' 'MULTIPLEXOR_PROJECT=${jsonEncode(declaration(id))}'
 ''');
     expect(Process.runSync('chmod', <String>['755', wrapper.path]).exitCode, 0);
@@ -188,31 +196,25 @@ printf '%s\\n' 'MULTIPLEXOR_PROJECT=${jsonEncode(declaration(id))}'
       File calls = File(p.join(fixture.path, 'calls.log'));
       source('alpha', calls);
       source('beta', calls);
+      // Both wrappers must start before either exits. Give the scheduler a
+      // healthy sample even when other tests are using the runner's memory.
+      final parallel = File('${calls.path}.parallel')..createSync();
       List<BuildProject> first = await store.scan(
         p.join(fixture.path, 'sources'),
         (_) {},
         concurrency: 2,
+        probe: (_) async =>
+            const ProjectHostSample(4, 16384, 12288, false, 10, {}),
       );
+      parallel.deleteSync();
       expect(first.map((BuildProject project) => project.id), <String>[
         'alpha',
         'beta',
       ]);
       List<String> lines = calls.readAsLinesSync();
       expect(lines, hasLength(4));
-      int startOf(String id) => int.parse(
-        lines
-            .singleWhere((String line) => line.startsWith('start $id'))
-            .split(' ')
-            .last,
-      );
-      int endOf(String id) => int.parse(
-        lines
-            .singleWhere((String line) => line.startsWith('end $id'))
-            .split(' ')
-            .last,
-      );
-      expect(startOf('beta'), lessThan(endOf('alpha')));
-      expect(startOf('alpha'), lessThan(endOf('beta')));
+      expect(lines.take(2), unorderedEquals(['start alpha', 'start beta']));
+      expect(lines.skip(2), unorderedEquals(['end alpha', 'end beta']));
       calls.deleteSync();
       List<String> reports = <String>[];
       List<BuildProject> unchanged = await store.scan(
