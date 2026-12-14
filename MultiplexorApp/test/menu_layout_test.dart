@@ -589,7 +589,7 @@ void main() {
   });
 
   group('renderMenuRows', () {
-    test('boxes the entries between a top and a bottom border', () {
+    test('separates the menu surface from its heading and shortcuts', () {
       final List<MenuEntry<String>> entries = menuEntries();
       final List<String> rows = renderMenuRows<String>(
         entries,
@@ -601,13 +601,57 @@ void main() {
         theme: colorTheme(),
       );
       expect(rows, hasLength(entries.length + 2));
-      expect(Ansi.strip(rows.first), startsWith('┌─ '));
-      expect(Ansi.strip(rows.last), startsWith('└─ '));
+      expect(rows.first, contains(colorTheme().canvas));
+      expect(rows.last, contains(colorTheme().canvas));
       for (final String row in rows.sublist(1, rows.length - 1)) {
-        expect(Ansi.strip(row), startsWith('│ '));
-        expect(Ansi.strip(row), endsWith(' │'));
+        expect(Ansi.strip(row), startsWith('  '));
+        expect(Ansi.strip(row), endsWith('  '));
+        expect(
+          row,
+          anyOf(
+            contains(colorTheme().panel),
+            contains(colorTheme().selectionBar),
+          ),
+        );
       }
     });
+
+    test(
+      'spaced menu rows use one click target per option, skipping headings',
+      () {
+        final entries = menuEntries();
+        final window = MenuWindow.all(entries.length);
+        for (final (slots, height) in [(5, 1), (10, 2), (20, 3)]) {
+          expect(menuItemHeight(entries.length, 3, slots), height);
+          final rows = renderMenuRows(
+            entries,
+            selected: 1,
+            title: menuTitle,
+            hint: menuHint,
+            footer: null,
+            columns: 76,
+            theme: colorTheme(),
+            itemHeight: height,
+          );
+          expect(rows.length, 4 + 3 * height);
+          int? at(int offset) => menuEntryAtRow(
+            row: 7 + offset,
+            frameTop: 7,
+            window: window,
+            entries: entries,
+            itemHeight: height,
+          );
+          for (int y = 2; y < 2 + height; y++) {
+            expect(at(y), 1);
+            expect(rows[y], contains(colorTheme().selectionBar));
+          }
+          expect(at(2 + height), 2);
+          expect(at(3 + height), 3);
+          expect(at(rows.length - 2), 4);
+          expect(at(rows.length - 1), isNull);
+        }
+      },
+    );
 
     test('inlays the uppercased menu title in the top border', () {
       final List<String> rows = renderMenuRows<String>(
@@ -654,8 +698,8 @@ void main() {
       );
       expect(rows, hasLength(entries.length + 3));
       expect(Ansi.strip(rows[rows.length - 2]), contains('auto-refresh'));
-      expect(Ansi.strip(rows[rows.length - 2]), startsWith('│ '));
-      expect(Ansi.strip(rows.last), startsWith('└─ '));
+      expect(rows[rows.length - 2], contains(colorTheme().panel));
+      expect(rows.last, contains(colorTheme().canvas));
     });
 
     // A row that reaches the final column soft-wraps into a second terminal

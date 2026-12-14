@@ -81,6 +81,22 @@ void main() {
     },
   );
 
+  test('automatic dashboard builds inherit the allocator', () async {
+    expect(await prompt('build', ['1'], options: ['auto']), [
+      'build',
+      '--targets',
+      'wormholes:bukkit,wormholes:fabric',
+      '--packaging',
+      'compact',
+    ]);
+    expect(await prompt('limits', ['a']), ['limits', '--auto']);
+  });
+
+  test('governor controls preserve the current limits', () async {
+    expect(await prompt('limits', ['w']), ['limits', '--mode', 'quiet']);
+    expect(await prompt('limits', ['h']), ['limits', '--mode', 'hold']);
+  });
+
   test('local packaging and reuse toggles retain the checked scope', () async {
     expect(await prompt('build', <String>['5', '6', '1']), <String>[
       'build',

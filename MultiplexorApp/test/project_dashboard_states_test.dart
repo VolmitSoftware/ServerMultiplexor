@@ -124,26 +124,29 @@ void main() {
     expect(rows['forge']!.time(now), '1d ago');
   });
 
-  test('a run waiting behind the running build is shown as queued', () {
-    Map<String, Object?> next = <String, Object?>{
-      'id': 'run-next',
-      'status': 'queued',
-      'jobs': <Object?>[_job('forge', 'queued'), _job('fabric', 'queued')],
-    };
-    Map<String, ProjectDashboardRow> rows = <String, ProjectDashboardRow>{
-      for (ProjectDashboardRow row in projectDashboardRows(
-        catalog,
-        next,
-        earlier: <Map<String, Object?>>[building, yesterday],
-      ))
-        row.target: row,
-    };
-    expect(rows['forge']!.displayStatus, 'queued');
-    expect(rows['forge']!.detail, 'after the running build');
-    expect(rows['forge']!.current, isTrue);
-    // Queued twice: the running build reaches it first.
-    expect(rows['fabric']!.runId, 'run-now');
-  });
+  test(
+    'an independently queued run stays visible alongside an active build',
+    () {
+      Map<String, Object?> next = <String, Object?>{
+        'id': 'run-next',
+        'status': 'queued',
+        'jobs': <Object?>[_job('forge', 'queued'), _job('fabric', 'queued')],
+      };
+      Map<String, ProjectDashboardRow> rows = <String, ProjectDashboardRow>{
+        for (ProjectDashboardRow row in projectDashboardRows(
+          catalog,
+          next,
+          earlier: <Map<String, Object?>>[building, yesterday],
+        ))
+          row.target: row,
+      };
+      expect(rows['forge']!.displayStatus, 'queued');
+      expect(rows['forge']!.detail, 'waiting for a free slot');
+      expect(rows['forge']!.current, isTrue);
+      // Queued twice: the running build reaches it first.
+      expect(rows['fabric']!.runId, 'run-now');
+    },
+  );
 
   test('jobs a dead run left open read interrupted', () {
     ProjectDashboardRow row = projectDashboardRows(catalog, <String, Object?>{
@@ -279,7 +282,7 @@ void main() {
           allOf(
             contains(' 1/3 '),
             contains('queued: iris:fabric'),
-            contains('then 1 run waiting (1 target)'),
+            contains('1 run waiting (1 target)'),
           ),
         );
         expect(
@@ -291,7 +294,7 @@ void main() {
             endsWith('40s'),
           ),
         );
-        expect(frame.lines[4], startsWith('p Limits: 1 jobs'));
+        expect(frame.lines[4], startsWith('p Limits: 1 job '));
         // The tree starts below the activity lines, and clicks follow it.
         int row = frame.targetRows.keys.single;
         expect(frame.lines[row], contains('Iris (4)'));
@@ -325,6 +328,65 @@ void main() {
     expect(frame.targetRows, isNotEmpty);
   });
 
+  test('scheduler snapshot shows live workers and admission reasons', () {
+    for (final size in [(100, 16), (48, 8)]) {
+      final frame = renderProjectDashboard(
+        columns: size.$1,
+        lines: size.$2,
+        nodes: [],
+        checked: {},
+        limits: ProjectBuildLimits.defaults(),
+        selected: 0,
+        run: building,
+        logs: [],
+        notice: '',
+        stale: false,
+        theme: MonitorTheme.plain(),
+        now: now,
+        allocation: {
+          'running': 5,
+          'workersUsed': 15,
+          'workers': 16,
+          'ready': 3,
+          'waiting': {'memory pressure': 3},
+        },
+      );
+      final text = frame.lines.join(' ').replaceAll(RegExp(r' +'), ' ');
+      expect(text, contains('5 targets running · 15/16 workers · 3 ready'));
+      expect(text, contains('3 memory pressure'));
+    }
+  });
+
+  test('a pending throttle leaves the running allocation visible', () {
+    final frame = renderProjectDashboard(
+      columns: 120,
+      lines: 24,
+      nodes: [],
+      checked: {},
+      selected: 0,
+      limits: ProjectBuildLimits.defaults(),
+      run: building,
+      logs: [],
+      notice: '',
+      stale: false,
+      theme: MonitorTheme.plain(),
+      now: now,
+      allocation: {
+        'running': 1,
+        'workersUsed': 2,
+        'workers': 2,
+        'ready': 3,
+        'nextWorkers': 1,
+        'taskSlots': 1,
+        'reason': 'quiet',
+        'waitingTasks': [':test'],
+      },
+    );
+    final text = frame.lines.join(' ');
+    expect(text, contains('quiet · Waiting :test · next 1 · 1 task slot'));
+    expect(text, contains('2/2 workers'));
+  });
+
   test('the reuse switch is always on screen', () {
     String limits(bool reuse) => renderProjectDashboard(
       columns: 100,
@@ -340,7 +402,7 @@ void main() {
       stale: false,
       theme: MonitorTheme.plainAscii(),
       now: now,
-    ).lines[2];
+    ).lines.join('\n');
     expect(limits(false), contains('u Reuse: off'));
     expect(
       limits(true),

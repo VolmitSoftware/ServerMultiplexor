@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -49,6 +50,28 @@ class RecoverySnapshot {
     visit(source.path, destination.path, <String>{});
   }
 
+  static String fileHash(File file) {
+    late Digest digest;
+    final hash = sha256.startChunkedConversion(
+      ChunkedConversionSink<Digest>.withCallback(
+        (items) => digest = items.single,
+      ),
+    );
+    final input = file.openSync();
+    final buffer = Uint8List(256 * 1024);
+    try {
+      while (true) {
+        final count = input.readIntoSync(buffer);
+        if (count == 0) break;
+        hash.addSlice(buffer, 0, count, false);
+      }
+      hash.close();
+      return digest.toString();
+    } finally {
+      input.closeSync();
+    }
+  }
+
   static List<Map<String, Object>> entries(Directory root) {
     final List<Map<String, Object>> result = <Map<String, Object>>[];
     for (final FileSystemEntity entry in root.listSync(
@@ -66,7 +89,7 @@ class RecoverySnapshot {
           'path': relative,
           'type': 'file',
           'size': file.lengthSync(),
-          'sha256': sha256.convert(file.readAsBytesSync()).toString(),
+          'sha256': fileHash(file),
         });
       } else if (type == FileSystemEntityType.directory) {
         result.add(<String, Object>{'path': relative, 'type': 'directory'});

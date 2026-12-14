@@ -139,6 +139,16 @@ int selectedMetadataRowCount({
   inner: inner,
 ).length;
 
+Iterable<String> selectedMetadataText({
+  required MonitorSnapshot snapshot,
+  required String instance,
+  required int width,
+}) => _selectedMetadataLines(
+  snapshot: snapshot,
+  instance: instance,
+  inner: width,
+).map((line) => line.text);
+
 List<_SelectedMetadataLine> _selectedMetadataLines({
   required MonitorSnapshot snapshot,
   required String instance,
@@ -569,7 +579,7 @@ const int _colNameMinWidth = 10;
   if (needed() > inner) {
     widths[_TableColumn.name] = _clampInt(
       widths[_TableColumn.name]! - (needed() - inner),
-      _colNameMinWidth,
+      grouped ? 19 : _colNameMinWidth,
       widths[_TableColumn.name]!,
     );
   }
@@ -598,7 +608,7 @@ const int _colNameMinWidth = 10;
   return (columns: columns, widths: widths);
 }
 
-MonitorPanelRender renderGroupedServerList({
+MonitorPanelRender renderLocalServerList({
   required MonitorSnapshot snapshot,
   required int selectedIndex,
   required int rows,
@@ -608,13 +618,10 @@ MonitorPanelRender renderGroupedServerList({
   required DateTime windowStart,
   required DateTime windowEnd,
   Set<String> checkedInstances = const <String>{},
-  String? focusedGroup,
   String? hoveredId,
 }) {
   String? selectedInstance =
-      focusedGroup == null &&
-          selectedIndex >= 0 &&
-          selectedIndex < snapshot.instances.length
+      selectedIndex >= 0 && selectedIndex < snapshot.instances.length
       ? snapshot.instances[selectedIndex]
       : null;
   ({List<_TableColumn> columns, Map<_TableColumn, int> widths}) plan =
@@ -623,11 +630,10 @@ MonitorPanelRender renderGroupedServerList({
         grouped: true,
         networkTree: snapshot.networkRows.isNotEmpty,
       );
-  List<MonitorConsumerGroup> groups = planMonitorConsumerGroups(
-    snapshot: snapshot,
-    rows: rows,
-    selectedInstance: selectedInstance,
-  );
+  final names = snapshot.instances;
+  final slots = math.max(0, rows - 3);
+  final start = (selectedIndex - slots + 1).clamp(0, names.length);
+  final end = math.min(names.length, start + slots);
   int checkedCount = snapshot.instances.where(checkedInstances.contains).length;
   List<String> output = <String>[
     '  ${_tableHeaderRow(plan: plan, theme: theme, selectionMark: checkedCount == 0
@@ -646,119 +652,91 @@ MonitorPanelRender renderGroupedServerList({
         kind: MonitorHitKind.checkbox,
       ),
   ];
-  for (MonitorConsumerGroup group in groups) {
-    int groupTop = topRow + output.length;
-    String id = '$groupNewHitPrefix${group.consumer.shortName}';
-    bool focused = focusedGroup == group.consumer.shortName;
-    bool active = focused || group.instances.contains(selectedInstance);
-    bool empty = group.instances.isEmpty;
-    String badge = empty ? '[+ Create first server]' : '[+ New]';
-    String title =
-        '${focused ? '${theme.glyphs.selector} ' : ''}'
-        '${monitorConsumerLabel(group.consumer)}';
-    if (group.collapsed) {
-      title += ' (${group.instances.length})';
-    } else if (group.visibleInstances.length < group.instances.length) {
-      title +=
-          ' ${group.offset + 1}-${group.offset + group.visibleInstances.length}'
-          '/${group.instances.length}';
-    }
-    if (snapshot.networkTopologyStale &&
-        group.instances.any(snapshot.networkRows.containsKey)) {
-      title += ' · NETWORKS STALE';
-    }
-    List<String> content = <String>[];
-    for (String instance in group.visibleInstances) {
-      int row = groupTop + content.length + 1;
-      hitboxes.addAll(<MonitorHitbox>[
+  final content = <String>[];
+  for (int i = start; i < end; i++) {
+    final instance = names[i];
+    final row = topRow + 2 + content.length;
+    hitboxes.addAll(<MonitorHitbox>[
+      MonitorHitbox(
+        id: '$serverHitPrefix$instance',
+        row: row,
+        colStart: 0,
+        colEnd: width,
+        kind: MonitorHitKind.serverRow,
+      ),
+      MonitorHitbox(
+        id: '$serverCheckHitPrefix$instance',
+        row: row,
+        colStart: 2,
+        colEnd: 5,
+        kind: MonitorHitKind.checkbox,
+      ),
+      if (plan.columns.contains(_TableColumn.primary))
         MonitorHitbox(
-          id: '$serverHitPrefix$instance',
+          id: '$primaryHitPrefix$instance',
           row: row,
-          colStart: 0,
-          colEnd: width,
-          kind: MonitorHitKind.serverRow,
-        ),
-        MonitorHitbox(
-          id: '$serverCheckHitPrefix$instance',
-          row: row,
-          colStart: 2,
-          colEnd: 5,
+          colStart: width - 9,
+          colEnd: width - 2,
           kind: MonitorHitKind.checkbox,
         ),
-        if (plan.columns.contains(_TableColumn.primary))
-          MonitorHitbox(
-            id: '$primaryHitPrefix$instance',
-            row: row,
-            colStart: width - 9,
-            colEnd: width - 2,
-            kind: MonitorHitKind.checkbox,
-          ),
-      ]);
-      content.add(
-        _serverTableRow(
-          plan: plan,
-          instance: snapshot.displayNameFor(instance),
-          network: snapshot.networkRows[instance],
-          latest: snapshot.latestFor(instance),
-          history: snapshot.historyFor(instance),
-          selected: selectedInstance == instance,
-          checked: checkedInstances.contains(instance),
-          checkboxHovered: hoveredId == '$serverCheckHitPrefix$instance',
-          hovered: hoveredId == '$serverHitPrefix$instance',
-          active: snapshot.isPrimary(instance),
-          primaryHovered: hoveredId == '$primaryHitPrefix$instance',
-          port: snapshot.portFor(instance),
-          theme: theme,
-          windowStart: windowStart,
-          windowEnd: windowEnd,
-        ),
-      );
-    }
-    while (content.length < group.contentRows) {
-      hitboxes.add(
-        MonitorHitbox(
-          id: 'group:area:${group.consumer.shortName}:${content.length}',
-          row: groupTop + content.length + 1,
-          colStart: 0,
-          colEnd: width,
-          kind: MonitorHitKind.listArea,
-        ),
-      );
-      content.add('');
-    }
-    List<String> panel = renderPanel(
-      title: title,
-      badge: badge,
-      styledBadge: theme.paint(
-        badge,
-        focused || hoveredId == id ? theme.accent : theme.text,
+    ]);
+    final line = _serverTableRow(
+      plan: plan,
+      instance: snapshot.displayNameFor(instance),
+      network: null,
+      tag: monitorConsumerTag(snapshot.consumerFor(instance), theme),
+      latest: snapshot.latestFor(instance),
+      pending: snapshot.pending[instance],
+      history: snapshot.historyFor(instance),
+      selected: selectedInstance == instance,
+      checked: checkedInstances.contains(instance),
+      checkboxHovered: hoveredId == '$serverCheckHitPrefix$instance',
+      hovered: hoveredId == '$serverHitPrefix$instance',
+      active: snapshot.isPrimary(instance),
+      primaryHovered: hoveredId == '$primaryHitPrefix$instance',
+      port: snapshot.portFor(instance),
+      theme: theme,
+      windowStart: windowStart,
+      windowEnd: windowEnd,
+    );
+    final focused =
+        selectedInstance == instance ||
+        hoveredId == '$serverHitPrefix$instance';
+    content.add(
+      theme.surface(
+        line,
+        focused
+            ? theme.selectionBar
+            : i.isEven
+            ? theme.panel
+            : theme.alternateRow,
       ),
+    );
+  }
+  while (content.length < slots) {
+    hitboxes.add(
+      MonitorHitbox(
+        id: 'servers:area:${content.length}',
+        row: topRow + 2 + content.length,
+        colStart: 0,
+        colEnd: width,
+        kind: MonitorHitKind.listArea,
+      ),
+    );
+    content.add('');
+  }
+  output.addAll(
+    renderPanel(
+      title: snapshot.networkTopologyStale
+          ? 'SERVERS / NETWORKS STALE'
+          : 'SERVERS',
+      badge: names.length > slots ? '${start + 1}-$end/${names.length}' : null,
       content: content,
       width: width,
       theme: theme,
-      emphasis: active ? PanelEmphasis.active : PanelEmphasis.normal,
-    );
-    if (empty || group.collapsed) {
-      output.add(panel.first);
-    } else {
-      output.addAll(panel);
-    }
-    hitboxes.add(
-      MonitorHitbox(
-        id: id,
-        row: groupTop,
-        colStart: empty ? 0 : width - badge.length - 3,
-        colEnd: empty ? width : width - 3,
-        kind: MonitorHitKind.button,
-      ),
-    );
-  }
-  while (output.length < rows) {
-    output.add('');
-  }
+    ),
+  );
   if (output.length > rows) {
-    // Even folded groups overflow a frame this short: keep the frame's own
-    // rows below the list (bars, footer) by clipping the list itself.
     final int bottom = topRow + rows;
     return MonitorPanelRender(
       rows: output.sublist(0, rows < 0 ? 0 : rows),
@@ -896,6 +874,7 @@ MonitorPanelRender renderServerList({
         instance: snapshot.displayNameFor(instance),
         network: snapshot.networkRows[instance],
         latest: snapshot.latestFor(instance),
+        pending: snapshot.pending[instance],
         history: snapshot.historyFor(instance),
         selected: index == selectedIndex,
         checked: checkedInstances.contains(instance),
@@ -976,6 +955,8 @@ String _serverTableRow({
   required MonitorTheme theme,
   required DateTime windowStart,
   required DateTime windowEnd,
+  String? tag,
+  String? pending,
   bool primaryHovered = false,
   int? port,
 }) {
@@ -1027,12 +1008,20 @@ String _serverTableRow({
                 !plan.columns.contains(_TableColumn.primary)
             ? ' *'
             : '';
+        if (pending != null && !plan.columns.contains(_TableColumn.state)) {
+          final room = cellWidth - pending.length - 1;
+          row.write(theme.paint(_fitCell(monitorPlainText(label), room), tone));
+          row.write(theme.paint(' $pending', theme.warn));
+          break;
+        }
+        final tagWidth = tag == null ? 0 : 11;
         row.write(
           theme.paint(
-            '${_fitCell(monitorPlainText(label), cellWidth - activeMark.length)}$activeMark',
+            '${_fitCell(monitorPlainText(label), cellWidth - activeMark.length - tagWidth)}$activeMark',
             tone,
           ),
         );
+        if (tag != null) row.write(Ansi.padVisible(' $tag', tagWidth));
       case _TableColumn.port:
         row.write(
           theme.paint(
@@ -1047,7 +1036,10 @@ String _serverTableRow({
       case _TableColumn.state:
         final String tone = live ? theme.statusTone(state) : theme.faint;
         row.write(
-          theme.paint(_fitCell(monitorStateText(latest), cellWidth), tone),
+          theme.paint(
+            _fitCell(pending ?? monitorStateText(latest), cellWidth),
+            pending == null ? tone : theme.warn,
+          ),
         );
       case _TableColumn.primary:
         row.write(
@@ -1189,7 +1181,7 @@ MonitorPanelRender renderSelectedPanel({
   );
   final String title = snapshot.displayNameFor(instance).toUpperCase();
   final String badge = operationBlockReason == null
-      ? '${monitorStateText(latest)} · ${rangeLabel(range)}'
+      ? '${snapshot.pending[instance] ?? monitorStateText(latest)} · ${rangeLabel(range)}'
       : 'BLOCKED · ${rangeLabel(range)}';
 
   final int contentRows = rows < 2 ? 0 : rows - 2;
@@ -1214,6 +1206,7 @@ MonitorPanelRender renderSelectedPanel({
           theme: theme,
           range: range,
           now: now,
+          showConsole: snapshot.groupedLocal,
           logLines: logLines,
         )
       : <String>[if (primaryRows > 0) _idleRow(latest: latest, theme: theme)];
@@ -1273,6 +1266,7 @@ List<String> _liveCard({
   required MonitorTheme theme,
   required Duration range,
   required DateTime now,
+  required bool showConsole,
   List<String>? logLines,
 }) {
   if (contentRows < _minChartRows) {
@@ -1304,6 +1298,16 @@ List<String> _liveCard({
   // A tall card narrower than its charts stacks the rest in further rows of
   // the same width, keeping room for the log tail below them.
   final int maxStacks = (candidates.length + fit - 1) ~/ fit;
+  // A captured input prompt can otherwise fill the entire one-line preview.
+  if (showConsole && logLines != null) {
+    final last = logLines.lastIndexWhere((line) {
+      final text = line.trim();
+      return text.isNotEmpty && text != '>';
+    });
+    if (last >= 0 && last < logLines.length - 1) {
+      logLines = logLines.sublist(0, last + 1);
+    }
+  }
   final bool hasLog = logLines != null && logLines.isNotEmpty;
   final int stackRoom = contentRows - 3 - (hasLog ? _stackLogReserve : 0);
   final int stacks = _clampInt(
@@ -1319,6 +1323,15 @@ List<String> _liveCard({
     for (final List<_CardChart> row in rowsOfCharts) ...row,
   ];
 
+  // The home screen keeps the latest console output alongside the charts.
+  // A single line fits even at 80x24, with more available in taller windows.
+  final int logReserve = !hasLog
+      ? 0
+      : stacks > 1
+      ? _stackLogReserve
+      : showConsole
+      ? (contentRows - _minChartRows - 1).clamp(0, 6)
+      : 0;
   bool labels = true;
   bool blank = true;
   bool facts = true;
@@ -1326,7 +1339,7 @@ List<String> _liveCard({
   int chartRowsLeft() =>
       (contentRows -
           (stacks - 1) -
-          (stacks > 1 && hasLog ? _stackLogReserve : 0) -
+          logReserve -
           (labels ? stacks : 0) -
           (blank ? 1 : 0) -
           (facts ? 1 : 0) -
@@ -1334,6 +1347,7 @@ List<String> _liveCard({
       stacks;
   if (chartRowsLeft() < _minChartRows) blank = false;
   if (chartRowsLeft() < _minChartRows) facts = false;
+  if (logReserve > 0 && chartRowsLeft() < _minChartRows) network = false;
   if (chartRowsLeft() < _minChartRows) labels = false;
   if (chartRowsLeft() < _minChartRows) network = false;
   final int chartRows = _clampInt(chartRowsLeft(), 0, _maxChartRows);
@@ -1423,12 +1437,25 @@ List<String> _liveCard({
     );
   }
   final int logRows = contentRows - content.length;
-  if (logLines != null && logLines.isNotEmpty && logRows >= _minLogRows) {
+  if (showConsole && hasLog && logRows > 0 && logRows < _minLogRows) {
+    final tail = logLines.skip(math.max(0, logLines.length - logRows));
+    for (final line in tail) {
+      content.add(
+        theme.paint('LOG  ', theme.accent) +
+            theme.paint(
+              Ansi.clipVisible(monitorPlainText(line), inner - 5),
+              theme.muted,
+            ),
+      );
+    }
+  } else if (hasLog && logRows >= _minLogRows) {
     content
       ..add('')
       ..add(
         theme.paint(
-          'LOG ${theme.glyphs.frameH * (inner - 4 < 0 ? 0 : inner - 4)}',
+          showConsole
+              ? 'CONSOLE LOG ${theme.glyphs.frameH * math.max(0, inner - 12)}'
+              : 'LOG ${theme.glyphs.frameH * math.max(0, inner - 4)}',
           theme.faint,
         ),
       );
@@ -1783,7 +1810,7 @@ String _idleRow({required MetricSample? latest, required MonitorTheme theme}) {
       : theme.statusTone(latest.state);
   final String hint = latest == null
       ? 'waiting for a first sample'
-      : 'START to launch';
+      : 'Enter for actions';
   return '${theme.paint(state, tone)}${theme.paint(' · $hint', theme.faint)}';
 }
 

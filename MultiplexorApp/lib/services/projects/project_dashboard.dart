@@ -2,7 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import '../../utils/terminal/command_palette.dart';
 import '../../utils/terminal/frame_patch.dart';
+import '../../utils/terminal/nebula.dart';
+import '../../utils/prompt/prompt_layer.dart';
 import '../../utils/terminal/term_events.dart';
 import '../../utils/terminal/term_io.dart';
 import '../../utils/terminal/button.dart';
@@ -28,22 +31,26 @@ typedef ProjectDashboardPrompt =
     );
 
 class ProjectDashboard {
-  ProjectDashboard({required ProjectBuildService service})
-    : this.withCallbacks(
-        loadCatalog: service.catalog,
-        loadStatus: service.status,
-        loadLimits: service.limits,
-        loadDestinations: service.destinations,
-        loadRetained: service.store.retainedTargets,
-        loadSources: service.store.sourceSelections,
-        resolveSource: service.currentSource,
-        loadState: service.store.dashboardState,
-        saveState: service.store.saveDashboardState,
-        command: service.command,
-        remote: PterodactylProjectRemote(service.store.workspace),
-      );
+  ProjectDashboard({
+    required ProjectBuildService service,
+    String? initialTarget,
+  }) : this.withCallbacks(
+         initialTarget: initialTarget,
+         loadCatalog: service.catalog,
+         loadStatus: service.status,
+         loadLimits: service.limits,
+         loadDestinations: service.destinations,
+         loadRetained: service.store.retainedTargets,
+         loadSources: service.store.sourceSelections,
+         resolveSource: service.currentSource,
+         loadState: service.store.dashboardState,
+         saveState: service.store.saveDashboardState,
+         command: service.command,
+         remote: PterodactylProjectRemote(service.store.workspace),
+       );
 
   ProjectDashboard.withCallbacks({
+    this.initialTarget,
     required List<Map<String, Object?>> Function() loadCatalog,
     required Map<String, Object?> Function() loadStatus,
     required ProjectDashboardCommand command,
@@ -86,6 +93,8 @@ class ProjectDashboard {
        _refreshInterval = refreshInterval,
        _yieldInterval = yieldInterval;
 
+  final String? initialTarget;
+  Map<String, Object?> _allocation = {};
   final List<Map<String, Object?>> Function() _loadCatalog;
   final Map<String, Object?> Function() _loadStatus;
   final ProjectBuildLimits Function() _loadLimits;
@@ -134,8 +143,15 @@ class ProjectDashboard {
   String? _selectedKey;
   String? _runId;
   String? _previousFrame;
-  String _noticeText =
-      'Builds run independently. Closing this view leaves them running.';
+  NebulaLayer? _background;
+  final _motion = Stopwatch();
+  int _lastTick = -1;
+  String _noticeText = '';
+  DateTime? _noticeUntil;
+  String? _lastFailure;
+  bool _showIdleOutput = false;
+  CommandPalette? _palette;
+  String? _paletteTarget;
   bool _dirty = true;
   int _drawnSecond = -1;
   DateTime? _lastRefresh;
@@ -159,6 +175,7 @@ class ProjectDashboard {
   String get _notice => _noticeText;
   set _notice(String value) {
     if (value == _noticeText) return;
+    _noticeUntil = DateTime.now().add(const Duration(seconds: 5));
     _noticeText = value;
     _dirty = true;
   }
@@ -185,6 +202,7 @@ class ProjectDashboard {
     _restoreState();
     try {
       _terminal.activate();
+      _motion.start();
       while (_active) {
         _refresh();
         _readLogs();
@@ -203,6 +221,7 @@ class ProjectDashboard {
       _active = false;
     } finally {
       _active = false;
+      _motion.stop();
       _persistState(force: true);
       _terminal.restore();
       // Builds run detached, but scans and deliveries run in this process,
@@ -271,13 +290,16 @@ class ProjectDashboard {
     _lastRefresh = now;
     try {
       List<Map<String, Object?>> catalog = _loadCatalog();
-      Object? rawRuns = _loadStatus()['runs'];
+      final status = _loadStatus();
+      Object? rawRuns = status['runs'];
+      final allocation = status['allocation'];
       ProjectBuildLimits limits = _loadLimits();
       List<Map<String, Object?>> destinations = _loadDestinations();
       Set<String> retained = _loadRetained();
       Map<String, ProjectDashboardSource> sources = _sourceTracker.poll(now);
       String extras = jsonEncode(<Object?>[
         limits.toJson(),
+        allocation,
         destinations,
         _runId,
         retained.toList()..sort(),
@@ -304,6 +326,7 @@ class ProjectDashboard {
       _dirty = true;
       _catalog = projectDashboardCatalog(catalog);
       _limits = limits;
+      _allocation = allocation is Map<String, Object?> ? allocation : {};
       _sources = sources;
       _destinations = destinations;
       _runs = runs;
@@ -350,6 +373,16 @@ class ProjectDashboard {
       _knownBranches
         ..clear()
         ..addAll(branches);
+      if (_firstRefresh && initialTarget != null) {
+        final target = projectDashboardTree(
+          _rows,
+          {},
+        ).where((node) => node.key == initialTarget).firstOrNull;
+        if (target != null) {
+          _collapsed.removeAll(target.ancestors);
+          _selectedKey = target.key;
+        }
+      }
       _savedExpanded = <String>{};
       _firstRefresh = false;
       _rebuildTree();
@@ -384,7 +417,19 @@ class ProjectDashboard {
     for (Map<String, Object?> run in runs) {
       String id = projectText(run['id']);
       if (!_activeRuns.contains(id) || active.contains(id)) continue;
-      _notice = _finishedText(run);
+      final result = _finishedText(run);
+      if (const {'failed', 'interrupted'}.contains(run['status']) ||
+          projectMaps(run['jobs']).any(
+            (job) => const {
+              'failed',
+              'blocked',
+              'interrupted',
+            }.contains(job['status']),
+          )) {
+        _errorNotice(result);
+      } else {
+        _notice = result;
+      }
     }
     _activeRuns = active;
   }
@@ -449,6 +494,7 @@ class ProjectDashboard {
     String? nextKey = _nodes.isEmpty ? null : _nodes[_selected].key;
     if (nextKey != _selectedKey) {
       _logs = <String>[];
+      _summary = null;
       _logsShown = null;
       _lastLogRead = null;
       _logOffset = 0;
@@ -470,6 +516,16 @@ class ProjectDashboard {
       ProjectDashboardSource? source = node.isProject
           ? _sources[node.project]
           : null;
+      if (!_showIdleOutput &&
+          _runId == null &&
+          source?.warning == null &&
+          !node.targets.any(
+            (row) =>
+                row.active || row.error.isNotEmpty || row.warning.isNotEmpty,
+          )) {
+        _logs = [];
+        return;
+      }
       _logs = <String>[
         '${node.displayLabel}: ${node.buildKeys.where(_checked.contains).length}'
             ' / ${node.buildKeys.length} targets checked',
@@ -508,9 +564,18 @@ class ProjectDashboard {
             tone: ProjectSummaryTone.note,
           )
         : projectSourceSummary(node.depth == 0 ? _sources[node.project] : null);
+    final details = row.allocationDetails;
+    if (details.isNotEmpty) {
+      final summary = _summary;
+      _summary = (
+        title: summary?.title ?? details.first,
+        lines: [...?summary?.lines, ...details.skip(summary == null ? 1 : 0)],
+        tone: summary?.tone ?? ProjectSummaryTone.note,
+      );
+    }
     if (row.logPath.isEmpty) {
       _logs = <String>[
-        if (_summary == null)
+        if (_summary == null && _showIdleOutput)
           'No output recorded for ${row.name} ${row.target}.',
       ];
       return;
@@ -636,16 +701,102 @@ class ProjectDashboard {
     return null;
   }
 
+  static const _commands = [
+    PaletteEntry('b', 'Build projects', 'b'),
+    PaletteEntry('d', 'Deliver artifacts', 'd'),
+    PaletteEntry('l', 'Open full log', 'l'),
+    PaletteEntry('t', 'Toggle build log', 't'),
+    PaletteEntry('r', 'Rebuild failed targets', 'r'),
+    PaletteEntry('s', 'Scan sources', 's'),
+    PaletteEntry('g', 'Select source', 'g'),
+    PaletteEntry('o', 'Destinations', 'o'),
+    PaletteEntry('h', 'Build history', 'h'),
+    PaletteEntry('i', 'Convert project', 'i'),
+    PaletteEntry('p', 'Build limits', 'p'),
+    PaletteEntry('u', 'Toggle reuse', 'u'),
+    PaletteEntry('e', 'Expand all', 'e'),
+    PaletteEntry('z', 'Collapse all', 'z'),
+    PaletteEntry('a', 'Select all', 'a'),
+    PaletteEntry('x', 'Clear checks', 'x'),
+    PaletteEntry('c', 'Cancel build', 'c'),
+    PaletteEntry('m', 'More actions', 'm'),
+  ];
+
   Future<void> _handleEvent(TermEvent event) async {
+    final palette = _palette;
+    if (palette != null) {
+      final key = palette.handle(event);
+      if (!palette.closed) return;
+      _palette = null;
+      if (key == null) return;
+      if (_paletteTarget != _selectedKey) {
+        _notice = 'Selection changed · choose the command again';
+        return;
+      }
+      event = TermEvent(TermEventKind.char, char: key);
+    }
+    if (event.kind == TermEventKind.ctrlK ||
+        event.kind == TermEventKind.char && event.char == '?') {
+      final help = event.kind != TermEventKind.ctrlK;
+      _pressedButton = null;
+      _pressedCheckbox = null;
+      _pressedDisclosure = null;
+      _paletteTarget = _selectedKey;
+      _palette = CommandPalette(
+        [
+          if (help) ...const [
+            PaletteEntry('', 'Find a command', 'Ctrl+K'),
+            PaletteEntry('', 'Move selection', '↑ ↓'),
+            PaletteEntry('', 'Expand or collapse', '← →'),
+            PaletteEntry('', 'Check target', 'Space / v'),
+            PaletteEntry('', 'Open selection', 'Enter'),
+            PaletteEntry('', 'Scroll build log', 'PgUp PgDn'),
+            PaletteEntry('', 'Back', 'Esc / q'),
+            PaletteEntry('', 'Force stop build', 'k'),
+            PaletteEntry('', 'Redraw', 'R'),
+          ],
+          if (_lastFailure != null) const PaletteEntry('f', 'Last error', 'f'),
+          ..._commands,
+          if (!help) const PaletteEntry('?', 'Keyboard shortcuts', '?'),
+        ],
+        title: help ? 'Project shortcuts' : 'Project commands',
+        reference: help,
+      );
+      return;
+    }
+    if (event.kind == TermEventKind.char &&
+        event.char == 'f' &&
+        _lastFailure != null) {
+      _palette = CommandPalette.message(_lastFailure!);
+      return;
+    }
     switch (event.kind) {
       case TermEventKind.escape:
+        if (_runId != null) {
+          _runId = null;
+          _lastRefresh = null;
+          _sourceCatalog = null;
+          _lastLogRead = null;
+          _logs = [];
+        } else {
+          _active = false;
+        }
       case TermEventKind.ctrlC:
         _active = false;
-      case TermEventKind.arrowUp:
       case TermEventKind.wheelUp:
+      case TermEventKind.wheelDown:
+        final log = _frame?.logView;
+        final delta = event.kind == TermEventKind.wheelUp ? -1 : 1;
+        if (log != null &&
+            event.row - 1 >= log.top &&
+            event.row - 1 <= log.bottom) {
+          _logOffset = math.max(0, log.offset - delta);
+        } else {
+          _select(_selected + delta);
+        }
+      case TermEventKind.arrowUp:
         _select(_selected - 1);
       case TermEventKind.arrowDown:
-      case TermEventKind.wheelDown:
         _select(_selected + 1);
       case TermEventKind.home:
         _select(0);
@@ -656,11 +807,13 @@ class ProjectDashboard {
       case TermEventKind.arrowRight:
         _expand(true);
       case TermEventKind.pageUp:
-        if (_showOutput) {
-          _logOffset = math.min(math.max(0, _logs.length - 1), _logOffset + 10);
-        }
       case TermEventKind.pageDown:
-        if (_showOutput) _logOffset = math.max(0, _logOffset - 10);
+        final log = _frame?.logView;
+        if (log != null) {
+          final page = math.max(1, log.capacity - 1);
+          final delta = event.kind == TermEventKind.pageUp ? page : -page;
+          _logOffset = math.max(0, log.offset + delta);
+        }
       case TermEventKind.enter:
         if (_nodes.isNotEmpty && _nodes[_selected].isBranch) {
           _expand(!_nodes[_selected].expanded);
@@ -759,7 +912,8 @@ class ProjectDashboard {
           _rebuildTree();
         }
         if (event.char == 't') {
-          _showOutput = !_showOutput;
+          _showOutput = !_showOutput || _frame?.logView == null;
+          _showIdleOutput = _showOutput;
           _lastLogRead = null;
         }
         if (event.char == 'u') {
@@ -791,35 +945,42 @@ class ProjectDashboard {
       return;
     }
     List<String>? command;
+    _motion.stop();
     _terminal.restore();
     try {
-      command = await _prompt(
-        action,
-        ProjectDashboardSelection(
-          row: _nodes.isEmpty ? null : _nodes[_selected].target,
-          node: _nodes.isEmpty ? null : _nodes[_selected],
-          rows: _rows,
-          checkedTargets: List<String>.unmodifiable(
-            _rows
-                .where((ProjectDashboardRow row) => _checked.contains(row.key))
-                .map((ProjectDashboardRow row) => row.key),
+      command = await PromptLayer.over(
+        _frame?.lines ?? const [],
+        () => _prompt(
+          action,
+          ProjectDashboardSelection(
+            row: _nodes.isEmpty ? null : _nodes[_selected].target,
+            node: _nodes.isEmpty ? null : _nodes[_selected],
+            rows: _rows,
+            checkedTargets: List<String>.unmodifiable(
+              _rows
+                  .where(
+                    (ProjectDashboardRow row) => _checked.contains(row.key),
+                  )
+                  .map((ProjectDashboardRow row) => row.key),
+            ),
+            limits: _limits,
+            destinations: _destinations,
+            run: _run,
+            runs: _runs,
+            pinned: _runId != null,
+            catalog: _catalog,
+            options: _options,
           ),
-          limits: _limits,
-          destinations: _destinations,
-          run: _run,
-          runs: _runs,
-          pinned: _runId != null,
-          catalog: _catalog,
-          options: _options,
         ),
       );
     } on PromptBackNavigation {
       return;
     } catch (error) {
-      _notice = 'Action failed: ${projectText(error)}';
+      _errorNotice('Action failed: ${projectText(error)}');
       return;
     } finally {
       _terminal.activate();
+      _motion.start();
       _previousFrame = null;
     }
     if (command == null || command.isEmpty) return;
@@ -829,6 +990,7 @@ class ProjectDashboard {
     }
     if (command.first == 'view') {
       _runId = command[1].isEmpty ? null : command[1];
+      _sourceCatalog = null;
       _lastRefresh = null;
       _lastLogRead = null;
       _logs = <String>[];
@@ -843,10 +1005,6 @@ class ProjectDashboard {
   Future<void> _execute(List<String> arguments) async {
     List<String> output = <String>[];
     List<String> errors = <String>[];
-    bool waiting = _runs.any(
-      (Map<String, Object?> run) =>
-          <String>{'queued', 'preparing', 'running'}.contains(run['status']),
-    );
     int retried = arguments.first == 'retry'
         ? projectMaps(
                 _runs
@@ -875,20 +1033,24 @@ class ProjectDashboard {
           _notice = projectText(line);
         },
       );
-      _notice = projectCommandSummary(
+      final result = projectCommandSummary(
         arguments,
         code: code,
         output: output,
         errors: errors,
         catalog: _catalog,
-        waiting: waiting,
         retried: retried,
       );
+      if (code != 0) {
+        _errorNotice([result, ...errors.map(projectText)].join(' · '));
+      } else {
+        _notice = result;
+      }
       if (code == 0 && <String>{'build', 'retry'}.contains(arguments.first)) {
         _runId = null;
       }
     } catch (error) {
-      _notice = '${arguments.first} failed: ${projectText(error)}';
+      _errorNotice('${arguments.first} failed: ${projectText(error)}');
     } finally {
       _dispatching = false;
       _lastRefresh = null;
@@ -896,48 +1058,83 @@ class ProjectDashboard {
     }
   }
 
+  void _errorNotice(String message) {
+    _lastFailure = projectText(message);
+    _notice = 'f details · $_lastFailure';
+    _noticeUntil = DateTime.now().add(const Duration(seconds: 12));
+  }
+
   void _render() {
     DateTime now = DateTime.now();
+    if (!_dispatching &&
+        !_stale &&
+        _noticeUntil != null &&
+        now.isAfter(_noticeUntil!)) {
+      _notice = '';
+      _noticeUntil = null;
+    }
     int second = now.millisecondsSinceEpoch ~/ 1000;
-    bool resized =
-        _lastColumns != _terminal.columns || _lastLines != _terminal.lines;
-    // Only running builds have clocks that move without a state change.
+    // A resize during a write belongs to the next frame. Remember only
+    // the geometry the current layout actually used.
+    final columns = _terminal.columns, lines = _terminal.lines;
+    final resized = _lastColumns != columns || _lastLines != lines;
+    final tick =
+        _motion.elapsedMilliseconds ~/ NebulaLayer.interval.inMilliseconds;
+    // Reuse the project layout and log on animation-only ticks.
     if (!_dirty &&
         !resized &&
         (_activeRuns.isEmpty || second == _drawnSecond)) {
+      if (_palette == null && _background != null && tick != _lastTick) {
+        _paint(now, tick);
+      }
       return;
     }
     _dirty = false;
     _drawnSecond = second;
+    if (resized) _previousFrame = null;
+    _lastColumns = columns;
+    _lastLines = lines;
     _frame = renderProjectDashboard(
-      columns: _terminal.columns,
-      lines: _terminal.lines,
+      columns: columns,
+      lines: lines,
       nodes: _nodes,
       checked: _checked,
       limits: _limits,
       selected: _selected,
       run: _run,
       runs: _runs,
+      allocation: _allocation,
       sources: _sources,
       reuse: _options.reuse,
-      logs: _logs
-          .take(math.max(0, _logs.length - _logOffset))
-          .toList(growable: false),
+      logs: _logs,
+      logOffset: _logOffset,
       notice: _notice,
       stale: _stale,
       theme: _theme,
       now: now,
       pressedButton: _pressedButton,
+      pressedDisclosure: _pressedDisclosure,
       showOutput: _showOutput,
       pinnedRun: _runId != null,
       summary: _showOutput ? _summary : null,
     );
-    String next = _frame!.lines.join('\n');
+    _logOffset = _frame!.logView?.offset ?? _logOffset;
+    _background = NebulaLayer.supported(_theme)
+        ? NebulaLayer(_frame!.lines, columns, _theme)
+        : null;
+    _paint(now, tick);
+  }
+
+  void _paint(DateTime now, int tick) {
+    _lastTick = tick;
+    final base = _background?.rowsAt(tick) ?? _frame!.lines;
+    final next =
+        (_palette?.render(base, _lastColumns, _lastLines, _theme) ?? base).join(
+          '\n',
+        );
     String patch = renderTerminalPatch(previous: _previousFrame, next: next);
     bool full =
         _previousFrame == null ||
-        _lastColumns != _terminal.columns ||
-        _lastLines != _terminal.lines ||
         terminalFullFrameCheckpointDue(
           charactersSinceFullFrame: _patchCharacters,
           nextPatchCharacters: patch.length,
@@ -954,7 +1151,5 @@ class ProjectDashboard {
     }
     _terminal.write(synchronizeTerminalPatch(patch.replaceAll('\n', '\r\n')));
     _previousFrame = next;
-    _lastColumns = _terminal.columns;
-    _lastLines = _terminal.lines;
   }
 }

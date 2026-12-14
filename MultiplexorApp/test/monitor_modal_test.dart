@@ -72,7 +72,7 @@ int rowWith(MonitorFrame frame, String text) {
 }
 
 /// Renders an instance modal over a default base frame.
-MonitorFrame instanceOverlay({
+MonitorModalFrame instanceOverlay({
   RuntimeState? state = RuntimeState.running,
   bool locked = false,
   bool isolated = false,
@@ -227,6 +227,9 @@ void main() {
         WorkspaceModalAction.bulkActions,
         WorkspaceModalAction.diagnostics,
         WorkspaceModalAction.networks,
+        WorkspaceModalAction.catalog,
+        WorkspaceModalAction.reviewUpdates,
+        WorkspaceModalAction.attention,
       ]);
     });
 
@@ -388,13 +391,62 @@ void main() {
       }
     });
 
-    test('dims the dashboard behind the card', () {
+    test('color cards dim the surrounding workspace', () {
       final MonitorTheme theme = truecolor();
-      final MonitorFrame frame = instanceOverlay(theme: theme);
+      final MonitorFrame frame = instanceOverlay(
+        theme: theme,
+        columns: 140,
+        lines: 46,
+      );
       final CardBounds bounds = cardBounds(frame);
-      expect(frame.rows.first, startsWith(theme.faint));
-      expect(frame.rows[bounds.top], startsWith(theme.faint));
+      expect(frame.rows.first, startsWith(theme.canvas));
+      expect(plainRows(frame).join(), contains('base-'));
+      expect(frame.rows.join(), contains(Ansi.fgRgb(63, 78, 90)));
+      expect(frame.rows[bounds.top], startsWith(theme.canvas));
+      expect(frame.rows[bounds.top], contains(theme.panel));
     });
+
+    test(
+      'the local action card labels the consumer and keeps disabled cells inert',
+      () {
+        final theme = truecolor();
+        for (final (w, h) in [(56, 18), (80, 24), (120, 36)]) {
+          final frame = overlayModal(
+            base: baseFrame(columns: w, lines: h),
+            modal: const InstanceModal('plugin/paper-26.3'),
+            latest: sample(RuntimeState.stopped),
+            locked: false,
+            isolated: false,
+            theme: theme,
+            columns: w,
+            lines: h,
+          );
+          final text = plainRows(frame).join();
+          expect(text, contains('Plugins  /  paper-26.3'));
+          expect(frame.rows.join(), contains(Ansi.fgRgb(63, 78, 90)));
+          expect(frame.rows, hasLength(h));
+          expect(frame.rows.map(Ansi.visibleLength).toSet(), {w});
+          expect(buttonIds(frame), isNot(contains('im:restart')));
+          for (final b in frame.hitboxes.where(
+            (b) => b.kind == MonitorHitKind.button,
+          )) {
+            expect(hitTest(frame.hitboxes, row: b.top, col: b.colStart), b.id);
+            expect(
+              hitTest(
+                frame.hitboxes,
+                row: b.top + b.height - 1,
+                col: b.colEnd - 1,
+              ),
+              b.id,
+            );
+            expect(
+              plainRows(frame)[b.row].substring(b.colStart, b.colEnd).trim(),
+              isNotEmpty,
+            );
+          }
+        }
+      },
+    );
 
     test('sizes the card to its action grid', () {
       final CardBounds roomy = cardBounds(instanceOverlay(columns: 100));
@@ -429,17 +481,14 @@ void main() {
       ]) {
         expect(rowWith(frame, '── $heading ─'), greaterThan(bounds.top));
       }
-      expect(
-        plainRows(frame).join('\n'),
-        contains('Stop the server to add addons'),
-      );
+      expect(plainRows(frame).join('\n'), contains('[d] Details'));
     });
 
     test('inlays the esc hint in the bottom border', () {
       final MonitorFrame frame = instanceOverlay();
       final CardBounds bounds = cardBounds(frame);
       expect(rowWith(frame, 'esc closes'), bounds.bottom);
-      expect(plainRows(frame)[bounds.bottom], contains('└─ arrows move'));
+      expect(plainRows(frame)[bounds.bottom], contains('└─ enter select'));
     });
 
     test('badges the instance card with the sampled state', () {
@@ -541,15 +590,16 @@ void main() {
     test('offsets button spans by the card left edge and its border', () {
       final MonitorFrame frame = instanceOverlay();
       final MonitorHitbox stop = boxFor(frame, 'im:stop')!;
-      // Card left 12 + border/pad 2; each span covers its whole column,
-      // and Factory reset makes the first column 19 wide.
-      expect(stop.row, rowWith(frame, '── RUN ') + 1);
-      expect(stop.colStart, 14);
-      expect(stop.colEnd, 33);
+      final left = cardBounds(frame).left;
+      // The border and padding take two columns on each side.
+      expect(stop.row, rowWith(frame, '── RUN ') + 2);
+      expect(stop.row, rowWith(frame, '[s] Stop'));
+      expect(stop.colStart, left + 2);
+      expect(stop.colEnd - stop.colStart, 19);
       final MonitorHitbox restart = boxFor(frame, 'im:restart')!;
       expect(restart.row, stop.row);
-      expect(restart.colStart, 35);
-      expect(restart.colEnd, 48);
+      expect(restart.colStart, stop.colEnd + 2);
+      expect(restart.colEnd - restart.colStart, 14);
     });
 
     test('emits scrim, then card, then buttons so the topmost layer wins', () {
@@ -580,8 +630,8 @@ void main() {
       expect(cardBoxes.length, bottomBorder - topBorder + 1);
       for (final MonitorHitbox box in cardBoxes) {
         expect(box.kind, MonitorHitKind.modalScrim);
-        expect(box.colStart, 12);
-        expect(box.colEnd, 88);
+        expect(box.colStart, plainRows(frame)[topBorder].indexOf('┌'));
+        expect(box.colEnd, plainRows(frame)[topBorder].indexOf('┐') + 1);
       }
       expect(cardBoxes.map((MonitorHitbox box) => box.row).toSet(), <int>{
         for (int index = topBorder; index <= bottomBorder; index++) index,
@@ -667,7 +717,7 @@ void main() {
       );
       expect(
         moveModalSelection(frame.hitboxes, 'im:motd', ModalMove.up),
-        'im:makeActive',
+        actDetailHitId,
       );
     });
 
@@ -675,7 +725,7 @@ void main() {
       final MonitorFrame frame = instanceOverlay(state: RuntimeState.stopped);
       expect(
         moveModalSelection(frame.hitboxes, 'im:start', ModalMove.right),
-        'im:makeActive',
+        actDetailHitId,
       );
       expect(
         moveModalSelection(frame.hitboxes, 'im:start', ModalMove.down),
@@ -793,7 +843,7 @@ void main() {
           '[p] Pull to local',
           '[f] Open folder',
           '[n] Reinstall',
-          '[d] Delete',
+          '[Del] Delete',
         ]) {
           expect(text, contains(label));
         }
@@ -987,6 +1037,8 @@ void main() {
         'wm:diagnostics',
         'wm:buildTuning',
         'wm:pullBuilds',
+        'wm:catalog',
+        'wm:reviewUpdates',
         'wm:createMany',
         'wm:startAll',
         'wm:stopAll',
@@ -1052,13 +1104,20 @@ void main() {
         hoveredId: 'im:stop',
       );
       final int hovered = rowWith(frame, 'Stop');
+      final box = boxFor(frame, 'im:stop')!;
+      expect(box.height, greaterThan(1));
       final String row = frame.rows[hovered];
       expect(
         Ansi.strip(row.substring(row.indexOf(theme.selectionBar))),
-        startsWith('▸ [s] Stop'),
+        startsWith('▸ s   Stop'),
       );
       for (int index = 0; index < frame.rows.length; index++) {
-        if (index == hovered) {
+        if (index >= box.top && index < box.top + box.height) {
+          expect(frame.rows[index], contains(theme.selectionBar));
+          expect(
+            hitTest(frame.hitboxes, row: index, col: box.colStart),
+            box.id,
+          );
           continue;
         }
         expect(
@@ -1078,9 +1137,9 @@ void main() {
       final String row = frame.rows[rowWith(frame, 'Restart')];
       expect(
         Ansi.strip(row.substring(row.indexOf(theme.selectionBar))),
-        startsWith('▸ [r] Restart'),
+        startsWith('▸ r   Restart'),
       );
-      expect(plainRows(frame).join('\n'), isNot(contains('▸ [s] Stop')));
+      expect(plainRows(frame).join('\n'), isNot(contains('▸ s   Stop')));
     });
 
     test('paints the pressed chip in the uniform press flash', () {
@@ -1136,7 +1195,7 @@ void main() {
       );
       final String text = plainRows(frame).join('\n');
       expect(text, contains('[x] Factory reset'));
-      expect(text, contains('[d] Delete'));
+      expect(text, contains('[Del] Delete'));
       expect(
         buttonIds(frame),
         containsAll(<String>['im:factoryReset', 'im:delete']),
@@ -1153,6 +1212,7 @@ void main() {
       expect(Ansi.visibleLength(frame.rows[10]), 35);
       expect(buttonIds(frame), <String>{
         'im:start',
+        actDetailHitId,
         'im:setPort',
         'im:pushToRemote',
         'im:addons',
@@ -1181,7 +1241,7 @@ void main() {
         '[f] Folder',
         '[u] Update',
         '[x] Factory reset',
-        '[d] Delete',
+        '[Del] Delete',
       ]) {
         expect(plainRows(frame).join('\n'), contains(label), reason: label);
       }
@@ -1196,6 +1256,8 @@ void main() {
         'wm:diagnostics',
         'wm:buildTuning',
         'wm:pullBuilds',
+        'wm:catalog',
+        'wm:reviewUpdates',
         'wm:createMany',
         'wm:startAll',
         'wm:stopAll',
@@ -1232,6 +1294,30 @@ void main() {
       );
       expect(buttonIds(frame), isNot(contains('im:folder')));
       expect(rowWith(frame, 'esc closes'), 4);
+    });
+
+    test('arrow keys reveal every enabled action on a 24 by 5 terminal', () {
+      String? selected;
+      final visited = <String>{};
+      final all = buttonIds(instanceOverlay(columns: 24, lines: 60));
+      while (true) {
+        final frame = instanceOverlay(
+          columns: 24,
+          lines: 5,
+          selectedId: selected,
+        );
+        selected ??= frame.keyboardGrid.first.id;
+        expect(buttonIds(frame), contains(selected));
+        visited.add(selected);
+        final next = moveModalSelection(
+          frame.keyboardGrid,
+          selected,
+          ModalMove.down,
+        );
+        if (next == selected) break;
+        selected = next;
+      }
+      expect(visited, all);
     });
 
     test('keeps the first button row and the hint at the smallest height', () {

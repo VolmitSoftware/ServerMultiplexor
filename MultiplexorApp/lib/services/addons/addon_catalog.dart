@@ -187,6 +187,40 @@ final class AddonCatalog {
     return AddonCatalog(definitions);
   }
 
+  static void add(String workspace, Map<String, Object?> entry) {
+    final File registry = File(
+      p.join(workspace, '.multiplexor', 'addons.json'),
+    );
+    registry.parent.createSync(recursive: true);
+    final lock = File('${registry.path}.lock').openSync(mode: FileMode.append);
+    try {
+      lock.lockSync(FileLock.exclusive);
+      final json = registry.existsSync()
+          ? addonObject(jsonDecode(registry.readAsStringSync()))
+          : <String, Object?>{'addons': <Object?>[]};
+      if (json['addons'] is! List<Object?>) {
+        throw const FormatException('addons must be an array');
+      }
+      final entries = [...json['addons']! as List<Object?>, entry];
+      AddonCatalog([
+        ...builtinAddons.map(AddonDefinition.new),
+        ...entries.map((e) => AddonDefinition(addonObject(e))),
+      ]);
+      final stage = registry.parent.createTempSync('.catalog-');
+      try {
+        File(p.join(stage.path, 'addons.json')).writeAsStringSync(
+          '${const JsonEncoder.withIndent('  ').convert({...json, 'addons': entries})}\n',
+          flush: true,
+        );
+        File(p.join(stage.path, 'addons.json')).renameSync(registry.path);
+      } finally {
+        stage.deleteSync(recursive: true);
+      }
+    } finally {
+      lock.closeSync();
+    }
+  }
+
   final Map<String, AddonDefinition> entries = <String, AddonDefinition>{};
 
   Set<String> expand(Set<String> selected) {

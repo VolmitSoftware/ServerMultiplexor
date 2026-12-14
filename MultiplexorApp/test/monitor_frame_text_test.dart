@@ -82,7 +82,6 @@ void main() {
         range: const Duration(minutes: 15),
         now: _now,
         clockNow: _now,
-        focusedGroup: 'plugin',
       );
       _expectCleanFrame(frame.rows, 100, 24);
       expect(Ansi.strip(frame.rows[1]), contains('Metrics failed   hint'));

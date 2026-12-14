@@ -154,6 +154,28 @@ final class PterodactylService {
     _forgetScope(profile.id);
   }
 
+  /// Read-only connection check. Drafts never enter the shared session cache
+  /// or persistent stores, even when editing an existing panel origin.
+  Future<void> testConnection(
+    PterodactylProfile profile, {
+    required PterodactylCredential clientCredential,
+    PterodactylCredential? applicationCredential,
+  }) async {
+    final client = _clientFactory(
+      profile: profile,
+      clientCredential: clientCredential,
+      applicationCredential: applicationCredential,
+    );
+    try {
+      await client.listClientServers(perPage: 1);
+      if (applicationCredential != null) {
+        await client.listApplicationServers(perPage: 1);
+      }
+    } finally {
+      client.close();
+    }
+  }
+
   /// Verifies keys typed for [profile] from memory, then stores them and the
   /// profile. A failed attempt leaves Keychain and saved profiles untouched,
   /// so retrying a typo never costs the key that already worked.

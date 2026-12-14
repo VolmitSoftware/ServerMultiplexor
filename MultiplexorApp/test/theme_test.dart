@@ -498,7 +498,8 @@ void main() {
         env: <String, String>{'COLORTERM': 'truecolor'},
         isTty: true,
       );
-      expect(theme.ok, Ansi.fgRgb(79, 191, 123));
+      expect(theme.ok, Ansi.fgRgb(119, 231, 182));
+      expect(theme.accent, Ansi.fgRgb(130, 219, 255));
       expect(theme.crit, Ansi.fgRgb(224, 82, 92));
     });
 
@@ -507,7 +508,8 @@ void main() {
         env: <String, String>{'TERM': 'xterm-256color'},
         isTty: true,
       );
-      expect(theme.ok, Ansi.fg256(78));
+      expect(theme.ok, Ansi.fg256(115));
+      expect(theme.accent, Ansi.fg256(117));
       expect(theme.crit, Ansi.fg256(167));
     });
 

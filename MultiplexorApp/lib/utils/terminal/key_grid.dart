@@ -15,7 +15,10 @@ const int _cellChrome = 6;
 
 /// The visible columns [button]'s cell needs.
 int keyGridCellWidth(ButtonSpec button) =>
-    Ansi.visibleLength(button.label) + _cellChrome;
+    Ansi.visibleLength(button.label) +
+    _cellChrome +
+    Ansi.visibleLength(button.shortcut ?? ' ') -
+    1;
 
 /// The widths of a grid that lays each of [groups] out row by row, at most
 /// [columns] cells per row, with every group sharing one set of columns so
@@ -125,14 +128,18 @@ String _renderCell(
       ? theme.paint(theme.glyphs.selector, '${theme.bold}${theme.accent}')
       : ' ';
   final int slack = width - keyGridCellWidth(button);
-  final String body =
-      '$marker '
-      '${theme.paint('[', theme.faint)}'
-      '${theme.paint(button.shortcut ?? ' ', keyTone)}'
-      '${theme.paint(']', theme.faint)} '
-      '${theme.paint(button.label, labelTone)}'
+  final key = theme.paint(button.shortcut ?? ' ', keyTone);
+  final keyLabel = theme.panel.isEmpty
+      ? '${theme.paint('[', theme.faint)}$key${theme.paint(']', theme.faint)}'
+      : '$key  ';
+  final body =
+      '$marker $keyLabel ${theme.paint(button.label, labelTone)}'
       '${' ' * (slack < 0 ? 0 : slack)}';
-  final String bar = focused ? theme.selectionBar : '';
+  final bar = focused
+      ? theme.selectionBar
+      : state == ButtonState.disabled
+      ? ''
+      : theme.alternateRow;
   if (bar.isEmpty) return body;
   return '$bar${body.replaceAll(Ansi.reset, '${Ansi.reset}$bar')}${Ansi.reset}';
 }

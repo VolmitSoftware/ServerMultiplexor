@@ -562,17 +562,6 @@ const Map<String, String> projectBuildProperties = <String, String>{
   'paperweight.experimental.genSources': 'false',
 };
 
-const String projectBudgetInit = r'''
-import org.gradle.api.tasks.testing.Test
-gradle.projectsEvaluated {
-    allprojects {
-        tasks.withType(Test).configureEach {
-            maxParallelForks = Math.min(maxParallelForks, Math.max(1, Integer.parseInt(System.getenv('MULTIPLEXOR_TEST_FORKS') ?: '1')))
-        }
-    }
-}
-''';
-
 Future<void> cloneProjectFile(File source, File destination) async {
   if (Platform.isMacOS) {
     Pointer<Utf8> origin = source.path.toNativeUtf8();

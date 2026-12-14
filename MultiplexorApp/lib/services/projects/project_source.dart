@@ -486,7 +486,7 @@ class ProjectSourceOrigin {
   final String boundary;
 
   /// The repository a build workspace clones for history, with the commit
-  /// to give it; null when the project is not the top of a repository.
+  /// to give it; null when the project is outside a repository.
   final String? gitDirectory;
   final String? gitHead;
 }
@@ -503,15 +503,15 @@ Future<ProjectSourceOrigin> prepareProjectSource(
   switch (source.kind) {
     case projectSourceWorktree:
       ProjectRepository repository = (await ProjectRepository.open(
-        source.path!,
+        project.directory,
       ))!;
       String directory = repository.directoryIn(source.path!);
       return ProjectSourceOrigin(
         source: source,
         directory: directory,
         boundary: source.path!,
-        gitDirectory: directory,
-        gitHead: await projectGitHead(directory),
+        gitDirectory: source.path,
+        gitHead: source.commit,
       );
     case projectSourceBranch:
       ProjectRepository repository = (await ProjectRepository.open(
@@ -522,97 +522,131 @@ Future<ProjectSourceOrigin> prepareProjectSource(
         project.id,
         source,
         repository,
+        inputs: [
+          for (final input in project.sourceInputs)
+            if (p.isWithin(repository.top, p.join(project.sourceRoot, input)))
+              p.relative(
+                p.join(project.sourceRoot, input),
+                from: repository.top,
+              ),
+        ],
       );
       return ProjectSourceOrigin(
         source: source,
         directory: repository.directoryIn(tree),
         boundary: tree,
-        gitDirectory: repository.prefix.isEmpty ? project.directory : null,
-        gitHead: repository.prefix.isEmpty ? source.commit : null,
+        gitDirectory: repository.top,
+        gitHead: source.commit,
       );
     default:
+      final repository = await ProjectRepository.open(project.directory);
       return ProjectSourceOrigin(
         source: source,
         directory: project.directory,
         boundary: project.sourceRoot,
-        gitDirectory: project.directory,
-        gitHead: await projectGitHead(project.directory),
+        gitDirectory: repository?.top,
+        gitHead: repository == null ? null : await repository.head(),
       );
   }
 }
 
-/// Writes the committed tree of [source] into the work root, reusing the
-/// last checkout while the branch stays on the same commit. Git reads into a
-/// private index file, so the repository's own index is untouched.
+/// Version tasks can read tags that change without modifying any source file.
+Future<String?> projectTagFingerprint(String? directory) async {
+  if (directory == null) return null;
+  final refs = await _git(['show-ref', '--tags'], directory);
+  return refs?.exitCode == 0 ? projectDigest(refs!.stdout) : null;
+}
+
+/// Materializes only the repository paths consumed by this project. The
+/// private clone owns its index and shares objects with the source repository.
 Future<String> checkoutProjectBranch(
   ProjectStore store,
   String project,
   ProjectSource source,
-  ProjectRepository repository,
-) async {
-  String commit =
+  ProjectRepository repository, {
+  List<String> inputs = const [],
+}) async {
+  final commit =
       source.commit ??
       (throw StateError('Branch ${source.name} has no resolved commit'));
-  Directory root = store.sourceCheckout(project, source.key);
-  String tree = p.join(root.path, 'tree');
-  File state = File(p.join(root.path, 'state.json'));
-  try {
-    if (Directory(tree).existsSync() &&
-        projectReadJson(state)['commit'] == commit) {
-      return tree;
-    }
-  } on FormatException {
-    // A damaged record means a fresh checkout.
-  } on FileSystemException {
-    // No record yet.
-  }
-  root.createSync(recursive: true);
-  for (FileSystemEntity entry in root.listSync(followLinks: false)) {
-    String name = p.basename(entry.path);
-    if (name.startsWith('staging-') || name.startsWith('index-')) {
-      store.discard(entry);
+  final root = store.sourceCheckout(project, source.key);
+  final tree = p.join(root.path, 'tree');
+  final state = File(p.join(root.path, 'state.json'));
+  final paths = {repository.prefix, ...inputs}.toList()..sort();
+  final selection = projectDigest([repository.top, paths]);
+  Map<String, Object?> previous = {};
+  if (state.existsSync()) {
+    try {
+      previous = projectReadJson(state);
+    } on FormatException {
+      // Rebuild an interrupted or obsolete checkout.
     }
   }
-  Directory staging = root.createTempSync('staging-');
-  File index = File(p.join(root.path, 'index-$pid'));
-  Map<String, String> environment = <String, String>{
-    ...projectGitEnvironment(),
-    'GIT_INDEX_FILE': index.path,
-  };
-  try {
-    for (List<String> arguments in <List<String>>[
-      <String>['read-tree', commit],
-      <String>['checkout-index', '-a', '-f', '--prefix=${staging.path}/'],
-    ]) {
-      ProcessResult? result = await _git(
-        arguments,
-        repository.top,
-        environment: environment,
+  final reusable =
+      previous['selection'] == selection &&
+      Directory(p.join(tree, '.git')).existsSync();
+  if (reusable && previous['commit'] == commit) return tree;
+  Future<void> git(String cwd, List<String> args) async {
+    final result = await _git(args, cwd);
+    if (result == null || result.exitCode != 0) {
+      throw ProcessException(
+        'git',
+        args,
+        result?.stderr.toString() ?? 'git unavailable',
       );
-      if (result == null || result.exitCode != 0) {
-        throw ProcessException(
-          'git',
-          arguments,
-          result == null ? 'git is not installed' : '${result.stderr}'.trim(),
-          result?.exitCode ?? -1,
-        );
-      }
     }
-    store.discard(Directory(tree));
-    state.parent.createSync(recursive: true);
-    if (state.existsSync()) state.deleteSync();
-    staging.renameSync(tree);
-    projectAtomicJson(state, <String, Object?>{
-      'schema': 1,
-      'branch': source.name,
-      'commit': commit,
-      'checkedOutAt': DateTime.now().toUtc().toIso8601String(),
-    });
-    return tree;
-  } finally {
-    if (index.existsSync()) index.deleteSync();
-    if (staging.existsSync()) store.discard(staging);
   }
+
+  root.createSync(recursive: true);
+  // Invalidate before changing files. An interrupted update must never be
+  // mistaken for the last successfully materialized commit.
+  if (state.existsSync()) state.deleteSync();
+  if (!reusable) {
+    store.discard(Directory(tree));
+    await git(root.path, [
+      'clone',
+      '--quiet',
+      '--shared',
+      '--no-checkout',
+      '--',
+      repository.top,
+      tree,
+    ]);
+    if (repository.prefix.isNotEmpty) {
+      // Non-cone patterns also support individual declared input files.
+      String pattern(String path) {
+        final escaped = p.split(path).join('/').split('').map((character) {
+          return r'\*?[] '.contains(character) ? '\\$character' : character;
+        }).join();
+        return '/$escaped';
+      }
+
+      await git(tree, [
+        'sparse-checkout',
+        'set',
+        '--no-cone',
+        '--',
+        ...paths.map(pattern),
+      ]);
+    }
+  }
+  await git(tree, [
+    '-c',
+    'advice.detachedHead=false',
+    'checkout',
+    '--detach',
+    '--force',
+    commit,
+  ]);
+  await git(tree, ['clean', '-ffdx']);
+  projectAtomicJson(state, {
+    'schema': 2,
+    'selection': selection,
+    'branch': source.name,
+    'commit': commit,
+    'checkedOutAt': DateTime.now().toUtc().toIso8601String(),
+  });
+  return tree;
 }
 
 /// Discards branch checkouts that no workspace builds from any more, except

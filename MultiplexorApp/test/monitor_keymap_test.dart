@@ -68,6 +68,9 @@ void main() {
       expect(monitorActionForEvent(typed('d')), MonitorAction.detail);
       expect(monitorActionForEvent(typed('g')), MonitorAction.consolesGrid);
       expect(monitorActionForEvent(typed('n')), MonitorAction.newInstance);
+      expect(monitorActionForEvent(typed('+')), MonitorAction.newInstance);
+      expect(monitorActionForEvent(typed('p')), MonitorAction.projects);
+      expect(monitorActionForEvent(typed('!')), MonitorAction.attention);
       expect(monitorActionForEvent(typed('b')), MonitorAction.buildMenu);
       expect(monitorActionForEvent(typed('c')), MonitorAction.switchConsumer);
       expect(monitorActionForEvent(typed('r')), MonitorAction.cycleRange);
@@ -132,7 +135,7 @@ void main() {
 
     test('does not confuse the two cases of a bound letter', () {
       expect(monitorActionForEvent(typed('r')), MonitorAction.cycleRange);
-      expect(monitorActionForEvent(typed('D')), MonitorAction.none);
+      expect(monitorActionForEvent(typed('D')), MonitorAction.detail);
       expect(monitorActionForEvent(typed('N')), MonitorAction.none);
       expect(monitorActionForEvent(typed('B')), MonitorAction.none);
       expect(monitorActionForEvent(typed('C')), MonitorAction.none);

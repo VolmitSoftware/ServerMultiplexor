@@ -11,16 +11,19 @@
 /// Everything here is pure: no clock reads, no IO, no mutation.
 library;
 
+import '../../models/consumer_profile.dart';
 import '../../utils/duration_format.dart';
 import '../../utils/terminal/ansi.dart';
 import '../../utils/terminal/button.dart';
 import '../../utils/terminal/key_grid.dart';
+import '../../utils/terminal/modal_surface.dart';
 import '../../utils/terminal/panel.dart';
 import '../../utils/terminal/theme.dart';
 import '../runtime_state.dart';
 import 'metric_sample.dart';
 import 'monitor_frame_util.dart';
 import 'monitor_hitbox.dart';
+import 'monitor_groups.dart';
 
 /// Which modal card is open. There are exactly two, so the type is sealed and
 /// callers switch exhaustively rather than testing a nullable name.
@@ -94,6 +97,9 @@ enum WorkspaceModalAction {
   bulkActions,
   diagnostics,
   networks,
+  catalog,
+  reviewUpdates,
+  attention,
 }
 
 /// The id prefix every instance-card button hitbox carries: the id is
@@ -181,13 +187,16 @@ String instanceModalActionHotkey(InstanceModalAction action) =>
       // Never on one card: update is Local-only, upload is Remote-only.
       InstanceModalAction.update || InstanceModalAction.uploadJar => 'u',
       InstanceModalAction.factoryReset => 'x',
-      InstanceModalAction.delete => 'd',
+      InstanceModalAction.delete => 'Del',
     };
 
 /// Single-key bindings for workspace-card actions.
 String workspaceModalActionHotkey(WorkspaceModalAction action) =>
     switch (action) {
       WorkspaceModalAction.projects => 'j',
+      WorkspaceModalAction.catalog => 'l',
+      WorkspaceModalAction.reviewUpdates => 'u',
+      WorkspaceModalAction.attention => '!',
       WorkspaceModalAction.buildTuning ||
       WorkspaceModalAction.bulkActions => 'b',
       WorkspaceModalAction.pullBuilds => 'p',
@@ -204,6 +213,7 @@ String workspaceModalActionHotkey(WorkspaceModalAction action) =>
 
 /// The hotkey carried by a modal button id, or null for a non-button id.
 String? modalHotkeyForId(String id) {
+  if (id == actDetailHitId) return 'd';
   final InstanceModalAction? instance = instanceModalActionForId(id);
   if (instance != null) {
     return instanceModalActionHotkey(instance);
@@ -216,13 +226,13 @@ String? modalHotkeyForId(String id) {
 /// Case is ignored; disabled and height-clipped buttons have no hitbox and
 /// therefore cannot be triggered from the keyboard.
 String? modalActionIdForHotkey(List<MonitorHitbox> hitboxes, String char) {
-  if (char.length != 1) {
+  if (char.length != 1 && char != 'Del') {
     return null;
   }
   final String key = char.toLowerCase();
   for (final MonitorHitbox hitbox in hitboxes) {
     if (hitbox.kind == MonitorHitKind.button &&
-        modalHotkeyForId(hitbox.id) == key) {
+        modalHotkeyForId(hitbox.id)?.toLowerCase() == key) {
       return hitbox.id;
     }
   }
@@ -371,8 +381,7 @@ const int _hintChrome = 7;
 /// The dismiss hint inlaid in the card's bottom border, longest first; the
 /// card shows the longest that fits.
 const List<String> _modalHints = <String>[
-  'arrows move · enter runs · letter shortcut · esc closes',
-  'enter runs · letter key · esc closes',
+  'enter select · esc closes',
   'esc closes',
 ];
 
@@ -466,13 +475,18 @@ List<String> _wrapParts(List<String> parts, String separator, int width) {
 /// menus separate their groups.
 String _sectionRule(String title, int inner, MonitorTheme theme) {
   final String dash = theme.glyphs.frameH;
+  if (theme.panel.isNotEmpty && inner > title.length + 2) {
+    final tone = title == 'DANGER' ? theme.danger : theme.muted;
+    return theme.paint(title, '${theme.bold}$tone') +
+        theme.paint('  ${dash * (inner - title.length - 2)}', theme.divider);
+  }
   final int fill = inner - title.length - 4;
   if (fill < 2) {
     return theme.paint(Ansi.clipVisible(title, inner), theme.faint);
   }
-  return '${theme.paint('$dash$dash ', theme.frame)}'
-      '${theme.paint(title, '${theme.bold}${theme.faint}')}'
-      '${theme.paint(' ${dash * fill}', theme.frame)}';
+  return '${theme.paint('$dash$dash ', theme.divider)}'
+      '${theme.paint(title, '${theme.bold}${theme.muted}')}'
+      '${theme.paint(' ${dash * fill}', theme.divider)}';
 }
 
 /// The sections of the Local instance card, for an instance whose most
@@ -516,7 +530,7 @@ List<_ModalSection> _instanceSections({
         'Console',
         enabled: !stopped,
       ),
-      _instanceButton(InstanceModalAction.makeActive, 'Make active'),
+      const ButtonSpec(id: actDetailHitId, label: 'Details', shortcut: 'd'),
     ]),
     _ModalSection('CONFIGURE', <ButtonSpec>[
       _instanceButton(InstanceModalAction.addons, 'Addons', enabled: stopped),
@@ -531,6 +545,7 @@ List<_ModalSection> _instanceSections({
       locked
           ? _instanceButton(InstanceModalAction.unlock, 'Unlock')
           : _instanceButton(InstanceModalAction.lock, 'Lock'),
+      _instanceButton(InstanceModalAction.makeActive, 'Make active'),
     ]),
     _ModalSection('FILES', <ButtonSpec>[
       _instanceButton(InstanceModalAction.backups, 'Backups'),
@@ -559,16 +574,6 @@ List<_ModalSection> _instanceSections({
   ];
 }
 
-/// Why some Local actions are dimmed, or null when none are.
-String? _instanceNote({required MetricSample? latest, required bool locked}) {
-  final RuntimeState? state = latest?.state;
-  final bool stopped = state == null || state == RuntimeState.stopped;
-  if (!stopped) {
-    return 'Stop the server to add addons, update, push, reset, or delete.';
-  }
-  return locked ? 'Unlock the server to factory reset or delete.' : null;
-}
-
 /// The sections of the workspace card. Every workspace action is always
 /// available; only WIPE carries the danger tone.
 List<_ModalSection> _workspaceSections({
@@ -578,6 +583,8 @@ List<_ModalSection> _workspaceSections({
     _workspaceButton(WorkspaceModalAction.projects, 'Projects'),
     _workspaceButton(WorkspaceModalAction.buildTuning, 'Build & tuning'),
     _workspaceButton(WorkspaceModalAction.pullBuilds, 'Pull builds'),
+    _workspaceButton(WorkspaceModalAction.catalog, 'Add to catalog'),
+    _workspaceButton(WorkspaceModalAction.reviewUpdates, 'Review updates'),
   ]),
   _ModalSection('SERVERS', <ButtonSpec>[
     _workspaceButton(WorkspaceModalAction.createMany, 'Create many'),
@@ -620,6 +627,7 @@ List<_ModalSection> _remoteInstanceSections({
         'Console',
         enabled: !stopped && !operationsBlocked,
       ),
+      const ButtonSpec(id: actDetailHitId, label: 'Details', shortcut: 'd'),
     ]),
     _ModalSection('MANAGE', <ButtonSpec>[
       _instanceButton(InstanceModalAction.settings, 'Settings'),
@@ -652,6 +660,47 @@ List<_ModalSection> _remoteWorkspaceSections() => <_ModalSection>[
     _workspaceButton(WorkspaceModalAction.projects, 'Projects'),
   ]),
 ];
+
+/// Search and the card share the same permissions and state gates.
+Iterable<ButtonSpec> monitorMenuButtons(
+  MonitorModalState modal, {
+  required bool remote,
+  MetricSample? latest,
+  bool locked = false,
+  bool isolated = false,
+  bool instanceBlocked = false,
+  bool networks = false,
+}) => _modalSections(
+  modal,
+  remote: remote,
+  latest: latest,
+  locked: locked,
+  isolated: isolated,
+  instanceBlocked: instanceBlocked,
+  networks: networks,
+).expand((section) => section.buttons).where((button) => button.enabled);
+
+List<_ModalSection> _modalSections(
+  MonitorModalState modal, {
+  required bool remote,
+  required MetricSample? latest,
+  required bool locked,
+  required bool isolated,
+  required bool instanceBlocked,
+  required bool networks,
+}) => switch (modal) {
+  InstanceModal() =>
+    remote
+        ? _remoteInstanceSections(
+            latest: latest,
+            operationsBlocked: instanceBlocked,
+          )
+        : _instanceSections(latest: latest, locked: locked, isolated: isolated),
+  WorkspaceModal() =>
+    remote
+        ? _remoteWorkspaceSections()
+        : _workspaceSections(networks: networks),
+};
 
 /// The instance's latest readings and flags, each one a short phrase; empty
 /// when there is nothing to say.
@@ -696,14 +745,29 @@ String _badgeFor(
   if (blocked) return theme.paint(text, '${theme.bold}${theme.danger}');
   if (state == null) return theme.paint(text, theme.faint);
   final String tone = theme.statusTone(state);
-  return theme.paint('${theme.glyphs.bulletOn} $text', tone);
+  final dot = state == RuntimeState.stopped
+      ? theme.glyphs.bulletOff
+      : theme.glyphs.bulletOn;
+  return theme.paint('$dot $text', tone);
+}
+
+/// Pointer hitboxes belong to the visible frame. Keyboard navigation uses
+/// the whole grid so a short terminal can scroll the next action into view.
+class MonitorModalFrame extends MonitorFrame {
+  const MonitorModalFrame({
+    required super.rows,
+    required super.hitboxes,
+    required this.keyboardGrid,
+  });
+  final List<MonitorHitbox> keyboardGrid;
 }
 
 /// Draws [modal]'s card centered over [base] and returns the composed frame:
 /// exactly [lines] rows of exactly [columns] visible columns.
 ///
 /// Composition rules:
-/// - The whole base frame is dimmed: every row is reduced to its text and
+/// - Color terminals clear the backdrop to keep busy logs out of the menu.
+///   Plain terminals keep the base frame, with every row reduced to its text and
 ///   painted faint, so the dashboard stays readable around the card without
 ///   competing with it. A one-cell clear margin rings the card so the
 ///   dimmed dashboard never touches its border; on rows the card covers, the
@@ -725,15 +789,14 @@ String _badgeFor(
 /// and title ask for, between [_cardMinWidth] and [_cardMaxWidth]; a frame
 /// too narrow for even one grid column at that size gives the card its full
 /// width. When [lines] cannot hold everything, the readings and note go
-/// first, then the headings, then grid rows from the bottom (the first is
-/// always kept), before the final clip to the frame rectangle.
+/// first, then the headings. Remaining grid rows scroll with keyboard focus.
 ///
 /// [latest] is the instance's most recent reading (it badges the card and
 /// gates the runtime actions), [locked] and [isolated] are its flags. Both
 /// are ignored by the workspace card. [selectedId] is keyboard focus;
 /// [hoveredId] temporarily takes visual precedence when the pointer is over a
 /// button, and [pressedId] remains the active mouse press.
-MonitorFrame overlayModal({
+MonitorModalFrame overlayModal({
   required MonitorFrame base,
   required MonitorModalState modal,
   required MetricSample? latest,
@@ -749,8 +812,16 @@ MonitorFrame overlayModal({
   required int columns,
   required int lines,
 }) {
+  String displayTitle(String name) {
+    if (remote || !name.contains('/')) return monitorPlainText(name);
+    final split = name.indexOf('/');
+    final profile = ConsumerProfile.parse(name.substring(0, split));
+    if (profile == null) return monitorPlainText(name);
+    return '${monitorConsumerLabel(profile)}  /  ${monitorPlainText(name.substring(split + 1))}';
+  }
+
   final String title = switch (modal) {
-    InstanceModal(instance: final String name) => name,
+    InstanceModal(instance: final String name) => displayTitle(name),
     WorkspaceModal() => 'WORKSPACE',
   };
   final bool instanceBlocked =
@@ -759,29 +830,18 @@ MonitorFrame overlayModal({
     InstanceModal() => instanceBlocked ? 'BLOCKED' : monitorStateText(latest),
     WorkspaceModal() => null,
   };
-  final List<_ModalSection> sections = switch (modal) {
-    InstanceModal() =>
-      remote
-          ? _remoteInstanceSections(
-              latest: latest,
-              operationsBlocked: instanceBlocked,
-            )
-          : _instanceSections(
-              latest: latest,
-              locked: locked,
-              isolated: isolated,
-            ),
-    WorkspaceModal() =>
-      remote
-          ? _remoteWorkspaceSections()
-          : _workspaceSections(networks: networks),
-  };
+  final sections = _modalSections(
+    modal,
+    remote: remote,
+    latest: latest,
+    locked: locked,
+    isolated: isolated,
+    instanceBlocked: instanceBlocked,
+    networks: networks,
+  );
   final List<String> factParts = modal is InstanceModal
       ? _instanceFacts(latest: latest, locked: locked, isolated: isolated)
       : const <String>[];
-  final String? note = modal is InstanceModal && !remote
-      ? _instanceNote(latest: latest, locked: locked)
-      : null;
   final String? reason = instanceBlocked
       ? 'BLOCKED: $operationBlockReason'
       : null;
@@ -791,7 +851,9 @@ MonitorFrame overlayModal({
   ];
   final int safeColumns = columns < 0 ? 0 : columns;
   final int insetWidth = safeColumns - _cardInset;
-  final int roomy = insetWidth < _cardMaxWidth ? insetWidth : _cardMaxWidth;
+  final rich = theme.panel.isNotEmpty;
+  final limitWidth = rich ? 96 : _cardMaxWidth;
+  final int roomy = insetWidth < limitWidth ? insetWidth : limitWidth;
   final int limit = _gridFor(groups, roomy - _cardChrome) != null
       ? roomy
       : safeColumns;
@@ -802,9 +864,19 @@ MonitorFrame overlayModal({
       title.length + (badge == null ? 0 : badge.length + 2) + 8;
   final int wanted = gridWanted > titleWanted ? gridWanted : titleWanted;
   final int floor = limit < _cardMinWidth ? limit : _cardMinWidth;
-  final int width = wanted < floor ? floor : (wanted > limit ? limit : wanted);
+  final int width = rich
+      ? limit.clamp(0, safeColumns)
+      : wanted.clamp(floor, limit);
   final int innerWidth = width - _cardChrome < 0 ? 0 : width - _cardChrome;
-  final List<int> grid = _stretch(natural, innerWidth);
+  final evenWidth =
+      (innerWidth - _gridGap * (natural.length - 1)) ~/ natural.length;
+  final uniform = rich && natural.every((size) => size <= evenWidth);
+  final List<int> grid = natural.length == 1
+      ? [innerWidth]
+      : _stretch(
+          uniform ? List.filled(natural.length, evenWidth) : natural,
+          innerWidth,
+        );
   final List<List<List<ButtonSpec>>> sectionRows = <List<List<ButtonSpec>>>[
     for (final _ModalSection section in sections)
       _gridRows(section.buttons, grid.length),
@@ -812,17 +884,13 @@ MonitorFrame overlayModal({
   final List<String> factRows = factParts.isEmpty
       ? const <String>[]
       : _wrapParts(factParts, ' · ', innerWidth);
-  final List<String> noteRows = note == null
-      ? const <String>[]
-      : _wrapParts(note.split(' '), ' ', innerWidth);
   final int gridRows = sectionRows.fold(
     0,
     (int total, List<List<ButtonSpec>> rows) => total + rows.length,
   );
   final int reasonRows = reason == null ? 0 : 1;
   final int ruled = 2 + sections.length + gridRows + reasonRows;
-  final int fullHeight =
-      ruled + factRows.length + (noteRows.isEmpty ? 0 : 1 + noteRows.length);
+  final int fullHeight = ruled + factRows.length;
   final bool full = fullHeight <= lines;
   final bool withRules = full || ruled <= lines;
 
@@ -830,14 +898,29 @@ MonitorFrame overlayModal({
     for (final List<List<ButtonSpec>> rows in sectionRows) ...rows,
   ];
   final int budget = lines - 2 - reasonRows;
+  final int visibleCount = budget.clamp(1, allRows.length);
+  final int selectedRow = allRows.indexWhere(
+    (row) => row.any((button) => button.id == selectedId && button.enabled),
+  );
+  final int firstRow = (selectedRow - visibleCount + 1).clamp(
+    0,
+    allRows.length - visibleCount,
+  );
   final List<List<ButtonSpec>> shownRows = withRules
       ? allRows
-      : allRows.sublist(
-          0,
-          allRows.length > (budget < 1 ? 1 : budget)
-              ? (budget < 1 ? 1 : budget)
-              : allRows.length,
-        );
+      : allRows.sublist(firstRow, firstRow + visibleCount);
+  final List<MonitorHitbox> keyboardGrid = [
+    for (int row = 0; row < allRows.length; row++)
+      for (int column = 0; column < allRows[row].length; column++)
+        if (allRows[row][column].enabled)
+          MonitorHitbox(
+            id: allRows[row][column].id,
+            row: row,
+            colStart: column,
+            colEnd: column + 1,
+            kind: MonitorHitKind.button,
+          ),
+  ];
   final List<String> enabledIds = <String>[
     for (final List<ButtonSpec> row in shownRows)
       for (final ButtonSpec button in row)
@@ -856,6 +939,14 @@ MonitorFrame overlayModal({
 
   final List<String> content = <String>[];
   final Map<int, List<ButtonSpan>> spansByRow = <int, List<ButtonSpan>>{};
+  final spaced = full && fullHeight + gridRows + sections.length <= lines;
+  final tall =
+      spaced && fullHeight + 2 * gridRows + sections.length <= lines - 2;
+  final height = tall
+      ? 3
+      : spaced
+      ? 2
+      : 1;
   void addGridRow(List<ButtonSpec> buttons) {
     final ButtonRowRender render = layoutKeyGridRow(
       buttons: buttons,
@@ -866,8 +957,28 @@ MonitorFrame overlayModal({
       pressedId: pressedId,
       gap: _gridGap,
     );
-    spansByRow[content.length] = render.spans;
-    content.add(render.row);
+    final padding = StringBuffer();
+    for (int i = 0; i < buttons.length; i++) {
+      final button = buttons[i];
+      if (i > 0) padding.write(' ' * _gridGap);
+      final selected =
+          button.enabled &&
+          (button.id == effectiveHoveredId || button.id == pressedId);
+      padding.write(
+        theme.surface(
+          ' ' * grid[i],
+          selected
+              ? theme.selectionBar
+              : button.enabled
+              ? theme.alternateRow
+              : '',
+        ),
+      );
+    }
+    spansByRow[content.length + height ~/ 2] = render.spans;
+    for (int i = 0; i < height; i++) {
+      content.add(i == height ~/ 2 ? render.row : padding.toString());
+    }
   }
 
   if (full) {
@@ -875,10 +986,16 @@ MonitorFrame overlayModal({
       content.add(theme.paint(row, theme.muted));
     }
   }
+  final separateRows =
+      rich && spaced && fullHeight + height * gridRows <= lines - 3;
   if (withRules) {
     for (int index = 0; index < sections.length; index++) {
+      if (spaced) content.add('');
       content.add(_sectionRule(sections[index].title, innerWidth, theme));
-      sectionRows[index].forEach(addGridRow);
+      for (final (i, buttons) in sectionRows[index].indexed) {
+        if (separateRows && i > 0) content.add('');
+        addGridRow(buttons);
+      }
     }
   } else {
     shownRows.forEach(addGridRow);
@@ -888,57 +1005,40 @@ MonitorFrame overlayModal({
       theme.paint(Ansi.clipVisible(reason, innerWidth), theme.danger),
     );
   }
-  if (full && noteRows.isNotEmpty) {
-    content.add('');
-    for (final String row in noteRows) {
-      content.add(theme.paint(row, theme.faint));
-    }
-  }
-
-  final List<String> card = renderPanel(
+  final edgePadding = rich && lines >= content.length + 7 ? 1 : 0;
+  if (edgePadding > 0) content.add('');
+  final List<String> card = renderSection(
+    shaded: true,
     title: title,
     badge: badge,
     styledBadge: badge == null
         ? null
         : _badgeFor(badge, latest?.state, instanceBlocked, theme),
-    footer: _hintFor(width),
+    footer: rich && width >= 56
+        ? 'Enter  Select     Esc  Back'
+        : _hintFor(width),
     content: content,
     width: width,
     theme: theme,
     emphasis: PanelEmphasis.active,
   );
 
+  if (edgePadding > 0) {
+    final edge = theme.surface(' ' * width, theme.panel);
+    card.insert(0, edge);
+    card.add(edge);
+  }
   final int centeredLeft = (safeColumns - width) ~/ 2;
   final int left = centeredLeft < 0 ? 0 : centeredLeft;
   final int centeredTop = (lines - card.length) ~/ 2;
   final int top = centeredTop < 0 ? 0 : centeredTop;
-  final int clearLeft = left > 0 ? left - 1 : 0;
-  final int clearRight = left + width < safeColumns
-      ? left + width + 1
-      : safeColumns;
-
-  final List<String> rows = <String>[];
-  for (int index = 0; index < lines; index++) {
-    final String baseRow = Ansi.padVisible(
-      Ansi.strip(index < base.rows.length ? base.rows[index] : ''),
-      safeColumns,
-    );
-    final int cardIndex = index - top;
-    final bool margin = cardIndex == -1 || cardIndex == card.length;
-    if (!margin && (cardIndex < 0 || cardIndex >= card.length)) {
-      rows.add(theme.paint(baseRow, theme.faint));
-      continue;
-    }
-    final String middle = margin
-        ? ' ' * (clearRight - clearLeft)
-        : '${' ' * (left - clearLeft)}${card[cardIndex]}'
-              '${' ' * (clearRight - left - width)}';
-    rows.add(
-      '${theme.paint(baseRow.substring(0, clearLeft), theme.faint)}'
-      '$middle'
-      '${theme.paint(baseRow.substring(clearRight), theme.faint)}',
-    );
-  }
+  final rows = modalSurface(
+    base: base.rows,
+    card: card,
+    columns: safeColumns,
+    lines: lines,
+    theme: theme,
+  );
 
   final List<MonitorHitbox> hitboxes = <MonitorHitbox>[
     for (int index = 0; index < lines; index++)
@@ -962,13 +1062,14 @@ MonitorFrame overlayModal({
     );
   }
   for (final MapEntry<int, List<ButtonSpan>> entry in spansByRow.entries) {
-    final int row = top + 1 + entry.key;
+    final int row = top + edgePadding + 1 + entry.key;
     final int offset = left + _contentOffset;
     for (final ButtonSpan span in entry.value) {
       hitboxes.add(
         MonitorHitbox(
           id: span.id,
           row: row,
+          height: height,
           colStart: offset + span.colStart,
           colEnd: offset + span.colEnd,
           kind: MonitorHitKind.button,
@@ -977,9 +1078,14 @@ MonitorFrame overlayModal({
     }
   }
 
-  return padFrame(
+  final frame = padFrame(
     MonitorFrame(rows: rows, hitboxes: hitboxes),
     columns: columns,
     lines: lines,
+  );
+  return MonitorModalFrame(
+    rows: frame.rows,
+    hitboxes: frame.hitboxes,
+    keyboardGrid: keyboardGrid,
   );
 }

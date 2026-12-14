@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import 'self_update_installer.dart';
@@ -54,15 +55,34 @@ class SelfUpdateService {
   Future<SelfUpdateRelease?> check() =>
       client.latest(currentVersion, _requirePlatform());
 
-  Future<int?> updateAndRestart(List<String> restartArguments) async {
+  Future<int?> updateAndRestart(
+    List<String> restartArguments, {
+    SelfUpdateRelease? reviewed,
+  }) async {
     _requireReleaseBuild();
     final bool? helperStarted = await store.locked(
-      () => _apply(restartArguments),
+      () => _apply(restartArguments, reviewed: reviewed),
     );
     if (helperStarted == null) return null;
     if (helperStarted) return 0;
     client.close();
     return _restart(executablePath, restartArguments);
+  }
+
+  Future<void> installReviewed(
+    SelfUpdateRelease release, {
+    String? previousHash,
+  }) async {
+    _requireReleaseBuild();
+    await store.locked(() async {
+      if (previousHash != null &&
+          (await sha256.bind(File(executablePath).openRead()).first)
+                  .toString() !=
+              previousHash) {
+        throw StateError('Multiplexor executable changed after preview.');
+      }
+      await _apply(const ['version'], reviewed: release);
+    });
   }
 
   Future<int> command(List<String> args) async {
@@ -116,16 +136,39 @@ class SelfUpdateService {
     );
   }
 
-  Future<int?> automatic(List<String> restartArguments) async {
+  Future<int?> automatic(
+    List<String> restartArguments, {
+    Future<bool> Function()? readyToInstall,
+    void Function(String)? onError,
+  }) async {
     if (!releaseBuild || platform == null) return null;
     try {
-      final bool? helperStarted = await store.locked(() async {
-        final SelfUpdateSettings settings = store.read();
+      final release = await store.locked(() async {
+        final settings = store.read();
         if (!settings.automatic ||
             !settings.isDue(_now(), currentVersion.text)) {
           return null;
         }
-        return _apply(restartArguments, automatic: true);
+        store.write(settings.attempted(_now(), currentVersion.text, false));
+        final release = await check();
+        if (release == null) {
+          store.write(settings.attempted(_now(), currentVersion.text, true));
+        }
+        return release;
+      });
+      if (release == null ||
+          (readyToInstall != null && !await readyToInstall())) {
+        return null;
+      }
+      final bool? helperStarted = await store.locked(() {
+        final settings = store.read();
+        // The operator may have disabled updates or installed another release
+        // while the interactive terminal was busy.
+        if (!settings.automatic ||
+            settings.checkedVersion != currentVersion.text) {
+          return Future<bool?>.value(null);
+        }
+        return _apply(restartArguments, automatic: true, reviewed: release);
       });
       if (helperStarted == null) return null;
       if (helperStarted) return 0;
@@ -134,7 +177,7 @@ class SelfUpdateService {
     } on UpdateBusyException {
       return null;
     } catch (error) {
-      _error('[update] Update skipped: $error');
+      (onError ?? _error)('[update] Update skipped: $error');
       return null;
     }
   }
@@ -142,13 +185,12 @@ class SelfUpdateService {
   Future<bool?> _apply(
     List<String> restartArguments, {
     bool automatic = false,
+    SelfUpdateRelease? reviewed,
   }) async {
     final SelfUpdateSettings settings = store.read();
     store.write(settings.attempted(_now(), currentVersion.text, false));
-    final SelfUpdateRelease? release = await client.latest(
-      currentVersion,
-      _requirePlatform(),
-    );
+    final SelfUpdateRelease? release =
+        reviewed ?? await client.latest(currentVersion, _requirePlatform());
     if (release == null) {
       store.write(settings.attempted(_now(), currentVersion.text, true));
       if (!automatic) {

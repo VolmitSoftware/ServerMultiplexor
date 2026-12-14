@@ -331,6 +331,10 @@ extension _NativeRecoveryCommands on NativeCommandService {
         p.join(payload.path, installer ? 'installer.jar' : 'server.jar'),
       );
       final String artifactHash = await _sha256FileStreamed(artifact);
+      if (options['expected-sha256'] case final String expected
+          when expected != artifactHash) {
+        throw StateError('Reviewed server artifact checksum mismatch');
+      }
       String? argsFile;
       if (installer) {
         final CapturedResult result = await _processRunner.runCaptured(
@@ -744,7 +748,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
       !p.split(value).contains('..');
 
   String _sha256File(File file) {
-    return sha256.convert(file.readAsBytesSync()).toString();
+    return RecoverySnapshot.fileHash(file);
   }
 
   List<_BackupEntry> _backupEntries(

@@ -18,6 +18,7 @@ ProjectDashboardFrame _renderTree(
   Set<String> checked = const <String>{},
   MonitorTheme? theme,
   bool showOutput = false,
+  int logOffset = 0,
   List<String> logs = const <String>['compiler output marker'],
 }) => renderProjectDashboard(
   columns: columns,
@@ -33,6 +34,7 @@ ProjectDashboardFrame _renderTree(
   theme: theme ?? MonitorTheme.plainAscii(),
   now: DateTime.utc(2026),
   showOutput: showOutput,
+  logOffset: logOffset,
 );
 
 void main() {
@@ -203,7 +205,7 @@ void main() {
     );
   });
 
-  test('run timer stays visible at narrow and wide widths', () {
+  test('active run timer gives the space back to the list when idle', () {
     for (int columns in <int>[48, 80, 120]) {
       for (bool completed in <bool>[false, true]) {
         ProjectDashboardFrame frame = renderProjectDashboard(
@@ -226,8 +228,13 @@ void main() {
           now: DateTime.utc(2026, 1, 1, 0, 10, 3),
         );
         String header = Ansi.strip(frame.lines[1]);
-        expect(header, startsWith(completed ? 'FINISHED' : 'RUNNING'));
-        expect(header, endsWith('${completed ? 'Total' : 'Elapsed'} 10m 3s'));
+        if (completed) {
+          expect(header, contains('PROJECTS /'));
+          expect(header, isNot(contains('FINISHED')));
+        } else {
+          expect(header, startsWith('RUNNING'));
+          expect(header, endsWith('Elapsed 10m 3s'));
+        }
         expect(header.length, columns);
       }
     }
@@ -589,6 +596,55 @@ void main() {
     },
   );
 
+  test('Ice project tree and toolbar keep their padded rows clickable', () {
+    final theme = MonitorTheme.detect(
+      env: {'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
+      isTty: true,
+    );
+    final nodes = projectDashboardTree(
+      projectDashboardRows(catalog, run),
+      <String>{},
+    );
+    for (final width in [48, 80, 120, 160]) {
+      final frame = _renderTree(
+        nodes,
+        theme: theme,
+        columns: width,
+        lines: 36,
+        showOutput: true,
+      );
+      expect(frame.lines, hasLength(36));
+      expect(frame.lines.map(Ansi.visibleLength).toSet(), {width});
+      expect(frame.buttons, hasLength(3));
+      for (final row in frame.buttons.entries) {
+        expect(
+          row.value.map((button) => button.id),
+          containsAll(['back', 'build', 'actions']),
+        );
+        expect(frame.lines[row.key], contains(theme.primaryButton));
+        expect(row.value.last.colEnd, lessThanOrEqualTo(width));
+      }
+      if (width >= 120) {
+        final focus = frame.targetRows.entries.where((e) => e.value == 0);
+        expect(focus, hasLength(3));
+        for (final hit in focus) {
+          expect(frame.lines[hit.key], contains(theme.selectionBar));
+        }
+        for (final hit in focus) {
+          final span = frame.disclosures[hit.key]!;
+          expect(span.id, nodes.first.key);
+          expect(span.colEnd - span.colStart, 5);
+          expect(
+            span.colEnd,
+            lessThan(frame.checkboxes[focus.elementAt(1).key]!.colStart),
+          );
+        }
+        expect(frame.targetRows.values, [0, 0, 0, 1, 2]);
+        expect(frame.lines[focus.last.key + 1], contains(theme.alternateRow));
+      }
+    }
+  });
+
   test('tree rendering exposes selection, disclosure, and branch markers', () {
     ProjectDashboardFrame frame = renderProjectDashboard(
       columns: 120,
@@ -608,7 +664,7 @@ void main() {
       now: DateTime.utc(2026),
     );
     expect(frame.lines[4], contains('[-] ALL'));
-    expect(frame.lines[5], contains('> v [-] Iris'));
+    expect(frame.lines[5], contains('> - [-] Iris'));
     expect(frame.lines[6], contains('|-   [X] bukkit'));
     expect(frame.lines[7], contains('`-   [ ] fabric-26.1'));
     expect(frame.selectAllRow, 4);
@@ -630,7 +686,7 @@ void main() {
       now: DateTime.utc(2026),
     );
     expect(collapsed.lines[4], contains('[X] ALL'));
-    expect(collapsed.lines[5], contains('> > [X] Iris'));
+    expect(collapsed.lines[5], contains('> + [X] Iris'));
     expect(collapsed.targetRows.values, <int>[0]);
   });
 
@@ -810,13 +866,13 @@ void main() {
             String row = Ansi.strip(frame.lines[hit.key]);
             ButtonSpan span = hit.value;
             expect(span.id, node.key);
-            expect(span.colEnd - span.colStart, 1);
-            expect(span.colEnd, lessThan(frame.checkboxes[hit.key]!.colStart));
-            String glyph = row.substring(span.colStart, span.colEnd);
+            expect(span.colEnd - span.colStart, 3);
             expect(
-              glyph,
-              ascii ? (node.expanded ? 'v' : '>') : (node.expanded ? '▾' : '▸'),
+              span.colEnd,
+              lessThanOrEqualTo(frame.checkboxes[hit.key]!.colStart),
             );
+            String glyph = row.substring(span.colStart, span.colEnd);
+            expect(glyph, node.expanded ? (ascii ? ' - ' : ' − ') : ' + ');
           }
         }
       }
@@ -856,11 +912,10 @@ void main() {
       expect(output.lines.length, 24);
       expect(full.lines.map(Ansi.visibleLength), everyElement(columns));
       expect(output.lines.map(Ansi.visibleLength), everyElement(columns));
-      if (columns < 120) {
-        expect(full.targetRows.length, greaterThan(output.targetRows.length));
-      } else {
-        expect(output.targetColumns, lessThan(columns));
-      }
+      expect(full.targetRows.length, greaterThan(output.targetRows.length));
+      expect(output.targetColumns, columns);
+      expect(full.logView, isNull);
+      expect(output.logView!.top, greaterThan(output.targetRows.keys.last));
     }
   });
 
@@ -915,13 +970,16 @@ void main() {
       expect(frame.lines.length, 24);
       expect(frame.targetRows.length, nodes.length);
       expect(frame.lines.map(Ansi.visibleLength), everyElement(80));
-      expect(frame.lines[nodes.length + 6], contains('OUTPUT'));
+      expect(
+        frame.lines[frame.targetRows.keys.last + 2],
+        contains('BUILD LOG'),
+      );
       expect(frame.lines.join('\n'), contains('line 1 '));
       expect(frame.lines.join('\n'), contains('line $outputCapacity '));
     }
   });
 
-  test('lateral trees fit labels and leave the remaining width for logs', () {
+  test('wide terminals stack the full project table above the build log', () {
     for (int columns in <int>[120, 180, 240]) {
       List<ProjectDashboardNode> nodes = projectDashboardTree(
         projectDashboardRows(groupedCatalog, null),
@@ -932,11 +990,19 @@ void main() {
         columns: columns,
         showOutput: true,
       );
-      // The detail column joins once the log beside it keeps 60 columns.
-      expect(frame.targetColumns, columns == 120 ? 48 : greaterThan(48));
-      expect(columns - frame.targetColumns, greaterThanOrEqualTo(60));
-      expect(frame.lines[4], contains('TIME'));
-      expect(frame.lines[4].contains('DETAIL'), columns > 120);
+      expect(frame.targetColumns, columns);
+      expect(
+        frame.lines[frame.targetRows.keys.first - 1],
+        isNot(contains('TIME')),
+      );
+      expect(
+        frame.lines[frame.targetRows.keys.first - 1],
+        isNot(contains('DETAIL')),
+      );
+      final header = frame.lines.indexWhere((row) => row.contains('BUILD LOG'));
+      expect(header, greaterThan(frame.targetRows.keys.last));
+      expect(frame.lines[header + 1], startsWith('| compiler output marker'));
+      expect(frame.lines[header], contains('t hide'));
       for (MapEntry<int, int> hit in frame.targetRows.entries) {
         expect(frame.lines[hit.key], contains(nodes[hit.value].displayLabel));
       }
@@ -959,13 +1025,53 @@ void main() {
       columns: 120,
       showOutput: true,
     );
-    expect(bounded.targetColumns, 71);
-    expect(120 - bounded.targetColumns - 1, 48);
-    ButtonSpan checkbox = bounded.checkboxes[5]!;
+    expect(bounded.targetColumns, 120);
     expect(
-      bounded.lines[5].substring(checkbox.colStart, checkbox.colEnd),
+      bounded.lines[bounded.targetRows.keys.first],
+      contains('Extended project with a long display name'),
+    );
+    ButtonSpan checkbox = bounded.checkboxes[bounded.targetRows.keys.first]!;
+    expect(
+      bounded.lines[bounded.targetRows.keys.first].substring(
+        checkbox.colStart,
+        checkbox.colEnd,
+      ),
       '[ ]',
     );
+  });
+
+  test('the log stripes wrapped rows and clamps scroll at the oldest page', () {
+    final nodes = projectDashboardTree(
+      projectDashboardRows([groupedCatalog.last], null),
+      {},
+    );
+    final theme = MonitorTheme.detect(
+      env: {'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
+      isTty: true,
+    );
+    for (final (width, height) in [(56, 18), (80, 24), (120, 36), (180, 40)]) {
+      ProjectDashboardFrame page(int offset) => _renderTree(
+        nodes,
+        columns: width,
+        lines: height,
+        theme: theme,
+        showOutput: true,
+        logs: ['start', 'x' * (width - 4) * 40, 'finish'],
+        logOffset: offset,
+      );
+      final live = page(0);
+      final view = live.logView!;
+      expect(view.top, greaterThan(live.targetRows.keys.last));
+      expect(view.bottom, lessThan(live.buttons.keys.first));
+      expect(live.lines[view.bottom - 1], contains('finish'));
+      expect(live.lines[view.top + 1], isNot(contains(theme.alternateRow)));
+      expect(live.lines[view.top + 2], contains(theme.alternateRow));
+      expect(page(1).lines.join(), isNot(contains('finish')));
+      final oldest = page(500);
+      expect(oldest.lines[view.top + 1], contains('start'));
+      expect(oldest.logView!.offset, 42 - view.capacity);
+      expect(oldest.lines.map(Ansi.visibleLength), everyElement(width));
+    }
   });
 
   test('output wraps long failures and paths without dropping their ends', () {
@@ -985,11 +1091,10 @@ void main() {
         showOutput: true,
         logs: <String>['\x1b[2J$failure\x07', '', path],
       );
-      int left = columns >= 120 ? frame.targetColumns + 3 : 2;
-      int outputStart = columns >= 120 ? 4 : 8;
+      final log = frame.logView!;
       List<String> content = frame.lines
-          .sublist(outputStart, 28)
-          .map((String line) => line.substring(left, columns - 2).trimRight())
+          .sublist(log.top + 1, log.bottom)
+          .map((String line) => line.substring(2, columns - 2).trimRight())
           .toList(growable: false);
       expect(content.join(' '), contains(failure));
       expect(content.join(), contains(path));
@@ -1050,7 +1155,7 @@ void main() {
     expect(nodes.single.status, 'failed');
     expect(frame.targetRows.values, <int>[0]);
     String projectLine = frame.lines[frame.targetRows.keys.single];
-    expect(projectLine, contains('> [ ] Iris (2)'));
+    expect(projectLine, contains('+ [ ] Iris (2)'));
     expect(projectLine, contains('failed'));
   });
 
@@ -1126,7 +1231,7 @@ void main() {
     },
   );
 
-  test('frames fit narrow, stacked, and lateral terminals', () {
+  test('frames fit narrow and wide terminals', () {
     for ((int, int) size in <(int, int)>[
       (1, 1),
       (40, 10),
@@ -1204,7 +1309,7 @@ void main() {
           'back',
           'build',
           'deploy',
-          if (size.$1 >= 80) ...<String>['retry', 'limits'],
+          if (size.$1 >= 80) 'retry',
           'actions',
         ]);
         String row = frame.lines[frame.buttons.keys.single];
@@ -1222,11 +1327,9 @@ void main() {
             contains(label),
           );
         }
-        expect(frame.lines.last, contains('r rebuild failed'));
-        if (size.$1 >= 80) {
-          expect(frame.lines.last, contains('d deliver'));
-          expect(frame.lines.last, contains('l full log'));
-        }
+        expect(frame.lines.last, contains('Space check'));
+        expect(frame.lines.last, contains('? keys'));
+        expect(frame.lines.last, isNot(contains('r rebuild failed')));
       }
     },
   );
@@ -1611,7 +1714,6 @@ void main() {
       Object? result, {
       int code = 0,
       List<String> errors = const <String>[],
-      bool waiting = false,
     }) => projectCommandSummary(
       arguments,
       code: code,
@@ -1620,7 +1722,6 @@ void main() {
       ],
       errors: errors,
       catalog: projects,
-      waiting: waiting,
     );
 
     test('builds name what was queued', () {
@@ -1646,16 +1747,12 @@ void main() {
         'Queued Iris bukkit, Iris fabric-26.3, Iris forge-26.3',
       );
       expect(
-        summary(
-          <String>[
-            'build',
-            '--targets',
-            'iris:bukkit,iris:fabric-26.3,iris:forge-26.3,adapt:bukkit',
-          ],
-          queued,
-          waiting: true,
-        ),
-        'Queued 4 targets in 2 projects; starts after the running build',
+        summary(<String>[
+          'build',
+          '--targets',
+          'iris:bukkit,iris:fabric-26.3,iris:forge-26.3,adapt:bukkit',
+        ], queued),
+        'Queued 4 targets in 2 projects',
       );
     });
 

@@ -51,7 +51,7 @@ Future<void> _run(List<String> arguments) async {
       stdin.hasTerminal &&
       stdout.hasTerminal &&
       Platform.environment['MULTIPLEXOR_NO_UPDATE'] != '1';
-  if (updateCommand || automaticUpdate) {
+  if (updateCommand) {
     GithubUpdateClient? client;
     try {
       client = GithubUpdateClient();
@@ -66,21 +66,13 @@ Future<void> _run(List<String> arguments) async {
         store: SelfUpdateStore(SelfUpdateStore.defaultDirectory(), executable),
         client: client,
       );
-      if (updateCommand) {
-        exitCode = await updater.command(normalizedArgs.sublist(1));
-        if (updater.exitRequired) exit(exitCode);
-        return;
-      }
-      final int? restartCode = await updater.automatic(arguments);
-      if (restartCode != null) {
-        exit(restartCode);
-      }
+      exitCode = await updater.command(normalizedArgs.sublist(1));
+      if (updater.exitRequired) exit(exitCode);
+      return;
     } catch (error) {
       stderr.writeln('[update] $error');
-      if (updateCommand) {
-        exitCode = error is FormatException ? 2 : 1;
-        return;
-      }
+      exitCode = error is FormatException ? 2 : 1;
+      return;
     } finally {
       client?.close();
     }
@@ -97,7 +89,10 @@ Future<void> _run(List<String> arguments) async {
     exit(2);
   }
 
-  final code = await runCli(normalizedArgs);
+  final code = await runCli(
+    normalizedArgs,
+    automaticUpdateArguments: automaticUpdate ? arguments : null,
+  );
   if (code != 0) {
     exit(code);
   }

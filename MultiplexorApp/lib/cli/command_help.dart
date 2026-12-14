@@ -1,6 +1,6 @@
 import 'dart:io';
 
-const String multiplexorSourceVersion = '0.2.0';
+const String multiplexorSourceVersion = '1.0.0';
 const String multiplexorVersion = String.fromEnvironment(
   'MULTIPLEXOR_VERSION',
   defaultValue: multiplexorSourceVersion,
@@ -95,7 +95,7 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
     'build [project] [--all] [--target <id,...>] [--all-targets] [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
     'build <project> (--working-tree|--branch <name>|--worktree <path|branch>) [--target <id,...>] [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
     'build --targets <project:target,...> [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
-    'limits [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--cache-size <GiB>] [--json]',
+    'limits [--mode <auto|quiet|hold>] [--auto] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--cache-size <GiB>] [--json]',
     'status [run] [--json]',
     'logs <run> [--target <id>] [--follow]',
     'cancel <run>',
@@ -218,9 +218,16 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
   ]),
   CommandHelpGroup('addons', <String>[
     'catalog [--json]',
+    'add <definition.json>',
+    'add <id> --provider <file|url|modrinth> --source <location> --servers <type,...> [--kind <plugin|mod>] [--name <name>]',
     'list [instance] [--mc <version>] [--json]',
     'set [instance] (--select <id,id,...>|--none) [--mc <version>]',
     'update [instance] [--mc <version>]',
+  ]),
+  CommandHelpGroup('updates', <String>[
+    'preview [instance] [--mc <version>] [--jar <path>] [--offline] [--json]',
+    'apply <review-id> <component>',
+    'discard <review-id>',
   ]),
   CommandHelpGroup('content', <String>[
     'search <query>',
@@ -397,7 +404,9 @@ void writeCommandHelp(
     write(
       'Retry preserves the saved packaging mode unless --packaging overrides it.',
     );
-    write('A build started while another runs waits in a queue.');
+    write('Independent targets from queued runs share available workers and memory.');
+    write('Use limits --mode quiet for one worker or --mode hold to stop new launches. Resume with --mode auto.');
+    write('Use limits --auto to clear saved job, memory and worker ceilings and share available resources.');
     write(
       'Each project builds from its source: the working tree, another Git worktree, or the committed tree of a branch. plan and build with --working-tree, --branch or --worktree pick one for that run only.',
     );
@@ -428,6 +437,18 @@ void writeCommandHelp(
     write(
       '--server adds a Remote panel server, resolved once through the active connection unless --connection names another. Uploads go to --dir (plugins for plugin and proxy platforms, mods otherwise), replace older copies, and with --restart restart a running server.',
     );
+    write('');
+  }
+  if (group.command == 'updates') {
+    write('Preview checks Multiplexor, managed content for this consumer, and the named or active instance.');
+    write('Apply one component using its review ID. Offline preview uses local addon sources and cached server jars.');
+    write('Server and addon changes require a stopped instance. In its console, enter list, wait until nobody is online, then enter stop and wait for shutdown.');
+    write('Discard a review after applying its components to free its staged artifacts.');
+    write('');
+  }
+  if (group.command == 'addons') {
+    write('Add a local JAR with addons add <id> --provider file --source <path> --servers paper.');
+    write('Use addons set to install a catalog entry and updates preview to review managed updates.');
     write('');
   }
   if (group.command == 'instance') {

@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import '../../utils/terminal/ansi.dart';
 import '../../utils/terminal/term_events.dart';
 import '../../utils/terminal/term_io.dart';
+import '../../utils/terminal/theme.dart';
 import '../minecraft_console_completion.dart';
 import 'pterodactyl_console_protocol.dart';
 import 'pterodactyl_console_session.dart';
@@ -185,6 +186,9 @@ final class PterodactylConsoleTerminal {
   final PterodactylConsoleConnection _connection;
   final PterodactylConsoleTerminalIo _terminal;
   final String _prompt;
+  late final MonitorTheme _theme = _terminal.supportsColor
+      ? MonitorTheme.cached
+      : MonitorTheme.plain();
   final Duration _closeTimeout;
   final Duration _outputBatchDelay;
   final List<String> _buffer = <String>[];
@@ -386,7 +390,7 @@ final class PterodactylConsoleTerminal {
       _printNotice(
         'WAITING',
         '$reason Command retained; press Enter to retry.',
-        _style(Ansi.yellow),
+        _style(_theme.warn),
       );
       return false;
     }
@@ -397,7 +401,7 @@ final class PterodactylConsoleTerminal {
         'ERROR',
         'Unable to send the console command. Command retained; press Enter '
             'to retry.',
-        _style(Ansi.red),
+        _style(_theme.danger),
       );
       return false;
     }
@@ -413,7 +417,7 @@ final class PterodactylConsoleTerminal {
   void _echoSubmittedCommand(String command) {
     _clearChrome();
     _terminal.write(
-      '${_style(Ansi.gray)}${_safe(_prompt)}${_style(Ansi.reset)}'
+      '${_style(_theme.muted)}${_safe(_prompt)}${_style(Ansi.reset)}'
       '${_safe(command)}\r\n',
     );
     _buffer.clear();
@@ -458,7 +462,7 @@ final class PterodactylConsoleTerminal {
         _queueLines(
           lines.map(
             (String line) =>
-                '${_style(Ansi.magenta)}[INSTALL]${_style(Ansi.reset)} '
+                '${_style(_theme.accent)}[INSTALL]${_style(Ansi.reset)} '
                 '${_safe(line)}',
           ),
         );
@@ -489,14 +493,14 @@ final class PterodactylConsoleTerminal {
         _printNotice(
           isError ? 'DAEMON ERROR' : 'DAEMON',
           message,
-          _style(isError ? Ansi.red : Ansi.magenta),
+          _style(isError ? _theme.danger : _theme.accent),
         );
       case PterodactylConsoleUnknownEvent():
         // Wings adds protocol events over time. Unknown names are safe to
         // ignore here and remain available to protocol-level diagnostics.
         break;
       case PterodactylConsoleProtocolWarning(:final message):
-        _printNotice('WARNING', message, _style(Ansi.yellow));
+        _printNotice('WARNING', message, _style(_theme.warn));
       case PterodactylConsoleConnectionEvent(:final state, :final message):
         _transportConnected = switch (state) {
           PterodactylConsoleConnectionState.connected => true,
@@ -532,7 +536,7 @@ final class PterodactylConsoleTerminal {
           _printNotice(
             failed ? 'CONNECTION ERROR' : 'DISCONNECTED',
             message,
-            _style(failed ? Ansi.red : Ansi.yellow),
+            _style(failed ? _theme.danger : _theme.warn),
           );
         } else {
           _redraw();
@@ -551,14 +555,14 @@ final class PterodactylConsoleTerminal {
 
   void _printHeader() {
     final int width = _usableWidth;
-    final String rule = '─' * width;
+    final String rule = _theme.glyphs.frameH * width;
     final String title =
-        '${_style(Ansi.cyan)}${_style(Ansi.bold)}MULTIPLEXOR'
+        '${_style(_theme.accent)}${_style(Ansi.bold)}MULTIPLEXOR'
         '${_style(Ansi.reset)}  ${_style(Ansi.bold)}REMOTE CONSOLE'
         '${_style(Ansi.reset)}';
     _terminal.write(
       '${Ansi.clipVisible(title, width)}\r\n'
-      '${_style(Ansi.gray)}${Ansi.clipVisible(rule, width)}'
+      '${_style(_theme.divider)}${Ansi.clipVisible(rule, width)}'
       '${_style(Ansi.reset)}\r\n',
     );
     _redraw();
@@ -628,7 +632,7 @@ final class PterodactylConsoleTerminal {
     _clearChrome();
     if (dropped > 0) {
       _terminal.write(
-        '${_style(Ansi.yellow)}[OUTPUT]${_style(Ansi.reset)} '
+        '${_style(_theme.warn)}[OUTPUT]${_style(Ansi.reset)} '
         '$dropped older console lines skipped to keep input responsive.'
         '${_style(Ansi.reset)}\r\n',
       );
@@ -669,7 +673,7 @@ final class PterodactylConsoleTerminal {
     _clearChrome();
     final String status = _statusLine();
     final String fullPrompt =
-        '${_style(Ansi.cyan)}${_safe(_prompt)}${_style(Ansi.reset)}';
+        '${_style(_theme.accent)}${_safe(_prompt)}${_style(Ansi.reset)}';
     final String prompt = Ansi.clipVisible(fullPrompt, _usableWidth);
     final int promptWidth = Ansi.visibleLength(prompt);
     final int available = (_usableWidth - promptWidth).clamp(0, 4096);
@@ -677,7 +681,7 @@ final class PterodactylConsoleTerminal {
     final int end = math.min(_buffer.length, start + available);
     final String visibleInput = _buffer.sublist(start, end).map(_safe).join();
     _terminal.write(
-      '\r${Ansi.eraseLine}${_clipRendered(status)}\r\n'
+      '\r${Ansi.eraseLine}${_theme.surface(Ansi.padVisible(_clipRendered(status), _usableWidth), _theme.panel)}\r\n'
       '${Ansi.eraseLine}$prompt$visibleInput',
     );
     _chromeVisible = true;
@@ -706,8 +710,8 @@ final class PterodactylConsoleTerminal {
       if (_memory case final int memory) _memoryLabel(memory),
     ];
     final String tabHint = _completionHint ?? 'complete';
-    return '${metrics.join('${_style(Ansi.gray)} · ${_style(Ansi.reset)}')}  '
-        '${_style(Ansi.gray)}[Tab] $tabHint · [Esc] back · [Enter] send'
+    return '${metrics.join('${_style(_theme.muted)} · ${_style(Ansi.reset)}')}  '
+        '${_style(_theme.muted)}[Tab] $tabHint · [Esc] back · [Enter] send'
         '${_style(Ansi.reset)}';
   }
 
@@ -792,20 +796,20 @@ final class PterodactylConsoleTerminal {
         : 'MEM ${_bytes(memory)}';
   }
 
-  static String _stateTone(String state) {
+  String _stateTone(String state) {
     final String normalized = state.toLowerCase();
     if (normalized.contains('error') || normalized.contains('offline')) {
-      return Ansi.red;
+      return _theme.danger;
     }
     if (normalized.contains('stop') ||
         normalized.contains('disconnect') ||
         normalized.contains('refresh')) {
-      return Ansi.yellow;
+      return _theme.warn;
     }
     if (normalized.contains('running') || normalized.contains('connect')) {
-      return Ansi.green;
+      return _theme.ok;
     }
-    return Ansi.gray;
+    return _theme.muted;
   }
 
   void _finishDisplay() {

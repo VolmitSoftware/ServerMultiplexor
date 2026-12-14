@@ -123,6 +123,121 @@ class WizardAddonOption {
 }
 
 extension _AddonWizard on InteractiveWizard {
+  Future<void> _addToCatalog() async {
+    final kind = [
+      'plugin',
+      'mod',
+    ][await Ui.choose('Addon kind', ['Plugin', 'Mod'])];
+    final provider = [
+      'modrinth',
+      'url',
+      'file',
+    ][await Ui.choose('Source', ['Modrinth', 'JAR URL', 'Local JAR'])];
+    final source = await Ui.input(switch (provider) {
+      'modrinth' => 'Modrinth project slug or ID',
+      'url' => 'JAR URL',
+      _ => 'Local JAR path',
+    });
+    final id = await Ui.input(
+      'Catalog ID',
+      validator: (text) => RegExp(r'^[a-z0-9][a-z0-9-]*$').hasMatch(text),
+      validationMessage: 'Use lowercase letters, digits and hyphens.',
+    );
+    final name = await Ui.input('Display name', defaultValue: id);
+    final types = kind == 'mod'
+        ? ['fabric', 'forge', 'neoforge']
+        : ['paper', 'purpur', 'spigot', 'folia', 'leaf', 'canvas', 'mohist'];
+    final selected = await Ui.checklist('Compatible server types', types);
+    if (selected.isEmpty) {
+      Ui.report('Select a server type to add this entry');
+      return;
+    }
+    await _settle(
+      await _shellRun([
+        'addons',
+        'add',
+        id,
+        '--provider',
+        provider,
+        '--source',
+        source,
+        '--kind',
+        kind,
+        '--name',
+        name,
+        '--servers',
+        selected.map((i) => types[i]).join(','),
+      ]),
+      'Added $name to the catalog',
+    );
+  }
+
+  Future<void> _reviewUpdates(String? instance) async {
+    final offline =
+        await Ui.choose('Update sources', [
+          'Check upstream and local artifacts',
+          'Use local artifacts offline',
+        ]) ==
+        1;
+    final response = await Ui.spin(
+      'Preparing update preview',
+      () => passthrough.capture([
+        'updates',
+        'preview',
+        if (instance != null && instance.isNotEmpty) instance,
+        '--json',
+        if (offline) '--offline',
+      ]),
+    );
+    if (!response.success) {
+      Ui.error(response.stderr.trim());
+      await Ui.pause();
+      return;
+    }
+    final result = jsonDecode(response.stdout) as Map<String, Object?>;
+    for (final line in result['summary'] as List) {
+      Ui.note(line as String);
+    }
+    final review = result['review'] as String?;
+    if (review == null) {
+      await Ui.pause();
+      return;
+    }
+    Ui.note('Review $review');
+    final components = List<String>.from(result['components'] as List);
+    bool needsStop = result['needsStop'] == true;
+    while (components.isNotEmpty) {
+      final index = await Ui.choose('Apply reviewed update', [
+        ...components,
+        'Keep review for later',
+        'Discard review',
+      ]);
+      if (index == components.length) return;
+      if (index == components.length + 1) {
+        await _settle(
+          await _shellRun(['updates', 'discard', review]),
+          'Discarded review',
+        );
+        return;
+      }
+      final component = components[index];
+      if (needsStop && {'addons', 'server'}.contains(component)) {
+        final name = result['instance'] as String;
+        Ui.note(
+          'Enter list in the console. Wait until nobody is online, then enter stop and wait for shutdown.',
+        );
+        if (!await Ui.confirm('Open the console for $name?')) return;
+        await _shellRun(['runtime', 'console', name]);
+        needsStop = false;
+      }
+      final code = await _shellRun(['updates', 'apply', review, component]);
+      await _settle(code, 'Applied $component update');
+      if (code != 0) return;
+      components.removeAt(index);
+    }
+    await _shellRun(['updates', 'discard', review]);
+  }
+
   /// Returns false on a command failure so setup cannot reach its first start.
   /// Escape propagates to the dashboard's existing back-navigation handler.
   Future<bool> _configureInstanceAddons(

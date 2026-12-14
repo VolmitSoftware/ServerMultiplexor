@@ -1,6 +1,6 @@
 /// `runtime watch` — the full-screen monitor, and its one-shot snapshot.
 ///
-/// Interactive runs land on exactly the dashboard the wizard lands on, with
+/// Interactive runs open the same live dashboard as the wizard, with
 /// the same flows behind every hand-off: this handler builds the wizard and
 /// calls [InteractiveWizard.runMonitor], so the dispatch lives in one place.
 /// `--once` is the scriptable half — one sweep, one frame, no terminal
@@ -31,7 +31,10 @@ const int _snapshotLines = 32;
 
 /// Runs `runtime watch`. With `--once`, prints a single frame to stdout and
 /// returns; otherwise opens the live dashboard.
-Future<int> handleRuntimeWatch(List<String> args) async {
+Future<int> handleRuntimeWatch(
+  List<String> args, {
+  List<String>? automaticUpdateArguments,
+}) async {
   if (args.contains('--once')) {
     return _printSnapshot();
   }
@@ -52,6 +55,7 @@ Future<int> handleRuntimeWatch(List<String> args) async {
     pterodactylSmb: pterodactylSmbService,
     transfer: pterodactylTransferService,
     requestedConsumer: appContext.requestedConsumer,
+    automaticUpdateArguments: automaticUpdateArguments,
   );
   await wizard.runMonitor();
   return 0;

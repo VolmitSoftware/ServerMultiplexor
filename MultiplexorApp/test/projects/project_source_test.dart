@@ -336,6 +336,8 @@ done
       String tree = await checkoutProjectBranch(store, 'app', release, opened);
       expect(File(p.join(tree, 'input.txt')).readAsStringSync(), 'release');
       expect(File(p.join(tree, '.git')).existsSync(), isFalse);
+      File unchanged = File(p.join(tree, 'gradlew'));
+      final modified = unchanged.lastModifiedSync();
       File marker = File(p.join(tree, 'marker'))..writeAsStringSync('kept');
       expect(await checkoutProjectBranch(store, 'app', release, opened), tree);
       expect(marker.existsSync(), isTrue);
@@ -350,6 +352,7 @@ done
       await checkoutProjectBranch(store, 'app', moved, opened);
       expect(File(p.join(tree, 'input.txt')).readAsStringSync(), 'release 2');
       expect(marker.existsSync(), isFalse);
+      expect(unchanged.lastModifiedSync(), modified);
       expect(userState(), before);
     },
     skip: Platform.isWindows,

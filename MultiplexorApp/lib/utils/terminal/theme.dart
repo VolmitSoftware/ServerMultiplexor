@@ -138,30 +138,30 @@ class _Palette {
     bright: true,
   );
   static const ToneToken text = ToneToken(
-    rgb: <int>[222, 226, 232],
+    rgb: <int>[222, 231, 239],
     ansi256: 253,
     basic: 7,
   );
   static const ToneToken textStrong = ToneToken(
-    rgb: <int>[240, 244, 250],
+    rgb: <int>[255, 255, 255],
     ansi256: 255,
     basic: 7,
     bright: true,
   );
   static const ToneToken faint = ToneToken(
-    rgb: <int>[130, 136, 144],
-    ansi256: 245,
+    rgb: <int>[147, 161, 174],
+    ansi256: 247,
     basic: 0,
     bright: true,
   );
   static const ToneToken muted = ToneToken(
-    rgb: <int>[160, 166, 174],
-    ansi256: 248,
+    rgb: <int>[172, 185, 197],
+    ansi256: 250,
     basic: 7,
   );
   static const ToneToken ok = ToneToken(
-    rgb: <int>[79, 191, 123],
-    ansi256: 78,
+    rgb: <int>[119, 231, 182],
+    ansi256: 115,
     basic: 2,
   );
   static const ToneToken warn = ToneToken(
@@ -175,8 +175,8 @@ class _Palette {
     basic: 1,
   );
   static const ToneToken accent = ToneToken(
-    rgb: <int>[64, 196, 222],
-    ansi256: 45,
+    rgb: <int>[130, 219, 255],
+    ansi256: 117,
     basic: 6,
   );
   static const ToneToken frameActive = accent;
@@ -464,15 +464,47 @@ class MonitorTheme {
   String get bold => depth == ColorDepth.none ? '' : Ansi.bold;
   String get dim => depth == ColorDepth.none ? '' : Ansi.dim;
 
-  /// The background a menu cursor is painted with. Menus — the cooked-mode
-  /// prompt menu and the dashboard's action cards — are the one place a
-  /// background is used: the monitor's rows carry meaning in their
-  /// foreground tone alone, but a menu needs an unmissable cursor.
-  ///
-  /// A 3-bit terminal has no dim background to spend, so it inverts instead;
-  /// a colorless terminal gets no bar at all and relies on the marker glyph.
+  String get canvas => switch (depth) {
+    ColorDepth.truecolor => '\x1B[48;2;4;6;9m',
+    ColorDepth.ansi256 => '\x1B[48;5;16m',
+    _ => '',
+  };
+
+  String get panel => switch (depth) {
+    ColorDepth.truecolor => '\x1B[48;2;11;16;21m',
+    ColorDepth.ansi256 => '\x1B[48;5;233m',
+    _ => '',
+  };
+
+  String get alternateRow => switch (depth) {
+    ColorDepth.truecolor => '\x1B[48;2;18;26;34m',
+    ColorDepth.ansi256 => '\x1B[48;5;235m',
+    _ => '',
+  };
+
+  String get divider => switch (depth) {
+    ColorDepth.truecolor => Ansi.fgRgb(49, 59, 68),
+    ColorDepth.ansi256 => Ansi.fg256(238),
+    _ => frame,
+  };
+
+  String get primaryButton => switch (depth) {
+    ColorDepth.truecolor => '\x1B[48;2;130;219;255m\x1B[38;2;2;18;27m',
+    ColorDepth.ansi256 => '\x1B[48;5;117m\x1B[38;5;16m',
+    ColorDepth.basic => Ansi.inverse,
+    ColorDepth.none => '',
+  };
+
+  /// Reapply the row background after each individual label's reset.
+  String surface(String row, String background) {
+    if (background.isEmpty) return row;
+    final style = '$background$text';
+    return '$style${row.replaceAll(Ansi.reset, '$reset$style')}$reset';
+  }
+
   String get selectionBar => switch (depth) {
-    ColorDepth.truecolor || ColorDepth.ansi256 => Ansi.bgHighlight,
+    ColorDepth.truecolor => '\x1B[48;2;17;50;70m',
+    ColorDepth.ansi256 => Ansi.bgHighlight,
     ColorDepth.basic => Ansi.inverse,
     ColorDepth.none => '',
   };

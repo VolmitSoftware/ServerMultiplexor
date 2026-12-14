@@ -101,7 +101,12 @@ Future<void> main(List<String> arguments) async {
         runs: runs,
         rows: rows,
         catalog: catalog,
-        limits: ProjectBuildLimits(jobs: 3, memoryMiB: 16384, workers: 6),
+        limits: ProjectBuildLimits(
+          jobs: 3,
+          memoryMiB: 16384,
+          workers: 6,
+          auto: options.contains('auto'),
+        ),
         checkedTargets: options.contains('project')
             ? const <String>[]
             : const <String>['wormholes:bukkit', 'wormholes:fabric'],

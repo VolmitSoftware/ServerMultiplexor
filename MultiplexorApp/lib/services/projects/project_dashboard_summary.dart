@@ -55,14 +55,13 @@ String projectTargetsText(
 }
 
 /// One footer line for a finished dashboard command, read from its JSON
-/// result or its last error. [waiting] notes a build queued behind another.
+/// result or its last error.
 String projectCommandSummary(
   List<String> arguments, {
   required int code,
   required List<String> output,
   required List<String> errors,
   required List<Map<String, Object?>> catalog,
-  bool waiting = false,
   int retried = 0,
 }) {
   String command = arguments.firstOrNull ?? '';
@@ -96,12 +95,11 @@ String projectCommandSummary(
       continue;
     }
   }
-  String after = waiting ? '; starts after the running build' : '';
   switch (command) {
     case 'build':
-      return 'Queued ${projectTargetsText(_buildKeys(arguments, catalog), catalog)}$after';
+      return 'Queued ${projectTargetsText(_buildKeys(arguments, catalog), catalog)}';
     case 'retry':
-      return 'Queued a rebuild of ${retried == 1 ? '1 failed target' : '$retried failed targets'}$after';
+      return 'Queued a rebuild of ${retried == 1 ? '1 failed target' : '$retried failed targets'}';
     case 'deploy':
       List<String> files = <String>[
         for (Map<String, Object?> action in projectMaps(result?['actions']))
@@ -121,8 +119,17 @@ String projectCommandSummary(
           ? 'Removed destination ${projectText(removed['name'])}'
           : 'Saved destination ${projectText(result?['name'])}';
     case 'limits':
-      return 'Limits saved: ${result?['jobs']} jobs, ${result?['memoryMiB']} MiB, '
-          '${result?['workers']} workers, ${result?['cacheGiB']} GiB cache';
+      if (result?['mode'] == 'hold') return 'New builds on hold · p to resume';
+      if (result?['mode'] == 'quiet') {
+        return 'Quiet mode · new builds use one worker';
+      }
+      if (result?['auto'] == true) {
+        return 'Automatic build allocation enabled';
+      }
+      final jobs = result?['jobs'];
+      final workers = result?['workers'];
+      return 'Limits saved: $jobs ${jobs == 1 ? 'job' : 'jobs'}, ${result?['memoryMiB']} MiB, '
+          '$workers ${workers == 1 ? 'worker' : 'workers'}, ${result?['cacheGiB']} GiB cache';
     case 'scan':
       int count = projectMaps(result?['projects']).length;
       return 'Scanned ${count == 1 ? '1 project' : '$count projects'}';

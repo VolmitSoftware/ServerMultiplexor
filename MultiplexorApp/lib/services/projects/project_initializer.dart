@@ -296,7 +296,7 @@ gradle.projectsEvaluated {
         }
         return [
             id: target.id, tasks: tasks, arguments: [], java: requiredJava,
-            memoryMiB: 4096, workers: 2, dependsOn: [],
+            dependsOn: [],
             artifacts: [[path: artifact, role: target.platform == null ? 'library' : 'runtime',
                 platforms: target.platform == null ? [] : [target.platform], minecraftVersions: target.minecraftVersions]]
         ]

@@ -1,4 +1,5 @@
 import '../../models/consumer_profile.dart';
+import '../runtime_state.dart';
 import 'metric_sample.dart';
 import 'metrics_sampler.dart';
 import 'monitor_frame_util.dart';
@@ -11,9 +12,11 @@ class LocalMonitorFeed implements MonitorMetricsSource {
     required Future<String?> Function(ConsumerProfile) capturePrimary,
     Map<ConsumerProfile, TrendStore> stores =
         const <ConsumerProfile, TrendStore>{},
+    Duration? historyWindow,
     int ringCapacity = 900,
     DateTime Function()? clock,
-  }) : _capturePrimary = capturePrimary,
+  }) : _historyWindow = historyWindow,
+       _capturePrimary = capturePrimary,
        _clock = clock ?? (() => DateTime.now().toUtc()) {
     for (final ConsumerProfile profile in profiles) {
       _samplers[profile] = MetricsSampler(
@@ -45,18 +48,34 @@ class LocalMonitorFeed implements MonitorMetricsSource {
   final Map<ConsumerProfile, String?> _primary = <ConsumerProfile, String?>{};
   final Map<ConsumerProfile, String> _primaryErrors =
       <ConsumerProfile, String>{};
+  Duration? _historyWindow;
+  final _inventory = <ConsumerProfile, List<String>>{};
   bool _sweeping = false;
   late DateTime _sampleTime;
 
   static String identifier(ConsumerProfile profile, String name) =>
       '${profile.shortName}/$name';
 
-  Future<void> initialize({required Duration window}) async {
-    await sweep();
-    await Future.wait<void>(<Future<void>>[
-      for (final MetricsSampler sampler in _samplers.values)
-        _initializeStore(sampler, window),
-    ]);
+  /// Show locally registered instances while the first metrics sweep runs.
+  void seedInventory(ConsumerProfile profile, String listing) {
+    const suffix = ' (active)';
+    final names = <String>[];
+    for (final line in listing.split('\n')) {
+      final text = line.trim();
+      if (text.isEmpty) continue;
+      final active = text.endsWith(suffix);
+      final name = active
+          ? text.substring(0, text.length - suffix.length)
+          : text;
+      if (active) _primary[profile] = name;
+      names.add(name);
+    }
+    _inventory[profile] = names;
+  }
+
+  Future<void> initialize({required Duration window}) {
+    _historyWindow = window;
+    return sweep();
   }
 
   @override
@@ -68,6 +87,13 @@ class LocalMonitorFeed implements MonitorMetricsSource {
       await Future.wait<void>(<Future<void>>[
         for (final ConsumerProfile profile in profiles) _sweepProfile(profile),
       ]);
+      if (_historyWindow case final window?) {
+        _historyWindow = null;
+        await Future.wait([
+          for (final sampler in _samplers.values)
+            _initializeStore(sampler, window),
+        ]);
+      }
     } finally {
       _sweeping = false;
     }
@@ -102,13 +128,50 @@ class LocalMonitorFeed implements MonitorMetricsSource {
     }
   }
 
+  /// Highest of three recent readings on the slowest running server. One
+  /// bad tick or a repeated sample must never slow down the build queue.
+  ({DateTime time, double? tps})? get buildHealth {
+    final captured = _samplers.values
+        .map((s) => s.lastSuccessfulSweep)
+        .nonNulls;
+    if (captured.isEmpty) return null;
+    final time = captured.reduce((a, b) => a.isAfter(b) ? a : b);
+    double? lowest;
+    for (final sampler in _samplers.values) {
+      if (sampler.lastSuccessfulSweep != time) continue;
+      for (final name in sampler.instances) {
+        final samples = sampler.history(name).reversed.take(3).toList();
+        if (samples.map((s) => s.ts).toSet().length != 3 ||
+            samples.first.ts != time ||
+            time.difference(samples.last.ts) > const Duration(seconds: 10) ||
+            samples.any(
+              (s) => s.state != RuntimeState.running || s.tps == null,
+            )) {
+          continue;
+        }
+        final peak = samples.map((s) => s.tps!).reduce((a, b) => a > b ? a : b);
+        if (lowest == null || peak < lowest) lowest = peak;
+      }
+    }
+    return (time: time, tps: lowest);
+  }
+
   MonitorSnapshot snapshot({
     List<MonitorNetworkGroup> networks = const <MonitorNetworkGroup>[],
     Map<String, String> advertisedEndpoints = const <String, String>{},
     bool networkTopologyStale = false,
+    String? projectSummary,
   }) {
+    List<String> namesFor(ConsumerProfile profile) {
+      final sampler = _samplers[profile]!;
+      if (sampler.lastSuccessfulSweep == null) {
+        return _inventory[profile] ?? const [];
+      }
+      return sampler.instances;
+    }
+
     final MonitorNetworkTree pluginTree = MonitorNetworkTree.project(
-      _samplers[ConsumerProfile.plugin]!.instances,
+      namesFor(ConsumerProfile.plugin),
       networks,
     );
     final List<String> instances = <String>[];
@@ -135,9 +198,8 @@ class LocalMonitorFeed implements MonitorMetricsSource {
       if (primaryError != null) {
         errors.add('${profile.shortName} primary: $primaryError');
       }
-      final List<String> names = profile == ConsumerProfile.plugin
-          ? pluginTree.instances
-          : sampler.instances;
+      // Network relationships belong in details, not the consumer list order.
+      final names = namesFor(profile);
       for (final String name in names) {
         final String id = identifier(profile, name);
         instances.add(id);
@@ -158,6 +220,7 @@ class LocalMonitorFeed implements MonitorMetricsSource {
       instanceConsumers: instanceConsumers,
       primaryInstances: primaryInstances,
       groupedLocal: true,
+      projectSummary: projectSummary,
       flags: flags,
       captureError: errors.isEmpty ? null : errors.join('; '),
       lastSuccessfulCapture: everyProfileCaptured

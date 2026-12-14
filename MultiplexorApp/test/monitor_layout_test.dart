@@ -141,19 +141,15 @@ void main() {
     expect(columnOf(wide, 'running'), columnOf(plain, 'running'));
   });
 
-  test('a tall terminal gives its spare rows to the card, not the group', () {
+  test('a tall terminal keeps tagged server rows adjacent above the card', () {
     final List<String> rows = _frame(
       columns: 200,
       lines: 90,
       logLines: <String>[for (int i = 0; i < 80; i++) 'log line $i'],
     );
-    final int plugins = _rowOf(rows, 'Plugins');
-    final int fabric = _rowOf(rows, 'Fabric');
-    expect(
-      fabric - plugins,
-      lessThanOrEqualTo(5),
-      reason: 'the Plugins group keeps its natural height',
-    );
+    final tagged = rows.indexWhere((line) => line.contains('[PLUGIN]'));
+    expect(tagged, greaterThanOrEqualTo(0));
+    expect(rows[tagged + 1], contains('[PLUGIN]'));
     expect(rows.join('\n'), contains('log line 79'));
     expect(_rowOf(rows, 'LOG'), greaterThan(_rowOf(rows, '─ LEAF')));
   });

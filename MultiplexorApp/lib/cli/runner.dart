@@ -43,7 +43,10 @@ void _restoreTerminal() => TermIo.instance.restoreTerminal();
 
 void _reportToStderr(String message) => stderr.writeln(message);
 
-Future<int> runCli(List<String> args) async {
+Future<int> runCli(
+  List<String> args, {
+  List<String>? automaticUpdateArguments,
+}) async {
   try {
     if (isCliHelpRequest(args)) return printCliHelpForArgs(args);
     if (isCliVersionRequest(args)) {
@@ -51,7 +54,7 @@ Future<int> runCli(List<String> args) async {
       return 0;
     }
     if (args.isEmpty || (args.length == 1 && args.first == 'wizard')) {
-      await handleWizard();
+      await handleWizard(automaticUpdateArguments: automaticUpdateArguments);
       return 0;
     }
     if (args.first == 'remote' || args.first == 'ptero') {
@@ -65,7 +68,10 @@ Future<int> runCli(List<String> args) async {
       return 0;
     }
     if (command.arguments.take(2).join(' ') == 'runtime watch') {
-      return await handleRuntimeWatch(command.arguments.sublist(2));
+      return await handleRuntimeWatch(
+        command.arguments.sublist(2),
+        automaticUpdateArguments: automaticUpdateArguments,
+      );
     }
     return await passthroughService.run(command.arguments);
   } on FormatException catch (error) {

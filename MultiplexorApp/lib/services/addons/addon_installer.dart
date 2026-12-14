@@ -144,7 +144,17 @@ final class AddonInstaller {
     required Future<void> Function() beforeCommit,
     required void Function(void Function()) commit,
     bool update = false,
+    Directory? saveReview,
+    Directory? loadReview,
+    Map<String, Object?>? review,
   }) async {
+    if ((loadReview == null) != (review == null) ||
+        saveReview != null && loadReview != null ||
+        (saveReview != null || loadReview != null) && !update) {
+      throw ArgumentError(
+        'An addon review requires exactly one complete update operation.',
+      );
+    }
     final Set<String> selected = catalog.expand(selection);
     for (final String id in selected) {
       final String? reason = catalog.entries[id]!.unavailableReason(
@@ -164,7 +174,11 @@ final class AddonInstaller {
     bool preserveStage = false;
     final AddonResolver resolver = AddonResolver(workspace);
     try {
-      lock.lockSync(FileLock.exclusive);
+      await lock.lock(
+        saveReview == null
+            ? FileLock.blockingExclusive
+            : FileLock.blockingShared,
+      );
       locked = true;
       final AddonState previous = AddonState.read(instancePath);
       _checkExisting(previous);
@@ -185,88 +199,126 @@ final class AddonInstaller {
       // A newly resolved dependent may require a newer dependency than the
       // installed one. Resolve its whole declared closure in the same batch.
       final Set<String> refresh = catalog.expand(refreshRoots);
-      stage = Directory(
-        instancePath,
-      ).createTempSync('.multiplexor-addons-stage-');
+      saveReview?.createSync(recursive: true);
+      stage = (saveReview ?? Directory(instancePath)).createTempSync(
+        '.multiplexor-addons-stage-',
+      );
       final List<String> refreshIds = selected
           .where(refresh.contains)
           .toList(growable: false);
-      for (final String id in refreshIds) {
-        final AddonDefinition definition = catalog.entries[id]!;
-        report(
-          '[INFO] Resolving ${definition.name} for $serverType Minecraft $minecraft',
-        );
-      }
-      final List<ResolvedAddon> resolutions =
-          await boundedMap<String, ResolvedAddon>(
-            refreshIds,
-            (String id) =>
-                resolver.resolve(catalog.entries[id]!, serverType, minecraft),
-          );
-      final Map<String, ResolvedAddon> resolvedById = <String, ResolvedAddon>{
-        for (int index = 0; index < refreshIds.length; index++)
-          refreshIds[index]: resolutions[index],
-      };
-
-      // Resolve independently, then validate in dependency order before any
-      // downloads. Completion order cannot change which dependencies qualify.
-      final Map<String, Set<String?>> projectVersions =
-          <String, Set<String?>>{};
-      for (final String id in selected) {
-        final ResolvedAddon? resolved = resolvedById[id];
-        for (final String project
-            in resolved?.requiredProjects ?? const <String>[]) {
-          final Set<String?>? versions = projectVersions[project];
-          final String name = catalog.entries[id]!.name;
-          if (versions == null) {
-            throw StateError(
-              '$name requires Modrinth project $project. Add it to the catalog and dependencies.',
-            );
-          }
-          final String? requiredVersion = resolved!.requiredVersions[project];
-          if (requiredVersion != null && !versions.contains(requiredVersion)) {
-            throw StateError(
-              '$name requires Modrinth project $project version $requiredVersion. Set that dependency source\'s versionId to $requiredVersion.',
-            );
-          }
-        }
-        final String? projectId = resolved == null
-            ? previous.entries[id]!.json['projectId'] as String?
-            : resolved.projectId;
-        final String? versionId = resolved == null
-            ? previous.entries[id]!.json['versionId'] as String?
-            : resolved.versionId;
-        if (projectId != null) {
-          projectVersions
-              .putIfAbsent(projectId, () => <String?>{})
-              .add(versionId);
-        }
-      }
-
       final Directory transaction = stage;
-      final List<_PreparedAddon> prepared =
-          await boundedMap<String, _PreparedAddon>(refreshIds, (
-            String id,
-          ) async {
-            final AddonDefinition definition = catalog.entries[id]!;
-            final ResolvedAddon resolved = resolvedById[id]!;
-            final File download = File(p.join(transaction.path, '$id.jar'));
-            await resolver.download(resolved, download);
-            final InstalledAddon entry = InstalledAddon(<String, Object?>{
-              'id': id,
-              'file': definition.file,
-              'sha256': (await sha256.bind(download.openRead()).first)
-                  .toString(),
-              'version': resolved.version,
-              'source': resolved.location,
-              if (resolved.projectId != null) 'projectId': resolved.projectId,
-              if (resolved.versionId != null) 'versionId': resolved.versionId,
-              'minecraft': minecraft,
-              'serverType': serverType,
-              'filePrefixes': definition.filePrefixes,
-            });
-            return _PreparedAddon(entry, download);
+      final List<_PreparedAddon> prepared;
+      if (loadReview != null && review != null) {
+        if (jsonEncode(previous.toJson()) != jsonEncode(review['previous'])) {
+          throw StateError('Managed addons changed. Preview again.');
+        }
+        if (jsonEncode(await _installedHashes(previous)) !=
+            jsonEncode(review['installed'])) {
+          throw StateError('Installed addon files changed after preview.');
+        }
+        final entries = (review['next'] as List).map(
+          (e) => InstalledAddon(addonObject(e)),
+        );
+        prepared = [];
+        for (final entry in entries) {
+          if (entry.file != catalog.entries[entry.id]?.file ||
+              entry.json['minecraft'] != minecraft ||
+              entry.json['serverType'] != serverType) {
+            throw StateError('Addon compatibility changed. Preview again.');
+          }
+          final snapshot = File(p.join(loadReview.path, '${entry.id}.jar'));
+          _regularFileOrMissing(snapshot.path);
+          final file = await snapshot.copy(
+            p.join(transaction.path, '${entry.id}.jar'),
+          );
+          if ((await sha256.bind(file.openRead()).first).toString() !=
+              entry.hash) {
+            throw StateError(
+              'Reviewed addon checksum mismatch for ${entry.id}',
+            );
+          }
+          prepared.add(_PreparedAddon(entry, file));
+        }
+        if (prepared.length != selected.length ||
+            !prepared.map((e) => e.entry.id).toSet().containsAll(selected)) {
+          throw StateError('Addon dependencies changed. Preview again.');
+        }
+      } else {
+        for (final String id in refreshIds) {
+          final AddonDefinition definition = catalog.entries[id]!;
+          report(
+            '[INFO] Resolving ${definition.name} for $serverType Minecraft $minecraft',
+          );
+        }
+        final List<ResolvedAddon> resolutions =
+            await boundedMap<String, ResolvedAddon>(
+              refreshIds,
+              (String id) =>
+                  resolver.resolve(catalog.entries[id]!, serverType, minecraft),
+            );
+        final Map<String, ResolvedAddon> resolvedById = <String, ResolvedAddon>{
+          for (int index = 0; index < refreshIds.length; index++)
+            refreshIds[index]: resolutions[index],
+        };
+
+        // Resolve independently, then validate in dependency order before any
+        // downloads. Completion order cannot change which dependencies qualify.
+        final Map<String, Set<String?>> projectVersions =
+            <String, Set<String?>>{};
+        for (final String id in selected) {
+          final ResolvedAddon? resolved = resolvedById[id];
+          for (final String project
+              in resolved?.requiredProjects ?? const <String>[]) {
+            final Set<String?>? versions = projectVersions[project];
+            final String name = catalog.entries[id]!.name;
+            if (versions == null) {
+              throw StateError(
+                '$name requires Modrinth project $project. Add it to the catalog and dependencies.',
+              );
+            }
+            final String? requiredVersion = resolved!.requiredVersions[project];
+            if (requiredVersion != null &&
+                !versions.contains(requiredVersion)) {
+              throw StateError(
+                '$name requires Modrinth project $project version $requiredVersion. Set that dependency source\'s versionId to $requiredVersion.',
+              );
+            }
+          }
+          final String? projectId = resolved == null
+              ? previous.entries[id]!.json['projectId'] as String?
+              : resolved.projectId;
+          final String? versionId = resolved == null
+              ? previous.entries[id]!.json['versionId'] as String?
+              : resolved.versionId;
+          if (projectId != null) {
+            projectVersions
+                .putIfAbsent(projectId, () => <String?>{})
+                .add(versionId);
+          }
+        }
+
+        prepared = await boundedMap<String, _PreparedAddon>(refreshIds, (
+          String id,
+        ) async {
+          final AddonDefinition definition = catalog.entries[id]!;
+          final ResolvedAddon resolved = resolvedById[id]!;
+          final File download = File(p.join(transaction.path, '$id.jar'));
+          await resolver.download(resolved, download);
+          final InstalledAddon entry = InstalledAddon(<String, Object?>{
+            'id': id,
+            'file': definition.file,
+            'sha256': (await sha256.bind(download.openRead()).first).toString(),
+            'version': resolved.version,
+            'source': resolved.location,
+            if (resolved.projectId != null) 'projectId': resolved.projectId,
+            if (resolved.versionId != null) 'versionId': resolved.versionId,
+            'minecraft': minecraft,
+            'serverType': serverType,
+            'filePrefixes': definition.filePrefixes,
           });
+          return _PreparedAddon(entry, download);
+        });
+      }
       final Map<String, InstalledAddon> preparedEntries =
           <String, InstalledAddon>{
             for (final _PreparedAddon item in prepared)
@@ -283,6 +335,19 @@ final class AddonInstaller {
         report(
           '[INFO] Ready: ${catalog.entries[item.entry.id]!.name} ${item.entry.json['version']}',
         );
+      }
+      if (saveReview != null) {
+        for (final item in prepared) {
+          await item.file.copy(p.join(saveReview.path, '${item.entry.id}.jar'));
+        }
+        File(p.join(saveReview.path, 'addons.json')).writeAsStringSync(
+          jsonEncode({
+            'previous': previous.toJson(),
+            'installed': await _installedHashes(previous),
+            'next': prepared.map((e) => e.entry.json).toList(),
+          }),
+        );
+        return selected;
       }
       await beforeCommit();
       commit(() {
@@ -370,6 +435,17 @@ final class AddonInstaller {
         }
       }
     }
+  }
+
+  Future<Map<String, String?>> _installedHashes(AddonState state) async {
+    final hashes = <String, String?>{};
+    for (final entry in state.entries.values) {
+      final file = File(p.join(instancePath, entry.file));
+      hashes[entry.id] = file.existsSync()
+          ? (await sha256.bind(file.openRead()).first).toString()
+          : null;
+    }
+    return hashes;
   }
 
   void _checkExisting(AddonState state) {

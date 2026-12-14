@@ -4,6 +4,15 @@ import 'package:test/test.dart';
 void main() {
   List<String> parse(List<String> args) => LocalCommand.parse(args).arguments;
 
+  test('auto selects a limits policy and takes a value for destinations', () {
+    for (final args in [
+      ['projects', 'limits', '--auto', '--json'],
+      ['projects', 'destination', 'demo', '--auto', 'off'],
+    ]) {
+      expect(parse(args), args);
+    }
+  });
+
   test('clone positional, named and mixed forms share one representation', () {
     for (final List<String> args in <List<String>>[
       <String>['source', 'target'],

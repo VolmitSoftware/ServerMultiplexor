@@ -9,8 +9,11 @@
 /// Everything in this library is pure: no clock reads and no IO.
 library;
 
+import '../../utils/charts/braille_chart.dart';
+import '../../utils/duration_format.dart';
 import '../../utils/terminal/ansi.dart';
 import '../../utils/terminal/button.dart';
+import '../../utils/terminal/nebula.dart';
 import '../../utils/terminal/panel.dart';
 import '../../utils/terminal/theme.dart';
 import '../instance_bulk.dart';
@@ -20,7 +23,19 @@ import 'monitor_frame_util.dart';
 import 'monitor_groups.dart';
 import 'monitor_hitbox.dart';
 import 'monitor_landing.dart';
+import 'monitor_nebula.dart';
 import 'monitor_selection.dart';
+
+part 'monitor_stacked.dart';
+
+bool fitsStackedDashboard(int columns, int lines) =>
+    columns >= 56 && lines >= 18;
+
+/// A manual choice lasts across resizes and Local/Remote session changes.
+final class MonitorLayout {
+  bool listHidden = false;
+  void toggleList() => listHidden = !listHidden;
+}
 
 /// The frame's fixed row budget, top-down: the header panel (a title border,
 /// one facts row and a bottom border), the KPI strip, one row per action bar,
@@ -49,41 +64,6 @@ const int _minListRows = 4;
 const int _idleCardRows = 3;
 const int _minLiveCardRows = 8;
 
-/// Separator between footer hints.
-const String _hintSeparator = ' · ';
-
-/// Local footer key hints in display order — the row exactly as it renders on
-/// a terminal wide enough for all of it.
-const String _localFooterHints =
-    '[tab] local/remote · [enter] open · Space check · a all · x clear · d detail · Shift+R repaint · S stop · X kill · ⌫ delete · O console · '
-    'g consoles · n new · b build · w workspace · r range · '
-    'q quit';
-
-/// Remote replaces Local build and consumer shortcuts with its fleet bulk
-/// menu and connection card. The workspace shortcut remains visible because
-/// that card also owns files and create-many.
-const String _remoteFooterHints =
-    '[tab] local/remote · [enter] open · Space check · a all · x clear · d detail · Shift+R repaint · S stop · X kill · ⌫ delete · '
-    'O live console · n new · b bulk · w workspace · c connection · r range · '
-    'q quit';
-
-/// The order hints are given up in when the terminal is too narrow for all
-/// of them (comma-separated). A hint always leaves whole — a footer clipped
-/// mid-word hides a binding without admitting to it. The ordinary footer keeps
-/// open, detail, repaint, and quit; checked rows prioritize selection controls.
-///
-/// `b build` goes first even though `w workspace` was added after it: the
-/// workspace card `w` raises carries Build & tuning itself, so giving up the
-/// shortcut costs a keystroke, while giving up `w` would leave the card
-/// reachable by mouse alone.
-const String _localFooterDropOrder =
-    'b build,n new,g consoles,O console,X kill,⌫ delete,S stop,'
-    'r range,w workspace,[tab] local/remote,x clear,a all,Space check';
-
-const String _remoteFooterDropOrder =
-    'n new,c connection,X kill,⌫ delete,S stop,O live console,r range,b bulk,w workspace,'
-    '[tab] local/remote,x clear,a all,Space check';
-
 /// The selection action bar's chips. Which set is drawn follows the
 /// selection's own state: you cannot stop what is not running, and starting
 /// what already runs is not an action anyone means.
@@ -94,7 +74,6 @@ const ButtonSpec _detailButton = ButtonSpec(
 const ButtonSpec _moreButton = ButtonSpec(id: actMoreHitId, label: 'MORE');
 
 const List<ButtonSpec> _stoppedButtons = <ButtonSpec>[
-  ButtonSpec(id: actStartHitId, label: 'START'),
   _detailButton,
   _moreButton,
 ];
@@ -107,16 +86,18 @@ const List<ButtonSpec> _liveButtons = <ButtonSpec>[
   _moreButton,
 ];
 
-const List<ButtonSpec> _remoteLiveButtons = <ButtonSpec>[
+const _homeLiveButtons = [
+  ButtonSpec(id: actConsoleHitId, label: 'O CONSOLE'),
   ButtonSpec(id: actStopHitId, label: 'STOP'),
   ButtonSpec(id: actRestartHitId, label: 'RESTART'),
-  ButtonSpec(id: actConsoleHitId, label: 'CONSOLE'),
   _detailButton,
   _moreButton,
 ];
 
-const List<ButtonSpec> _blockedStoppedButtons = <ButtonSpec>[
-  ButtonSpec(id: actStartHitId, label: 'START', enabled: false),
+const List<ButtonSpec> _remoteLiveButtons = <ButtonSpec>[
+  ButtonSpec(id: actStopHitId, label: 'STOP'),
+  ButtonSpec(id: actRestartHitId, label: 'RESTART'),
+  ButtonSpec(id: actConsoleHitId, label: 'CONSOLE'),
   _detailButton,
   _moreButton,
 ];
@@ -148,6 +129,28 @@ const List<ButtonSpec> _workspaceButtons = <ButtonSpec>[
   ButtonSpec(id: wsMoreHitId, label: 'MORE'),
 ];
 
+// Keep creation, builds and consoles together when the bar loses space.
+const _homeButtons = [
+  ButtonSpec(id: wsNewHitId, label: 'n + NEW'),
+  ButtonSpec(id: wsProjectsHitId, label: 'p PROJECTS'),
+  ButtonSpec(id: wsConsolesHitId, label: 'g CONSOLES'),
+  ButtonSpec(id: wsBuildsHitId, label: 'BUILDS'),
+  ButtonSpec(id: wsTuningHitId, label: 'TUNING'),
+  ButtonSpec(id: wsMoreHitId, label: 'w MORE'),
+];
+
+List<ButtonSpec> _homeActions(int columns) {
+  // At 40 columns, drop the plus sign to keep all three shortcuts.
+  if (columns < 42) {
+    return [
+      const ButtonSpec(id: wsNewHitId, label: 'n NEW'),
+      ..._homeButtons.skip(1).take(2),
+    ];
+  }
+  if (columns < 53) return _homeButtons.take(3).toList();
+  return _homeButtons;
+}
+
 const List<ButtonSpec> _remoteWorkspaceButtons = <ButtonSpec>[
   newInstanceButton,
   ButtonSpec(id: wsConnectHitId, label: 'CONNECTION'),
@@ -163,7 +166,9 @@ const List<ButtonSpec> _remoteEmptyWorkspaceButtons = <ButtonSpec>[
 /// [columns] visible columns, ready to be painted as-is.
 ///
 /// Below the [monitorMinColumns] x [monitorMinLines] floor the frame
-/// degrades to [buildResizeRequiredFrame]. Above it the layout is a header
+/// uses compact navigation or [buildResizeRequiredFrame]. Interactive local
+/// and remote views use [_StackedDashboard] when space allows.
+/// The fallback and text export layout consists of a header
 /// panel, a three-card KPI strip, a body (the full-width fleet table over
 /// the selected server's card, split state-dependently — see
 /// [_minLiveCardRows]), a state-aware selection action bar, the workspace
@@ -195,15 +200,35 @@ MonitorFrame buildMonitorFrame({
   required Duration range,
   required DateTime now,
   required DateTime clockNow,
+  // Keep the full table for non-interactive exports (runtime watch --once).
+  bool interactive = false,
+  MonitorLayout? monitorLayout,
   Set<String> checkedInstances = const <String>{},
   String? hoveredId,
   String? pressedId,
   String? updateLabel,
   bool updateChecking = false,
-  String? focusedGroup,
   String? notice,
+  Map<String, String> pending = const {},
   List<String>? logLines,
 }) {
+  if (snapshot.groupedLocal &&
+      columns >= 24 &&
+      lines >= 5 &&
+      (columns < monitorMinColumns || lines < monitorMinLines)) {
+    return _compactHome(
+      snapshot: snapshot,
+      selectedIndex: selectedIndex,
+      columns: columns,
+      lines: lines,
+      theme: theme,
+      hoveredId: hoveredId,
+      pressedId: pressedId,
+      checked: checkedInstances,
+      pending: pending,
+      notice: notice,
+    );
+  }
   if (columns < monitorMinColumns || lines < monitorMinLines) {
     return MonitorFrame(
       rows: buildResizeRequiredFrame(
@@ -217,7 +242,7 @@ MonitorFrame buildMonitorFrame({
 
   // A seven-day history is tens of thousands of samples per server, and
   // every panel below reads only the window: cut it once, up front.
-  snapshot = snapshot.windowed(now.subtract(range));
+  snapshot = snapshot.windowed(now.subtract(range), pending: pending);
   final int total = snapshot.instances.length;
   final bool hasInstances = total > 0;
   final Set<String> checked = snapshot.instances
@@ -242,6 +267,31 @@ MonitorFrame buildMonitorFrame({
       : snapshot.latestFor(selectedInstance);
   final bool selectedLive =
       selectedLatest != null && selectedLatest.state != RuntimeState.stopped;
+  if (interactive &&
+      (snapshot.groupedLocal || snapshot.view == MonitorView.remote) &&
+      fitsStackedDashboard(columns, lines)) {
+    return _StackedDashboard(
+      snapshot,
+      theme,
+      columns,
+      lines,
+      listHidden: monitorLayout?.listHidden ?? false,
+      selected: selectedInstance,
+      checked: checked,
+      hovered: hoveredId,
+      pressed: pressedId,
+    ).render(
+      tick: frame,
+      now: now,
+      clock: clockNow.toLocal(),
+      range: range,
+      rollup: rollup,
+      notice: notice,
+      logs: logLines,
+      update: updateLabel,
+      checking: updateChecking,
+    );
+  }
   final int metadataRows = selectedInstance == null
       ? 0
       : selectedMetadataRowCount(
@@ -249,8 +299,7 @@ MonitorFrame buildMonitorFrame({
           instance: selectedInstance,
           inner: columns - 4,
         );
-  final int cardNeed =
-      selectedInstance == null || snapshot.groupedLocal && focusedGroup != null
+  final int cardNeed = selectedInstance == null
       ? 0
       : metadataRows + (selectedLive ? _minLiveCardRows : _idleCardRows);
   final _FrameBudget layout = _planFrameBudget(
@@ -262,10 +311,11 @@ MonitorFrame buildMonitorFrame({
         (!hasInstances
             ? _minListRows
             : snapshot.groupedLocal
-            ? localMonitorMinimumRows(snapshot)
+            ? _minListRows
             : _minInt(total, 3) + 3) +
         cardNeed,
     bars: hasInstances ? _barRows * 2 : _barRows,
+    keepWorkspace: snapshot.groupedLocal,
   );
   final int bodyTop = layout.headerRows + layout.kpiRows;
   final int budget = lines - bodyTop - layout.bars - _footerRows;
@@ -284,6 +334,8 @@ MonitorFrame buildMonitorFrame({
   );
   final List<String> header = layout.headerRows == _headerRows
       ? fullHeader
+      : snapshot.groupedLocal && snapshot.projectSummary != null
+      ? [_homeTitle(snapshot, theme, columns)]
       : <String>[fullHeader.first];
   final List<String> rows = <String>[
     ...header,
@@ -332,15 +384,13 @@ MonitorFrame buildMonitorFrame({
       cardRows = 0;
     }
     if (snapshot.groupedLocal) {
-      // Groups keep their natural height when there is room; otherwise they
-      // scroll down to their minimum so the selected card still shows.
-      final int spare = bodyRows - localMonitorNaturalRows(snapshot);
-      final int room = bodyRows - localMonitorMinimumRows(snapshot);
+      // Keep the entire list when there is room, otherwise
+      // scroll the list so the selected card still shows.
+      final int spare = bodyRows - (snapshot.instances.length + 3);
+      final int room = bodyRows - _minListRows;
       final int cardFloor = informationFloor;
       final int summaryFloor = metadataRows + _idleCardRows;
-      cardRows = focusedGroup != null
-          ? 0
-          : spare >= cardFloor
+      cardRows = spare >= cardFloor
           ? (selectedLive ? _minInt(spare, liveCeiling) : cardFloor)
           : room >= cardFloor
           ? cardFloor
@@ -351,7 +401,7 @@ MonitorFrame buildMonitorFrame({
     final int listRows = bodyRows - cardRows;
 
     final MonitorPanelRender list = snapshot.groupedLocal
-        ? renderGroupedServerList(
+        ? renderLocalServerList(
             snapshot: snapshot,
             selectedIndex: selected,
             rows: listRows,
@@ -362,7 +412,6 @@ MonitorFrame buildMonitorFrame({
             windowEnd: now,
             checkedInstances: checked,
             hoveredId: hoveredId,
-            focusedGroup: focusedGroup,
           )
         : renderServerList(
             snapshot: snapshot,
@@ -403,18 +452,14 @@ MonitorFrame buildMonitorFrame({
         : ' ${checked.length} SELECTED  ';
     final ButtonRowRender bar = layoutButtonRow(
       buttons: _keepLastChip(
-        snapshot.groupedLocal && focusedGroup != null && checked.isEmpty
-            ? <ButtonSpec>[
-                ButtonSpec(
-                  id: '$groupNewHitPrefix$focusedGroup',
-                  label: '+ NEW',
-                ),
-              ]
-            : checked.isEmpty
+        checked.isEmpty
             ? _selectionButtons(
                 selectedLatest,
+                interactive: interactive,
+                busy: pending.containsKey(selectedInstance),
                 operationBlockReason: operationBlockReason,
                 remote: snapshot.view == MonitorView.remote,
+                groupedLocal: snapshot.groupedLocal,
               )
             : _bulkButtons(snapshot, checked),
         columns - selectionLabel.length,
@@ -435,7 +480,7 @@ MonitorFrame buildMonitorFrame({
       _buttonHits(bar.spans, rows.length - 1, colOffset: selectionLabel.length),
     );
   } else if (snapshot.groupedLocal) {
-    MonitorPanelRender body = renderGroupedServerList(
+    MonitorPanelRender body = renderLocalServerList(
       snapshot: snapshot,
       selectedIndex: -1,
       rows: bodyRows,
@@ -444,7 +489,6 @@ MonitorFrame buildMonitorFrame({
       theme: theme,
       windowStart: now.subtract(range),
       windowEnd: now,
-      focusedGroup: focusedGroup,
       hoveredId: hoveredId,
     );
     rows.addAll(body.rows);
@@ -471,6 +515,8 @@ MonitorFrame buildMonitorFrame({
             ? (remoteDisconnected
                   ? _remoteEmptyWorkspaceButtons
                   : _remoteWorkspaceButtons)
+            : snapshot.groupedLocal
+            ? _homeActions(columns)
             : _workspaceButtons,
         columns,
       ),
@@ -485,6 +531,10 @@ MonitorFrame buildMonitorFrame({
 
   final String? buttonLabel = updateLabel == null
       ? null
+      : snapshot.groupedLocal &&
+            columns < 48 &&
+            updateLabel == 'u DEVELOPMENT BUILD'
+      ? 'u DEV'
       : Ansi.clipVisible(updateLabel, columns ~/ 2 - 4);
   final int updateWidth = buttonLabel == null ? 0 : buttonLabel.length + 4;
   final int hintsWidth = columns - updateWidth - (updateWidth > 0 ? 1 : 0);
@@ -496,10 +546,16 @@ MonitorFrame buildMonitorFrame({
               snapshot.view,
               hasChecked: checked.isNotEmpty,
               groupedLocal: snapshot.groupedLocal,
+              showConsole: selectedLive,
             ),
             hintsWidth,
           ),
           theme.faint,
+        )
+      : notice.startsWith('Failed · ')
+      ? theme.paint(
+          Ansi.clipVisible(monitorPlainText(notice), hintsWidth),
+          theme.danger,
         )
       : theme.paint(
           Ansi.clipVisible('✔ ${monitorPlainText(notice)}', hintsWidth),
@@ -535,6 +591,150 @@ MonitorFrame buildMonitorFrame({
   );
 }
 
+String _homeTitle(MonitorSnapshot snapshot, MonitorTheme theme, int columns) {
+  final summary = snapshot.captureError != null
+      ? 'Metrics unavailable'
+      : snapshot.projectSummary ?? '${snapshot.instances.length} servers';
+  final title = columns >= 40 ? 'MULTIPLEXOR' : 'MUX';
+  return theme.paint(title, '${theme.bold}${theme.accent}') +
+      theme.paint(' · ${monitorPlainText(summary)}', theme.text);
+}
+
+/// A scrolling view of the same focus targets as the full dashboard.
+MonitorFrame _compactHome({
+  required MonitorSnapshot snapshot,
+  required int selectedIndex,
+  required Set<String> checked,
+  required int columns,
+  required int lines,
+  required MonitorTheme theme,
+  required String? hoveredId,
+  required String? pressedId,
+  required String? notice,
+  required Map<String, String> pending,
+}) {
+  final targets = <String>[
+    for (final name in snapshot.instances) '$serverHitPrefix$name',
+  ];
+  final instance = snapshot.instances.isEmpty
+      ? null
+      : snapshot.instances[selectedIndex.clamp(
+          0,
+          snapshot.instances.length - 1,
+        )];
+  final state = instance == null ? null : snapshot.latestFor(instance)?.state;
+  final selected = '$serverHitPrefix$instance';
+  final focus = targets.indexOf(selected);
+  final count = lines - 3;
+  final start = (focus - count ~/ 2).clamp(
+    0,
+    (targets.length - count).clamp(0, targets.length),
+  );
+  final rows = [_homeTitle(snapshot, theme, columns)];
+  final hits = <MonitorHitbox>[];
+  for (final id in targets.skip(start).take(count)) {
+    final name = id.substring(serverHitPrefix.length);
+    final focused = id == selected;
+    final marker = focused ? theme.glyphs.selector : ' ';
+    final sample = snapshot.latestFor(name);
+    final status =
+        pending[name] ??
+        (sample?.state == RuntimeState.stopped
+            ? theme.glyphs.bulletOff
+            : sample?.state.name ?? '…');
+    final flag = checked.contains(name)
+        ? '[x] '
+        : snapshot.isPrimary(name)
+        ? '* '
+        : '';
+    final title = '$flag${snapshot.displayNameFor(name)}';
+    final detail = columns >= 40 && sample?.port != null
+        ? '$status  ${sample!.port}'
+        : status;
+    final tag = monitorConsumerTag(snapshot.consumerFor(name), theme);
+    final tail = columns >= 34 || pending.containsKey(name) ? ' $detail' : '';
+    final width =
+        columns - Ansi.visibleLength(tail) - Ansi.visibleLength(tag) - 3;
+    final label =
+        '${Ansi.padVisible(Ansi.clipVisible(title, width), width)} $tag$tail';
+    hits.add(
+      MonitorHitbox(
+        id: id,
+        row: rows.length,
+        colStart: 0,
+        colEnd: columns,
+        kind: MonitorHitKind.serverRow,
+      ),
+    );
+    rows.add(
+      theme.surface(
+        theme.paint(
+          '$marker $label',
+          focused || id == hoveredId ? theme.accent : theme.text,
+        ),
+        focused || id == hoveredId
+            ? theme.selectionBar
+            : rows.length.isOdd
+            ? theme.panel
+            : theme.alternateRow,
+      ),
+    );
+  }
+  while (rows.length < lines - 2) {
+    rows.add('');
+  }
+  if (columns >= 40) {
+    final actions = layoutButtonRow(
+      buttons: _keepLastChip(_homeActions(columns), columns),
+      width: columns,
+      theme: theme,
+      hoveredId: hoveredId,
+      pressedId: pressedId,
+    );
+    hits.addAll(_buttonHits(actions.spans, rows.length));
+    rows.add(actions.row);
+  } else {
+    final labels = [
+      'n New',
+      'p Projects',
+      columns >= 27 ? 'g Consoles' : 'g Logs',
+    ];
+    int col = 0;
+    for (final (index, label) in labels.indexed) {
+      hits.add(
+        MonitorHitbox(
+          id: _homeButtons[index].id,
+          row: rows.length,
+          colStart: col,
+          colEnd: col + label.length,
+          kind: MonitorHitKind.button,
+        ),
+      );
+      col += label.length + 1;
+    }
+    rows.add(theme.paint(labels.join(' '), theme.accent));
+  }
+  rows.add(
+    theme.paint(
+      notice == null
+          ? _footerHints(
+              columns,
+              snapshot.view,
+              groupedLocal: true,
+              showConsole: state != null && state != RuntimeState.stopped,
+              hasChecked: checked.isNotEmpty,
+            )
+          : monitorPlainText(notice),
+      theme.faint,
+    ),
+  );
+  return padFrame(
+    MonitorFrame(rows: rows, hitboxes: hits),
+    columns: columns,
+    lines: lines,
+  );
+}
+
 /// How a frame of [lines] rows spends them: a three-row header panel or its
 /// one-row title, the KPI strip or nothing, and one or two action bars.
 typedef _FrameBudget = ({int headerRows, int kpiRows, int bars});
@@ -548,6 +748,7 @@ _FrameBudget _planFrameBudget({
   required int columns,
   required int need,
   required int bars,
+  required bool keepWorkspace,
 }) {
   int headerRows = _headerRows;
   int kpiRows = columns >= _kpiMinColumns ? _kpiRows : 0;
@@ -555,7 +756,7 @@ _FrameBudget _planFrameBudget({
   int body() => lines - headerRows - kpiRows - barRows - _footerRows;
   if (body() < need) kpiRows = 0;
   if (body() < need) headerRows = 1;
-  if (body() < need && barRows > _barRows) barRows = _barRows;
+  if (!keepWorkspace && body() < need && barRows > _barRows) barRows = _barRows;
   return (headerRows: headerRows, kpiRows: kpiRows, bars: barRows);
 }
 
@@ -586,9 +787,12 @@ List<ButtonSpec> _keepLastChip(
 }
 
 List<ButtonSpec> _bulkButtons(MonitorSnapshot snapshot, Set<String> checked) {
-  bool eligible(InstanceBulkAction action) => checked.any(
-    (String instance) => monitorBulkEligible(snapshot, instance, action),
-  );
+  final busy = checked.any(snapshot.pending.containsKey);
+  bool eligible(InstanceBulkAction action) =>
+      !busy &&
+      checked.any(
+        (String instance) => monitorBulkEligible(snapshot, instance, action),
+      );
   return <ButtonSpec>[
     ButtonSpec(
       id: bulkStartHitId,
@@ -615,21 +819,48 @@ List<ButtonSpec> _bulkButtons(MonitorSnapshot snapshot, Set<String> checked) {
   ];
 }
 
-/// The chips the selection bar draws for a selection whose latest reading is
-/// [latest]. Anything that is not demonstrably running — stopped, or never
-/// sampled at all — gets the start set.
+/// Local inventory can arrive before metrics. Wait for a reading before
+/// offering start or stop on the home screen.
 List<ButtonSpec> _selectionButtons(
   MetricSample? latest, {
   required String? operationBlockReason,
+  required bool busy,
+  bool interactive = false,
   required bool remote,
+  required bool groupedLocal,
 }) {
+  if (interactive) {
+    final live = latest != null && latest.state != RuntimeState.stopped;
+    final enabled = !busy && operationBlockReason == null;
+    return [
+      if (live)
+        ButtonSpec(id: actConsoleHitId, label: 'CONSOLE', enabled: enabled),
+      if (live) ButtonSpec(id: actStopHitId, label: 'STOP', enabled: enabled),
+      if (busy)
+        _detailButton
+      else
+        const ButtonSpec(id: actMoreHitId, label: 'ACTIONS'),
+    ];
+  }
+  if (busy) {
+    final live = latest != null && latest.state != RuntimeState.stopped;
+    return [
+      for (final button in live ? _blockedLiveButtons : _stoppedButtons)
+        if (button.id == actMoreHitId)
+          ButtonSpec(id: button.id, label: button.label, enabled: false)
+        else
+          button,
+    ];
+  }
+  if (groupedLocal && latest == null) return const [_detailButton, _moreButton];
   final RuntimeState? state = latest?.state;
   final bool live = state != null && state != RuntimeState.stopped;
   if (operationBlockReason != null) {
     return live
         ? (remote ? _blockedRemoteLiveButtons : _blockedLiveButtons)
-        : _blockedStoppedButtons;
+        : _stoppedButtons;
   }
+  if (live && groupedLocal) return _homeLiveButtons;
   return live ? (remote ? _remoteLiveButtons : _liveButtons) : _stoppedButtons;
 }
 
@@ -649,48 +880,44 @@ List<MonitorHitbox> _buttonHits(
     ),
 ];
 
-/// The footer hint row for a [columns]-wide frame: as many of
-/// the provider's hints as fit, dropped whole and highest rank first, so
-/// the row never ends mid-hint and never hides `q quit`.
+/// Keep the compact dashboard usable without a row of every shortcut.
+/// Reserve Quit first and drop whole hints as the terminal narrows.
 String _footerHints(
   int columns,
   MonitorView view, {
   bool hasChecked = false,
   bool groupedLocal = false,
+  required bool showConsole,
 }) {
-  final bool remote = view == MonitorView.remote;
-  String hints = remote ? _remoteFooterHints : _localFooterHints;
-  String dropOrder = remote ? _remoteFooterDropOrder : _localFooterDropOrder;
-  if (groupedLocal) {
-    hints = hints.replaceFirst('Space check', 'Space primary · v check');
-    dropOrder = dropOrder.replaceFirst(',Space check', '');
-    dropOrder = '$dropOrder,d detail,Shift+R repaint';
+  final compact = columns < 60;
+  final check = groupedLocal ? 'v check' : 'Space check';
+  final hints = hasChecked
+      ? [
+          compact ? 'b actions' : 'b selected actions',
+          'x clear',
+          check,
+          'a all',
+        ]
+      : [
+          compact ? '↵ open' : '[enter] open',
+          compact ? 'w more' : 'w workspace',
+          if (groupedLocal && showConsole) 'O console',
+          if (!compact) 'd detail',
+          check,
+          if (groupedLocal) 'Space primary',
+          if (view == MonitorView.remote) 'c connection' else 'g consoles',
+        ];
+  const quit = 'q quit';
+  const gap = ' · ';
+  var remaining = columns - quit.length;
+  final shown = <String>[];
+  for (final hint in hints) {
+    final width = Ansi.visibleLength(hint) + gap.length;
+    if (width > remaining) continue;
+    remaining -= width;
+    shown.add(hint);
   }
-  if (hasChecked) {
-    hints = hints.replaceFirst(
-      remote ? 'b bulk' : 'b build',
-      'b selected actions',
-    );
-    dropOrder = dropOrder
-        .split(',')
-        .where(
-          (String hint) =>
-              !<String>['Space check', 'a all', 'x clear'].contains(hint),
-        )
-        .join(',');
-    dropOrder = '$dropOrder,d detail,Shift+R repaint';
-  }
-  final List<String> shown = hints.split(_hintSeparator);
-  for (final String hint in dropOrder.split(',')) {
-    if (shown.join(_hintSeparator).length <= columns) {
-      break;
-    }
-    shown.remove(hint);
-  }
-  while (shown.length > 1 && shown.join(_hintSeparator).length > columns) {
-    shown.removeAt(0);
-  }
-  return shown.join(_hintSeparator);
+  return [...shown, quit].join(gap);
 }
 
 /// The header panel: brand wordmark, spinner/consumer/clock badge, and one
@@ -717,13 +944,16 @@ List<String> _headerPanel({
 
   final String facts = snapshot.captureError != null
       ? 'METRICS ${snapshot.lastSuccessfulCapture == null ? 'UNAVAILABLE' : 'STALE'} · retrying automatically · ${monitorPlainText(snapshot.captureError!)}'
+      : snapshot.groupedLocal && snapshot.projectSummary != null
+      ? '${monitorPlainText(snapshot.projectSummary!)} · $instances ${instances == 1 ? 'server' : 'servers'} · ${rangeLabel(range)}'
       : 'VIEW ${snapshot.view.name.toUpperCase()} · '
             '${snapshot.groupedLocal ? 'ALL PROFILES' : 'ACTIVE ${snapshot.activeInstance == null ? 'none' : snapshot.displayNameFor(snapshot.activeInstance!)}'} · '
             'RANGE ${rangeLabel(range)} · '
             '$instances SERVERS';
 
-  final String switchLabel =
-      'TAB ${snapshot.view == MonitorView.local ? 'REMOTE' : 'LOCAL'}';
+  final String switchLabel = snapshot.view == MonitorView.local
+      ? 'REMOTE'
+      : 'LOCAL';
   final String switchTone = pressedId == viewSwitchHitId
       ? '${theme.bold}${theme.textStrong}'
       : hoveredId == viewSwitchHitId
@@ -752,12 +982,8 @@ List<String> _headerPanel({
   final String badge = '$badgePrefix$workspaceLabel · $switchLabel$badgeSuffix';
 
   return renderPanel(
-    // The wordmark is the one title the panel does not style itself: the
-    // gradient is a caller-owned run, inlaid verbatim. At ColorDepth.none
-    // gradientTitle returns the plain text, so a plain frame stays free of
-    // escape bytes.
     title: 'MULTIPLEXOR',
-    styledTitle: theme.gradientTitle('MULTIPLEXOR'),
+    styledTitle: theme.paint('MULTIPLEXOR', '${theme.bold}${theme.accent}'),
     badge: badge,
     styledBadge:
         '${theme.paint(badgePrefix, theme.faint)}'
@@ -789,7 +1015,7 @@ List<MonitorHitbox> _headerActionHitboxes(
   final List<MonitorHitbox> hitboxes = <MonitorHitbox>[];
   for (final (String id, String label) in <(String, String)>[
     (workspaceHeaderHitId, 'W WORKSPACES'),
-    (viewSwitchHitId, 'TAB ${view == MonitorView.local ? 'REMOTE' : 'LOCAL'}'),
+    (viewSwitchHitId, view == MonitorView.local ? 'REMOTE' : 'LOCAL'),
   ]) {
     final int start = row.lastIndexOf(label);
     if (start < 0) continue;

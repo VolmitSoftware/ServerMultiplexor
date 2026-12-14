@@ -11,15 +11,16 @@ import 'package:test/test.dart';
 
 final DateTime _now = DateTime.utc(2026, 9, 28);
 
-MonitorSnapshot _fleet({int perGroup = 1}) {
+MonitorSnapshot _fleet({int perGroup = 1, String? projectSummary}) {
   List<String> instances = <String>[
-    for (ConsumerProfile consumer in monitorConsumerGroups)
+    for (ConsumerProfile consumer in ConsumerProfile.values)
       for (int index = 0; index < perGroup; index++)
         '${consumer.shortName}:server-$index',
   ];
   return MonitorSnapshot(
     instances: instances,
     consumerName: 'all',
+    projectSummary: projectSummary,
     groupedLocal: true,
     instanceConsumers: <String, ConsumerProfile>{
       for (String instance in instances)
@@ -29,7 +30,7 @@ MonitorSnapshot _fleet({int perGroup = 1}) {
       for (String instance in instances) instance: instance.split(':').last,
     },
     primaryInstances: <String>{
-      for (ConsumerProfile consumer in monitorConsumerGroups)
+      for (ConsumerProfile consumer in ConsumerProfile.values)
         if (perGroup > 0) '${consumer.shortName}:server-0',
     },
     history: <String, List<MetricSample>>{
@@ -51,11 +52,11 @@ MonitorFrame _frame(
   int selected = 0,
   int columns = 80,
   int lines = 24,
-  String? focusedGroup,
+  List<String>? logLines,
 }) => buildMonitorFrame(
   snapshot: snapshot,
   selectedIndex: selected,
-  focusedGroup: focusedGroup,
+  logLines: logLines,
   frame: 0,
   columns: columns,
   lines: lines,
@@ -66,7 +67,109 @@ MonitorFrame _frame(
 );
 
 void main() {
-  test('populated groups fill spare rows while empty groups stay strips', () {
+  test('the selected live server shows its console alongside metrics', () {
+    const id = 'plugin/active';
+    final snapshot = MonitorSnapshot(
+      instances: const [id],
+      consumerName: 'plugin',
+      groupedLocal: true,
+      history: {
+        id: [
+          MetricSample(
+            ts: _now,
+            instance: id,
+            state: RuntimeState.running,
+            cpuPercent: 12,
+            rssBytes: 12345678,
+            port: 25565,
+          ),
+        ],
+      },
+    );
+    for (final height in [24, 32]) {
+      final frame = _frame(
+        snapshot,
+        lines: height,
+        logLines: const ['older line', 'latest line', ' > ', ''],
+      );
+      final text = frame.rows.join('\n');
+      expect(text, contains('CPU'));
+      expect(text, contains('latest line'));
+      expect(text, contains('O CONSOLE'));
+      if (height == 32) expect(text, contains('older line'));
+    }
+    expect(
+      _frame(snapshot, columns: 40, lines: 12).hitboxes.map((hit) => hit.id),
+      contains(actConsoleHitId),
+    );
+  });
+
+  test('home keeps the project, focused server and core actions on screen', () {
+    final snapshot = _fleet(perGroup: 6, projectSummary: 'Project Iris');
+    final selected = snapshot.instances.length - 1;
+    for (final (width, height) in [
+      (24, 5),
+      (36, 7),
+      (40, 12),
+      (41, 12),
+      (42, 12),
+      (48, 8),
+      (52, 12),
+      (53, 12),
+      (80, 24),
+      (120, 32),
+    ]) {
+      final frame = _frame(
+        snapshot,
+        selected: selected,
+        columns: width,
+        lines: height,
+      );
+      final rows = frame.rows.map(Ansi.strip).toList();
+      final size = '${width}x$height';
+      expect(rows, hasLength(height), reason: size);
+      expect(
+        rows.every((row) => Ansi.visibleLength(row) == width),
+        isTrue,
+        reason: size,
+      );
+      expect(rows.join('\n'), contains('Project Iris'), reason: size);
+      expect(rows.last, contains('q quit'), reason: size);
+      final server = frame.hitboxes.singleWhere(
+        (hit) => hit.id == '$serverHitPrefix${snapshot.instances[selected]}',
+      );
+      expect(rows[server.row], contains('server-5'), reason: size);
+      for (final (id, label) in [
+        (wsNewHitId, 'n new'),
+        (wsProjectsHitId, 'p projects'),
+        (wsConsolesHitId, width < 27 ? 'g logs' : 'g consoles'),
+      ]) {
+        final action = frame.hitboxes.singleWhere((hit) => hit.id == id);
+        expect(action.colEnd, lessThanOrEqualTo(width), reason: size);
+        final text = rows[action.row].substring(action.colStart, action.colEnd);
+        expect(
+          text.toLowerCase().replaceFirst('+ ', ''),
+          contains(label),
+          reason: size,
+        );
+        expect(
+          hitTest(frame.hitboxes, row: action.row, col: action.colStart),
+          id,
+          reason: size,
+        );
+      }
+    }
+  });
+
+  test('empty home still offers creation, projects and consoles', () {
+    final frame = _frame(_fleet(perGroup: 0), columns: 48, lines: 8);
+    expect(
+      frame.hitboxes.map((hit) => hit.id),
+      containsAll([wsNewHitId, wsProjectsHitId, wsConsolesHitId]),
+    );
+  });
+
+  test('only populated consumers share the available rows', () {
     MonitorSnapshot snapshot = MonitorSnapshot(
       instances: const <String>['plugin/demo', 'neoforge/demo'],
       history: const <String, List<MetricSample>>{},
@@ -77,24 +180,6 @@ void main() {
         'neoforge/demo': ConsumerProfile.neoforge,
       },
     );
-    List<MonitorConsumerGroup> groups = planMonitorConsumerGroups(
-      snapshot: snapshot,
-      rows: 26,
-      selectedInstance: 'neoforge/demo',
-    );
-    expect(
-      groups.fold<int>(
-        1,
-        (int sum, MonitorConsumerGroup group) => sum + group.rows,
-      ),
-      26,
-    );
-    expect(groups[1].rows, 1);
-    expect(groups[2].rows, 1);
-    expect((groups[0].rows - groups[3].rows).abs(), lessThanOrEqualTo(1));
-    expect(groups[0].visibleInstances, <String>['plugin/demo']);
-    expect(groups[3].visibleInstances, <String>['neoforge/demo']);
-
     MonitorFrame frame = _frame(snapshot, lines: 40);
     expect(
       frame.rows.take(37).every((String row) => row.trim().isNotEmpty),
@@ -104,7 +189,7 @@ void main() {
         .where((MonitorHitbox box) => box.kind == MonitorHitKind.listArea)
         .toList();
     expect(padding, isNotEmpty);
-    expect(padding.last.id, startsWith('group:area:neoforge:'));
+    expect(padding.last.id, startsWith('servers:area:'));
     expect(frame.rows[padding.last.row].trim(), isNotEmpty);
     expect(
       frame.hitboxes.any(
@@ -135,14 +220,13 @@ void main() {
     MonitorFrame frame = _frame(snapshot);
     List<String> rows = frame.rows.map(Ansi.strip).toList();
     int previousGroupRow = -1;
-    for (ConsumerProfile consumer in monitorConsumerGroups) {
-      MonitorHitbox create = frame.hitboxes.singleWhere(
-        (MonitorHitbox box) =>
-            box.id == '$groupNewHitPrefix${consumer.shortName}',
+    for (ConsumerProfile consumer in ConsumerProfile.values) {
+      final row = rows.indexWhere(
+        (line) =>
+            line.contains(monitorConsumerTag(consumer, MonitorTheme.plain())),
       );
-      expect(create.row, greaterThan(previousGroupRow));
-      expect(rows[create.row], contains(monitorConsumerLabel(consumer)));
-      previousGroupRow = create.row;
+      expect(row, greaterThan(previousGroupRow));
+      previousGroupRow = row;
       String instance = '${consumer.shortName}:server-0';
       MonitorHitbox primary = frame.hitboxes.singleWhere(
         (MonitorHitbox box) => box.id == '$primaryHitPrefix$instance',
@@ -167,42 +251,13 @@ void main() {
     expect(rows.join('\n'), isNot(contains('CONSUMER')));
   });
 
-  test('empty groups are consecutive clickable one-row strips', () {
-    MonitorFrame frame = _frame(_fleet(perGroup: 0), focusedGroup: 'forge');
-    List<MonitorHitbox> creates = frame.hitboxes
-        .where((MonitorHitbox box) => box.id.startsWith(groupNewHitPrefix))
-        .toList();
-    expect(creates, hasLength(4));
-    for (int index = 0; index < creates.length; index++) {
-      MonitorHitbox create = creates[index];
-      expect(create.row, creates.first.row + index);
-      expect(frame.rows[create.row], contains('Create first server'));
-      expect(create.colStart, 0);
-      expect(create.colEnd, 80);
-    }
-    expect(
-      frame.rows[creates[2].row],
-      contains('${MonitorTheme.plain().glyphs.selector} Forge'),
-    );
+  test('empty home has a single general server action', () {
+    final frame = _frame(_fleet(perGroup: 0));
+    expect(frame.hitboxes.where((box) => box.id == wsNewHitId), hasLength(1));
+    expect(frame.rows.join(), isNot(contains('Create first server')));
   });
 
-  test(
-    'keyboard targets include every creation action and same-named server',
-    () {
-      expect(localMonitorFocusTargets(_fleet()), <String>[
-        'group:new:plugin',
-        'server:plugin:server-0',
-        'group:new:fabric',
-        'server:fabric:server-0',
-        'group:new:forge',
-        'server:forge:server-0',
-        'group:new:neoforge',
-        'server:neoforge:server-0',
-      ]);
-    },
-  );
-
-  test('deep selection stays visible without losing other groups', () {
+  test('deep selection stays visible with a single fleet range', () {
     MonitorSnapshot snapshot = _fleet(perGroup: 40);
     MonitorFrame frame = _frame(snapshot, selected: 159);
     expect(
@@ -211,36 +266,13 @@ void main() {
       ),
       isTrue,
     );
-    expect(
-      frame.hitboxes.where(
-        (MonitorHitbox box) => box.id.startsWith(groupNewHitPrefix),
-      ),
-      hasLength(4),
-    );
-    expect(frame.rows.any((String row) => row.contains('/40')), isTrue);
+    expect(frame.hitboxes.where((box) => box.id == wsNewHitId), hasLength(1));
+    expect(frame.rows.any((String row) => row.contains('/160')), isTrue);
     expect(
       frame.rows.every((String row) => Ansi.visibleLength(row) == 80),
       isTrue,
     );
   });
-
-  test(
-    'group focus clears server focus and routes its action bar to creation',
-    () {
-      MonitorFrame frame = _frame(_fleet(), focusedGroup: 'fabric');
-      expect(frame.rows[21], contains('+ NEW'));
-      expect(
-        frame.hitboxes.any((MonitorHitbox box) => box.id == actStopHitId),
-        isFalse,
-      );
-      expect(
-        frame.hitboxes.where(
-          (MonitorHitbox box) => box.id == 'group:new:fabric',
-        ),
-        hasLength(2),
-      );
-    },
-  );
 
   test('wide frames retain metrics and aligned primary controls', () {
     MonitorFrame frame = _frame(_fleet(perGroup: 2), columns: 160, lines: 40);

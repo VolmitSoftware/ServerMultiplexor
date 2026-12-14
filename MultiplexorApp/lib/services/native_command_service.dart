@@ -54,10 +54,14 @@ import 'runtime_state.dart';
 import 'runtime_stop.dart';
 import 'server_ping.dart';
 import 'storage_settings.dart';
+import 'self_update_service.dart';
+import 'self_update_release.dart';
+import 'self_update_settings.dart';
 
 part 'native_command_help.dart';
 part 'native_cli_output.dart';
 part 'native_command_addons.dart';
+part 'native_command_updates.dart';
 part 'native_command_bulk.dart';
 part 'native_command_recovery.dart';
 part 'native_command_network.dart';
@@ -274,6 +278,10 @@ class NativeCommandService {
         return _dispatchContent(rest, io);
       case 'addons':
         return _dispatchAddons(rest, io);
+      case 'updates':
+        return rest.firstOrNull == 'apply' || rest.firstOrNull == 'discard'
+            ? _withNetworkOperation(() => _dispatchUpdates(rest, io))
+            : _dispatchUpdates(rest, io);
       case 'gameplay':
         return _dispatchGameplay(rest, io);
       case 'consumer':
@@ -3516,49 +3524,82 @@ class NativeCommandService {
     Map<String, String> options,
     _NativeIoBuffer io,
   ) async {
+    if (normalized == 'spigot') {
+      return _buildWithBuildTools(
+        profile,
+        mc,
+        io,
+        force: options['force'] == 'true',
+      );
+    }
+    final jar = await _downloadServerJar(
+      _buildDir(profile, normalized),
+      normalized,
+      mc,
+      options,
+      io,
+    );
+    _registerBuiltJar(profile, normalized, jar);
+    return jar;
+  }
+
+  Future<String> _downloadServerJar(
+    String directory,
+    String normalized,
+    String mc,
+    Map<String, String> options,
+    _NativeIoBuffer io,
+  ) async {
     switch (normalized) {
       case 'paper':
       case 'folia':
-        return _buildDownloadPaperLike(profile, normalized, mc, io);
+        return _buildDownloadPaperLike(directory, normalized, mc, io);
       case 'purpur':
-        return _buildDownloadPurpur(profile, mc, io);
+        return _buildDownloadPurpur(directory, mc, io);
       case 'leaf':
-        return _buildDownloadLeaf(profile, mc, io);
+        return _buildDownloadLeaf(directory, mc, io);
       case 'canvas':
-        return _buildDownloadCanvas(profile, mc, io);
+        return _buildDownloadCanvas(directory, mc, io);
       case 'fabric':
         return _buildDownloadFabric(
-          profile,
+          directory,
           mc,
           options['loader']?.trim(),
           options['installer']?.trim(),
           io,
         );
       case 'forge':
-        return _buildDownloadForge(profile, mc, options['loader']?.trim(), io);
-      case 'mohist':
-        return _buildDownloadMohist(profile, mc, io);
-      case 'neoforge':
-        return _buildDownloadNeoForge(
-          profile,
+        return _buildDownloadForge(
+          directory,
           mc,
           options['loader']?.trim(),
           io,
         );
-      case 'spigot':
-        return _buildWithBuildTools(
-          profile,
+      case 'mohist':
+        return _buildDownloadMohist(directory, mc, io);
+      case 'neoforge':
+        return _buildDownloadNeoForge(
+          directory,
           mc,
+          options['loader']?.trim(),
           io,
-          force: options['force'] == 'true',
         );
       default:
         throw _NativeCommandException('Unknown build target: $normalized', 2);
     }
   }
 
+  String _serverDownloadPath(String directory, String name) {
+    if (name != p.basename(name) ||
+        name != p.windows.basename(name) ||
+        !isAddonJarFileName(name)) {
+      throw FormatException('Invalid server JAR filename: $name');
+    }
+    return p.join(directory, name);
+  }
+
   Future<String> _buildDownloadPaperLike(
-    ConsumerProfile profile,
+    String directory,
     String type,
     String mc,
     _NativeIoBuffer io,
@@ -3615,16 +3656,15 @@ class NativeCommandService {
       );
     }
 
-    final output = p.join(_buildDir(profile, type), '$type-$mc-$bestBuild.jar');
+    final output = _serverDownloadPath(directory, '$type-$mc-$bestBuild.jar');
     await _downloadToFile(downloadUrl, output, io: io);
-    _registerBuiltJar(profile, type, output);
     io.write('[OK] Cached $type build $bestBuild for mc=$mc');
     io.write('[INFO] Jar: $output');
     return output;
   }
 
   Future<String> _buildDownloadPurpur(
-    ConsumerProfile profile,
+    String directory,
     String mc,
     _NativeIoBuffer io,
   ) async {
@@ -3645,19 +3685,18 @@ class NativeCommandService {
 
     final downloadUrl =
         'https://api.purpurmc.org/v2/purpur/$mc/$latestBuild/download';
-    final output = p.join(
-      _buildDir(profile, 'purpur'),
+    final output = _serverDownloadPath(
+      directory,
       'purpur-$mc-$latestBuild.jar',
     );
     await _downloadToFile(downloadUrl, output, io: io);
-    _registerBuiltJar(profile, 'purpur', output);
     io.write('[OK] Cached purpur build $latestBuild for mc=$mc');
     io.write('[INFO] Jar: $output');
     return output;
   }
 
   Future<String> _buildDownloadLeaf(
-    ConsumerProfile profile,
+    String directory,
     String mc,
     _NativeIoBuffer io,
   ) async {
@@ -3668,20 +3707,19 @@ class NativeCommandService {
     if (asset == null) {
       throw _NativeCommandException('No downloadable Leaf jar for mc=$mc', 1);
     }
-    final output = p.join(_buildDir(profile, 'leaf'), asset['name'] as String);
+    final output = _serverDownloadPath(directory, asset['name'] as String);
     await _downloadToFile(
       asset['browser_download_url'] as String,
       output,
       io: io,
     );
-    _registerBuiltJar(profile, 'leaf', output);
     io.write('[OK] Cached ${asset['name']} for mc=$mc');
     io.write('[INFO] Jar: $output');
     return output;
   }
 
   Future<String> _buildDownloadCanvas(
-    ConsumerProfile profile,
+    String directory,
     String mc,
     _NativeIoBuffer io,
   ) async {
@@ -3726,12 +3764,11 @@ class NativeCommandService {
         selected['channelVersion']?.toString().trim().isNotEmpty == true
         ? selected['channelVersion'].toString().trim()
         : mc;
-    final output = p.join(
-      _buildDir(profile, 'canvas'),
+    final output = _serverDownloadPath(
+      directory,
       'canvas-$channel-$buildNumber.jar',
     );
     await _downloadToFile(downloadUrl, output, io: io);
-    _registerBuiltJar(profile, 'canvas', output);
     io.write('[OK] Cached canvas build $buildNumber for mc=$channel');
     io.write('[INFO] Jar: $output');
     return output;
@@ -3761,7 +3798,7 @@ class NativeCommandService {
   }
 
   Future<String> _buildDownloadFabric(
-    ConsumerProfile profile,
+    String directory,
     String mc,
     String? loaderInput,
     String? installerInput,
@@ -3776,12 +3813,11 @@ class NativeCommandService {
 
     final downloadUrl =
         'https://meta.fabricmc.net/v2/versions/loader/$mc/$loader/$installer/server/jar';
-    final output = p.join(
-      _buildDir(profile, 'fabric'),
+    final output = _serverDownloadPath(
+      directory,
       'fabric-$mc-loader.$loader-installer.$installer.jar',
     );
     await _downloadToFile(downloadUrl, output, io: io);
-    _registerBuiltJar(profile, 'fabric', output);
     io.write(
       '[OK] Cached fabric server launcher for mc=$mc loader=$loader installer=$installer',
     );
@@ -3790,7 +3826,7 @@ class NativeCommandService {
   }
 
   Future<String> _buildDownloadForge(
-    ConsumerProfile profile,
+    String directory,
     String mc,
     String? loaderInput,
     _NativeIoBuffer io,
@@ -3801,19 +3837,15 @@ class NativeCommandService {
     final full = '$mc-$loader';
     final downloadUrl =
         'https://maven.minecraftforge.net/net/minecraftforge/forge/$full/forge-$full-installer.jar';
-    final output = p.join(
-      _buildDir(profile, 'forge'),
-      'forge-$full-installer.jar',
-    );
+    final output = _serverDownloadPath(directory, 'forge-$full-installer.jar');
     await _downloadToFile(downloadUrl, output, io: io);
-    _registerBuiltJar(profile, 'forge', output);
     io.write('[OK] Cached forge installer for mc=$mc loader=$loader');
     io.write('[INFO] Jar: $output');
     return output;
   }
 
   Future<String> _buildDownloadMohist(
-    ConsumerProfile profile,
+    String directory,
     String mc,
     _NativeIoBuffer io,
   ) async {
@@ -3831,8 +3863,8 @@ class NativeCommandService {
       );
     }
 
-    final String output = p.join(
-      _buildDir(profile, 'mohist'),
+    final String output = _serverDownloadPath(
+      directory,
       'mohist-$mc-$latestBuild.jar',
     );
     await _downloadToFile('$base/$latestBuild/download', output, io: io);
@@ -3850,14 +3882,13 @@ class NativeCommandService {
         1,
       );
     }
-    _registerBuiltJar(profile, 'mohist', output);
     io.write('[OK] Cached Mohist build $latestBuild for mc=$mc');
     io.write('[INFO] Jar: $output');
     return output;
   }
 
   Future<String> _buildDownloadNeoForge(
-    ConsumerProfile profile,
+    String directory,
     String mc,
     String? loaderInput,
     _NativeIoBuffer io,
@@ -3867,12 +3898,11 @@ class NativeCommandService {
         : await _resolveLatestNeoForgeLoader(mc);
     final downloadUrl =
         'https://maven.neoforged.net/releases/net/neoforged/neoforge/$loader/neoforge-$loader-installer.jar';
-    final output = p.join(
-      _buildDir(profile, 'neoforge'),
+    final output = _serverDownloadPath(
+      directory,
       'neoforge-$loader-installer.jar',
     );
     await _downloadToFile(downloadUrl, output, io: io);
-    _registerBuiltJar(profile, 'neoforge', output);
     io.write('[OK] Cached neoforge installer for loader=$loader');
     io.write('[INFO] Jar: $output');
     return output;
@@ -4206,25 +4236,41 @@ class NativeCommandService {
     throw _NativeCommandException('Expected JSON list from $url', 1);
   }
 
+  Future<String> _httpErrorText(HttpClientResponse response) async {
+    final bytes = <int>[];
+    await for (final chunk in response.timeout(const Duration(seconds: 15))) {
+      final remaining = 4096 - bytes.length;
+      bytes.addAll(chunk.take(remaining));
+      if (chunk.length >= remaining) break;
+    }
+    return utf8.decode(bytes, allowMalformed: true);
+  }
+
   Future<String> _httpGetText(String url) async {
     Object? lastError;
     for (var attempt = 1; attempt <= 3; attempt++) {
-      final client = HttpClient();
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 15);
       try {
         final request = await client.getUrl(Uri.parse(url));
         request.headers.set(
           HttpHeaders.userAgentHeader,
           'multiplexor/$multiplexorVersion',
         );
-        final response = await request.close();
+        final response = await request.close().timeout(
+          const Duration(seconds: 30),
+        );
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          final body = await response.transform(utf8.decoder).join();
+          final body = await _httpErrorText(response);
           throw _NativeCommandException(
             'HTTP ${response.statusCode} from $url${body.trim().isEmpty ? '' : ': ${body.trim()}'}',
             1,
           );
         }
-        return await response.transform(utf8.decoder).join();
+        return await response
+            .timeout(const Duration(seconds: 30))
+            .transform(utf8.decoder)
+            .join();
       } on _NativeCommandException {
         rethrow;
       } catch (e) {
@@ -4261,18 +4307,22 @@ class NativeCommandService {
     }
 
     for (var attempt = 1; attempt <= 3; attempt++) {
-      final tmp = File('$outputPath.part');
-      tmp.deleteSyncSafe();
-      final client = HttpClient();
+      final temporary = out.parent.createTempSync('.download-');
+      final tmp = File(p.join(temporary.path, 'artifact'));
+
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 15);
       try {
         final request = await client.getUrl(Uri.parse(url));
         request.headers.set(
           HttpHeaders.userAgentHeader,
           'multiplexor/$multiplexorVersion',
         );
-        final response = await request.close();
+        final response = await request.close().timeout(
+          const Duration(seconds: 30),
+        );
         if (response.statusCode < 200 || response.statusCode >= 300) {
-          final body = await response.transform(utf8.decoder).join();
+          final body = await _httpErrorText(response);
           throw _NativeCommandException(
             'Failed download from $url (HTTP ${response.statusCode})${body.trim().isEmpty ? '' : ': ${body.trim()}'}',
             1,
@@ -4282,28 +4332,30 @@ class NativeCommandService {
         final total = response.contentLength;
         var received = 0;
         var lastDraw = DateTime.fromMillisecondsSinceEpoch(0);
-        final sink = tmp.openWrite(mode: FileMode.writeOnly);
-        await for (final List<int> chunk in response) {
-          sink.add(chunk);
-          received += chunk.length;
-          if (showProgress) {
-            final now = DateTime.now();
-            if (now.difference(lastDraw).inMilliseconds >= 100) {
-              lastDraw = now;
-              final progress = total > 0
-                  ? '${_formatBytes(received)} / ${_formatBytes(total)} '
-                        '(${(received * 100 ~/ total)}%)'
-                  : _formatBytes(received);
-              stdout.write('\r\x1B[2K  downloading $label  $progress');
+        final sink = await tmp.open(mode: FileMode.writeOnly);
+        try {
+          await for (final List<int> chunk in response.timeout(
+            const Duration(seconds: 45),
+          )) {
+            await sink.writeFrom(chunk);
+            received += chunk.length;
+            if (showProgress) {
+              final now = DateTime.now();
+              if (now.difference(lastDraw).inMilliseconds >= 100) {
+                lastDraw = now;
+                final progress = total > 0
+                    ? '${_formatBytes(received)} / ${_formatBytes(total)} '
+                          '(${(received * 100 ~/ total)}%)'
+                    : _formatBytes(received);
+                stdout.write('\r\x1B[2K  downloading $label  $progress');
+              }
             }
           }
+          await sink.flush();
+        } finally {
+          await sink.close();
         }
-        await sink.flush();
-        await sink.close();
         clearProgressLine();
-        if (out.existsSync()) {
-          out.deleteSync();
-        }
         tmp.renameSync(out.path);
         return;
       } on _NativeCommandException {
@@ -4318,7 +4370,7 @@ class NativeCommandService {
         }
       } finally {
         client.close(force: true);
-        tmp.deleteSyncSafe();
+        temporary.deleteSync(recursive: true);
       }
     }
     throw _NativeCommandException('Download failed for $url: $lastError', 1);

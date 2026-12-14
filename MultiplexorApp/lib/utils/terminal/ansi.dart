@@ -19,8 +19,8 @@ class Ansi {
   static const String eraseToEnd = '\x1B[0K';
   static const String eraseScreen = '\x1B[2J';
 
-  /// Subtle dark background used for the selected menu row (256-color).
-  static const String bgHighlight = '\x1B[48;5;236m';
+  /// Deep blue background used for the selected menu row (256-color).
+  static const String bgHighlight = '\x1B[48;5;23m';
 
   /// Foreground escape sequence for the 256-color palette [index] (0-255).
   static String fg256(int index) => '\x1B[38;5;${index}m';
@@ -136,6 +136,26 @@ class Ansi {
       out.write(reset);
     }
     return out.toString();
+  }
+
+  /// Skip whole display cells in unstyled text. When an overlay bisects a
+  /// wide glyph, leave its uncovered half blank.
+  static String skipPlainColumns(String text, int width) {
+    var offset = 0;
+    var remaining = width;
+    while (offset < text.length) {
+      final rune = _runeAt(text, offset, text.length);
+      var columns = runeColumns(rune);
+      var next = offset + (rune > 0xffff ? 2 : 1);
+      if (columns == 1 && _emojiSelectorAt(text, next, text.length)) {
+        columns = 2;
+        next++;
+      }
+      if (remaining <= 0 && columns > 0) break;
+      remaining -= columns;
+      offset = next;
+    }
+    return (remaining < 0 ? ' ' : '') + text.substring(offset);
   }
 
   /// [text] clipped to [width] columns, ending in [marker] when anything was

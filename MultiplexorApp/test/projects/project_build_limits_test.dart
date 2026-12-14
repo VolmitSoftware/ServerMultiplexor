@@ -67,8 +67,11 @@ void main() {
         ),
         0,
       );
-      expect(jsonDecode(output.single), defaults.toJson());
-      expect(defaults.jobs, inInclusiveRange(1, 4));
+      final response = jsonDecode(output.single) as Map<String, dynamic>;
+      expect(response.remove('allocation')['running'], 0);
+      expect(response, defaults.toJson());
+      expect(defaults.auto, isTrue);
+      expect(defaults.jobs, defaults.workers);
       expect(defaults.memoryMiB, greaterThanOrEqualTo(4096));
       expect(defaults.workers, greaterThanOrEqualTo(1));
       expect(defaults.cacheGiB, 40);
@@ -119,6 +122,31 @@ void main() {
         'memoryMiB': 12288,
         'workers': 6,
         'cacheGiB': 64,
+      });
+    },
+  );
+
+  test(
+    'automatic sharing clears manual limits while retaining cache size',
+    () async {
+      for (final args in [
+        ['limits', '--workers', '1', '--cache-size', '55'],
+        ['limits', '--auto'],
+        ['limits', '--mode', 'quiet'],
+      ]) {
+        expect(await service.command(args, output: (_) {}, error: fail), 0);
+      }
+      final saved = service.limits();
+      expect(saved.mode, ProjectMode.quiet);
+      expect(saved.auto, isTrue);
+      expect(saved.hasCeilings, isFalse);
+      expect(saved.cacheGiB, 55);
+      expect(saved.workers, ProjectBuildLimits.defaults().workers);
+      expect(projectReadJson(service.store.limitsFile), {
+        'schema': 1,
+        'auto': true,
+        'cacheGiB': 55,
+        'mode': 'quiet',
       });
     },
   );
@@ -495,7 +523,7 @@ void main() {
   );
 
   test(
-    'a build started while another runs is queued and built next',
+    'a later independent target starts while the original build is active',
     () async {
       Directory source = Directory(p.join(fixture.path, 'sources', 'alpha'))
         ..createSync(recursive: true);
@@ -541,18 +569,32 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       }
       String second = await start('api');
-      await Future<void>.delayed(const Duration(seconds: 6));
-      expect(service.status()['activeRunId'], first);
-      expect(
-        projectObject(
-          (service.status(second)['runs'] as List<Object?>).single,
-        )['status'],
-        'queued',
-      );
-      gate.writeAsStringSync('open');
+      try {
+        deadline = DateTime.now().add(const Duration(seconds: 30));
+        while (projectObject(
+              (projectReadJson(service.store.runFile(second))['jobs'] as List)
+                  .single,
+            )['status'] !=
+            'running') {
+          expect(
+            DateTime.now().isBefore(deadline),
+            isTrue,
+            reason: service.store.runFile(second).readAsStringSync(),
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        expect(
+          projectReadJson(service.store.runFile(first))['status'],
+          'running',
+        );
+      } finally {
+        gate.writeAsStringSync('open');
+      }
       deadline = DateTime.now().add(const Duration(seconds: 60));
-      while (projectReadJson(service.store.runFile(second))['status'] !=
-          'succeeded') {
+      while ([first, second].any(
+        (id) =>
+            projectReadJson(service.store.runFile(id))['status'] != 'succeeded',
+      )) {
         expect(
           DateTime.now().isBefore(deadline),
           isTrue,

@@ -1,5 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+
+import 'project_admission.dart';
+import 'project_build_limits.dart';
 
 import 'package:path/path.dart' as p;
 
@@ -8,6 +12,7 @@ import 'project_java_homes.dart';
 import 'project_model.dart';
 import 'project_process.dart';
 import 'project_source.dart';
+import 'project_workspace.dart' show projectFreeBytes;
 import '../../utils/async_work_pool.dart';
 import '../../utils/delete_path.dart';
 
@@ -49,6 +54,34 @@ class ProjectStore {
   File get sourcesFile => File(p.join(directory.path, 'sources.json'));
   File get sourceDeclarationsFile =>
       File(p.join(directory.path, 'source-declarations.json'));
+  File get _health => File(p.join(directory.path, 'server-health.json'));
+
+  // The monitor owns telemetry. The worker never opens a second connection.
+  void publishServerTps(DateTime time, double? value) {
+    try {
+      projectAtomicJson(_health, {
+        'at': time.millisecondsSinceEpoch,
+        'tps': value,
+      });
+    } on FileSystemException {
+      // The worker expires a missing or stale sample automatically.
+    }
+  }
+
+  double? recentServerTps() {
+    try {
+      if (!_health.existsSync()) return null;
+      final data = projectReadJson(_health);
+      final at = data['at'];
+      final value = data['tps'];
+      if (at is! int || value is! num) return null;
+      final age = DateTime.now().millisecondsSinceEpoch - at;
+      return age >= 0 && age <= 10000 ? value.toDouble() : null;
+    } on Exception {
+      return null;
+    }
+  }
+
   File get workerFile => File(p.join(directory.path, 'worker.json'));
   File get warningsFile => File(p.join(directory.path, 'warnings.log'));
   Directory get quarantineDirectory =>
@@ -516,6 +549,77 @@ class ProjectStore {
     }
   }
 
+  File get queueSignal => File(p.join(directory.path, 'queue.signal'));
+  void signalQueue() {
+    queueSignal.writeAsStringSync('${DateTime.now().microsecondsSinceEpoch}');
+  }
+
+  /// Called only by the holder of worker.lock. Any preparing or running
+  /// record must belong to a coordinator that exited without settling it.
+  Future<void> recoverAbandonedRuns({String? cancelId}) async {
+    for (Map<String, Object?> stored in runs()) {
+      if (!projectActiveStates.contains(stored['status'])) continue;
+      String previousId = stored['id'] as String;
+      if (stored['status'] == 'queued' && previousId != cancelId) continue;
+      // A declaration can have launched before a target log was registered.
+      final declarations = Directory(
+        p.join(runWork(previousId).path, 'declarations'),
+      );
+      if (declarations.existsSync()) {
+        for (final record in declarations.listSync().whereType<File>()) {
+          if (record.path.endsWith('.log.process.json')) {
+            await stopRecordedProjectProcess(
+              File(
+                record.path.substring(
+                  0,
+                  record.path.length - '.process.json'.length,
+                ),
+              ),
+            );
+          }
+        }
+      }
+      // A fresh copy: the store's cached records must not change in place.
+      Map<String, Object?> previous = projectReadJson(runFile(previousId));
+      for (Map<String, Object?> job in (previous['jobs'] as List<Object?>).map(
+        projectObject,
+      )) {
+        String? log = job['logPath'] as String?;
+        if (log != null) await stopRecordedProjectProcess(File(log));
+        if (projectActiveStates.contains(job['status'])) {
+          job['status'] = previousId == cancelId ? 'cancelled' : 'interrupted';
+        }
+        // The jar was built; only its delivery stopped with the worker.
+        if (job['deliveryStatus'] == 'running') {
+          job['deliveryStatus'] = 'failed';
+          job['deliveryWarning'] =
+              'Delivery was interrupted when the build worker stopped';
+          job['currentTask'] = 'Delivery failed';
+        }
+      }
+      previous['status'] = previousId == cancelId ? 'cancelled' : 'interrupted';
+      previous['finishedAt'] = DateTime.now().toUtc().toIso8601String();
+      previous['error'] = 'Build worker heartbeat expired';
+      projectAtomicJson(runFile(previousId), previous);
+    }
+  }
+
+  /// Discovery uses writable shared inputs. Take coordinator ownership first
+  /// so an active build can finish catalog updates before a scan takes the
+  /// operation lock.
+  Future<T> withDiscoveryOwnership<T>(Future<T> Function() scan) async {
+    directory.createSync(recursive: true);
+    final lock = File(
+      p.join(directory.path, 'worker.lock'),
+    ).openSync(mode: FileMode.append);
+    try {
+      await lock.lock(FileLock.blockingExclusive);
+      return await locked(scan);
+    } finally {
+      lock.closeSync();
+    }
+  }
+
   /// Registers every project under [path]. Projects whose build files match
   /// the catalog keep their entry; the rest are read in parallel.
   Future<List<BuildProject>> scan(
@@ -600,21 +704,43 @@ class ProjectStore {
         };
         Map<String, String> javaEnvironment =
             (await ProjectJavaHomes.discover()).gradleEnvironment;
+        final policy = limitsFile.existsSync()
+            ? ProjectBuildLimits.fromJson(projectReadJson(limitsFile))
+            : ProjectBuildLimits.defaults();
+        if (policy.mode == ProjectMode.hold) {
+          throw const FormatException(
+            'Builds are on hold. Resume before scanning projects.',
+          );
+        }
+        final admission = ProjectAdmission(
+          () => policy,
+          serverTps: recentServerTps,
+          freeDiskBytes: () => projectFreeBytes(workDirectory.path),
+        );
         List<BuildProject> read = await boundedMap(changed, (String candidate) {
           report('Reading $candidate targets');
-          return readProjectDeclaration(
-            sources: sourceRoot,
-            relativePath: candidate,
-            sourceRoot: root,
-            init: init,
-            log: File(
-              p.join(
-                scan.path,
-                '${projectDigest(candidate).substring(0, 12)}.log',
+          return admission.run(
+            run: 'scan',
+            key: 'metadata:$candidate',
+            ceiling: policy,
+            auto: policy.auto,
+            workers: 1,
+            memory: min(projectWorkerMemoryMiB, policy.memoryMiB),
+            build: (allocation) => readProjectDeclaration(
+              allocation: allocation,
+              sources: sourceRoot,
+              relativePath: candidate,
+              sourceRoot: root,
+              init: init,
+              log: File(
+                p.join(
+                  scan.path,
+                  '${projectDigest(candidate).substring(0, 12)}.log',
+                ),
               ),
+              sourceHashes: copiedHashes,
+              javaEnvironment: javaEnvironment,
             ),
-            sourceHashes: copiedHashes,
-            javaEnvironment: javaEnvironment,
           );
         }, concurrency: concurrency);
         for (int index = 0; index < changed.length; index++) {
@@ -698,6 +824,7 @@ Future<BuildProject> readProjectDeclaration({
   required String relativePath,
   required String sourceRoot,
   required File init,
+  required ProjectAllocation allocation,
   required File log,
   required Map<String, String> sourceHashes,
   required Map<String, String> javaEnvironment,
@@ -713,7 +840,7 @@ Future<BuildProject> readProjectDeclaration({
     arguments: <String>[
       '--no-daemon',
       '--console=plain',
-      '--max-workers=2',
+      ...allocation.gradleArguments(directory, const []),
       '--init-script',
       init.path,
       '-q',
@@ -725,8 +852,10 @@ Future<BuildProject> readProjectDeclaration({
     cancelled: cancelled,
     environment: <String, String>{
       ...javaEnvironment,
+      ...allocation.environment,
       'MULTIPLEXOR_SOURCE_HASHES': jsonEncode(sourceHashes),
     },
+    onStart: (pid) => allocation.pid = pid,
     timeout: const Duration(minutes: 15),
   );
   String? line = result.lines

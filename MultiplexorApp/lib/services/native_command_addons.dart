@@ -7,6 +7,51 @@ extension _NativeAddonCommands on NativeCommandService {
       args.isEmpty ? const <String>[] : args.sublist(1),
       booleanFlags: const <String>{'json', 'none'},
     );
+    if (command == 'add') {
+      if (parsed.positionals.length != 1 || parsed.flags.isNotEmpty) {
+        throw const FormatException('Usage: see help addons');
+      }
+      final Map<String, Object?> definition;
+      if (parsed.options.isEmpty) {
+        definition = addonObject(
+          jsonDecode(File(parsed.positionals.single).readAsStringSync()),
+        );
+      } else {
+        final sourceType = parsed.option('provider');
+        final locator = parsed.option('source');
+        final platforms = parsed.option('servers');
+        if (!{'modrinth', 'file', 'url'}.contains(sourceType) ||
+            locator == null ||
+            platforms == null) {
+          throw const FormatException(
+            'Supply --provider file|url|modrinth, --source, and --servers.',
+          );
+        }
+        if (sourceType == 'url' &&
+            !{'http', 'https'}.contains(Uri.tryParse(locator)?.scheme)) {
+          throw const FormatException('Expected an HTTP(S) addon URL.');
+        }
+        definition = {
+          'id': parsed.positionals.single,
+          'name': parsed.option('name') ?? parsed.positionals.single,
+          'kind': parsed.option('kind') ?? 'plugin',
+          'serverTypes': platforms.split(',').map((e) => e.trim()).toList(),
+          'source': {
+            'type': sourceType,
+            switch (sourceType) {
+              'file' => 'path',
+              'url' => 'url',
+              _ => 'project',
+            }: sourceType == 'file'
+                ? File(locator).absolute.path
+                : locator,
+          },
+        };
+      }
+      AddonCatalog.add(context.rootDir, definition);
+      io.write('[OK] Added ${definition['id']} to the addon catalog.');
+      return 0;
+    }
     final Set<String> options = switch (command) {
       'catalog' => <String>{},
       'list' || 'update' => <String>{'mc'},
@@ -103,7 +148,7 @@ extension _NativeAddonCommands on NativeCommandService {
     Future<void> requireStopped() async {
       if (await _runtimeStateOf(profile, name) != RuntimeState.stopped) {
         throw _NativeCommandException(
-          'Stop $name before changing addons: runtime stop $name',
+          'Open runtime console $name, enter list, wait until nobody is online, then enter stop and wait for shutdown.',
           2,
         );
       }

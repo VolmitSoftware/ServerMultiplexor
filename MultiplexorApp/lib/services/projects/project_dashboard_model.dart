@@ -356,6 +356,17 @@ class ProjectDashboardRow {
 
   /// [status] in the dashboard's words; see [projectJobState].
   String get displayStatus => projectJobState(job);
+  List<String> get allocationDetails {
+    final allocation = job['allocation'];
+    if (allocation is! Map<String, Object?>) return const [];
+    return [
+      '${allocation['workers']} workers · ${allocation['memoryMiB']} MiB reserved',
+      'Gradle heap ${allocation['daemonHeapMiB']} MiB · fork heap ${allocation['forkHeapMiB']} MiB · ${allocation['testForks']} test forks',
+      if (job['peakMemoryMiB'] case final int peak)
+        'Peak process-tree memory $peak MiB',
+    ];
+  }
+
   String get task => projectText(job['currentTask']);
   String get error => projectText(job['error']);
   ProjectDelivery get delivery => ProjectDelivery.of(job);
@@ -408,11 +419,10 @@ class ProjectDashboardRow {
 String _waiting(
   Map<String, Object?> job,
   Map<String, Object?> run,
-  Map<String, Map<String, Object?>> jobs, {
-  required bool behindRun,
-}) {
-  if (run['status'] == 'queued') {
-    return behindRun ? 'after the running build' : 'starting';
+  Map<String, Map<String, Object?>> jobs,
+) {
+  if (job['waitReason'] case final String reason when reason.isNotEmpty) {
+    return projectText(reason);
   }
   Map<String, Object?>? target = projectMaps(run['projects'])
       .where((Map<String, Object?> project) => project['id'] == job['project'])
@@ -452,10 +462,6 @@ List<ProjectDashboardRow> projectDashboardRows(
       if (live(source)) projectText(source['id']),
   };
   if (current.isEmpty && run != null) current.add(projectText(run['id']));
-  bool building = sources.any(
-    (Map<String, Object?> source) =>
-        source['status'] == 'preparing' || source['status'] == 'running',
-  );
   // A run that stopped without closing its jobs left them reading queued or
   // running; nothing is building them any more.
   Map<String, Object?> settled(
@@ -518,7 +524,7 @@ List<ProjectDashboardRow> projectDashboardRows(
           : _waiting(job, source, <String, Map<String, Object?>>{
               for (Map<String, Object?> other in projectMaps(source['jobs']))
                 jobKey(other): other,
-            }, behindRun: building),
+            }),
     );
   }
 

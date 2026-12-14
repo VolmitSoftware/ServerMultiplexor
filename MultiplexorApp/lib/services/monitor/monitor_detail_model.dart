@@ -38,8 +38,7 @@ const int _gridMinColumns = 100;
 /// readable number instead of a byte count.
 const double _bytesPerGib = 1073741824;
 
-const String _detailFooterHint =
-    '[esc] back · r range · Shift+R repaint · S stop · X kill · O console';
+const String _detailFooterHint = '[esc] back    r range    O console';
 
 /// Splits log paths on either separator so a recorded Windows path still
 /// yields its filename on a POSIX host.
@@ -92,6 +91,8 @@ MonitorFrame buildDetailFrame({
   required DateTime now,
   String? hoveredId,
   String? pressedId,
+  String? pending,
+  String? notice,
 }) {
   if (columns < monitorMinColumns || lines < monitorMinLines) {
     return MonitorFrame(
@@ -124,6 +125,7 @@ MonitorFrame buildDetailFrame({
   final List<String> rows = <String>[
     ..._headerPanel(
       instance: instance,
+      pending: pending,
       latest: latest,
       frame: frame,
       columns: columns,
@@ -155,7 +157,18 @@ MonitorFrame buildDetailFrame({
       columns: columns,
       theme: theme,
     ),
-    theme.paint(_wholeHints(_detailFooterHint, columns), theme.faint),
+    if (notice != null)
+      theme.paint(
+        Ansi.clipVisible(monitorPlainText(notice), columns),
+        theme.accent,
+      )
+    else
+      theme.paint(
+        theme.panel.isNotEmpty
+            ? '  ${_wholeHints(_detailFooterHint, columns - 2)}'
+            : _wholeHints(_detailFooterHint, columns),
+        theme.muted,
+      ),
   ];
 
   return padFrame(
@@ -369,6 +382,7 @@ List<ChartPoint> _series(
 /// range badge, and one `n/a`-disciplined roll-up row of the latest sample.
 List<String> _headerPanel({
   required String instance,
+  required String? pending,
   required MetricSample? latest,
   required int frame,
   required int columns,
@@ -387,7 +401,11 @@ List<String> _headerPanel({
       ? null
       : networkTxRate(latest, networkUnit);
   final List<String> facts = <String>[
-    'STATE ${theme.paint(monitorStateText(latest), latest == null ? theme.faint : theme.statusTone(latest.state))}',
+    'STATE ${theme.paint(pending ?? monitorStateText(latest), pending != null
+        ? theme.warn
+        : latest == null
+        ? theme.faint
+        : theme.statusTone(latest.state))}',
     'PORT ${monitorNumberText(latest?.port, theme)}',
     'PLAYERS ${monitorPlayersText(latest, theme)}',
     'TPS ${theme.paint(monitorTpsText(tps, theme), theme.tpsTone(tps))}',
@@ -404,8 +422,9 @@ List<String> _headerPanel({
     facts.removeLast();
   }
 
-  return renderPanel(
+  return renderSection(
     title: monitorPlainText(instance),
+    shaded: true,
     badge: '${monitorSpinner(theme, frame)} DETAIL · ${rangeLabel(range)}',
     content: <String>[theme.paint(facts.join(' · '), theme.text)],
     width: columns,
@@ -505,7 +524,7 @@ List<String> _chartPanel({
   required DateTime start,
   required DateTime end,
 }) {
-  return renderPanel(
+  return renderSection(
     title: chart.title,
     badge: badge,
     content: chart.series.length == 1
@@ -564,7 +583,7 @@ List<String> _logPanel({
   } else {
     final int from = logLines.length > inner ? logLines.length - inner : 0;
     for (int index = from; index < logLines.length; index++) {
-      content.add(theme.paint(monitorPlainText(logLines[index]), theme.faint));
+      content.add(theme.paint(monitorPlainText(logLines[index]), theme.text));
     }
   }
   // Bottom-aligned: a short tail sits on the floor of the panel, where the
@@ -573,10 +592,16 @@ List<String> _logPanel({
     content.insert(0, '');
   }
 
-  return renderPanel(
+  return renderSection(
     title: 'LOG',
     badge: badge,
-    content: content,
+    content: [
+      for (final (index, line) in content.indexed)
+        theme.surface(
+          Ansi.padVisible(Ansi.clipVisible(line, columns - 4), columns - 4),
+          index.isEven ? theme.panel : theme.alternateRow,
+        ),
+    ],
     width: columns,
     theme: theme,
   );

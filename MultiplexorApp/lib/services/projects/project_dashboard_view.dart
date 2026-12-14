@@ -33,12 +33,17 @@ ProjectOutputSummary? projectSourceSummary(ProjectDashboardSource? source) =>
             : ProjectSummaryTone.warning,
       );
 
+/// Zero-based screen bounds and scroll position of the bottom log.
+/// Capacity excludes the header, divider and any pinned diagnostics.
+typedef ProjectLogView = ({int top, int bottom, int capacity, int offset});
+
 class ProjectDashboardFrame {
   const ProjectDashboardFrame({
     required this.lines,
     required this.targetRows,
     required this.targetColumns,
     this.selectAllRow,
+    this.logView,
     this.checkboxes = const <int, ButtonSpan>{},
     this.disclosures = const <int, ButtonSpan>{},
     this.buttons = const <int, List<ButtonSpan>>{},
@@ -48,6 +53,7 @@ class ProjectDashboardFrame {
   final Map<int, int> targetRows;
   final int targetColumns;
   final int? selectAllRow;
+  final ProjectLogView? logView;
   final Map<int, ButtonSpan> checkboxes;
   final Map<int, ButtonSpan> disclosures;
   final Map<int, List<ButtonSpan>> buttons;
@@ -117,8 +123,7 @@ List<String> _activity(
       'queued: ${queued.take(2).join(', ')}'
           '${queued.length > 2 ? ' +${queued.length - 2}' : ''}',
     if (waitingRuns > 0)
-      '${building.isEmpty ? '' : 'then '}'
-          '${waitingRuns == 1 ? '1 run' : '$waitingRuns runs'} waiting '
+      '${waitingRuns == 1 ? '1 run' : '$waitingRuns runs'} waiting '
           '($waitingTargets ${waitingTargets == 1 ? 'target' : 'targets'})',
   ].join('; ');
   int cells = math.min(24, math.max(8, width ~/ 5));
@@ -128,10 +133,12 @@ List<String> _activity(
     glyphs: theme.glyphs,
   );
   List<String> lines = <String>[
-    '[${theme.paint(bar.ink, theme.accent)}'
-        '${theme.paint(bar.track, theme.faint)}]'
-        ' ${tally.done}/${tally.total}'
-        '${waiting.isEmpty ? '' : '  $waiting'}',
+    if (tally.total == 0 && waiting.isNotEmpty) waiting,
+    if (tally.total > 0)
+      '[${theme.paint(bar.ink, theme.accent)}'
+          '${theme.paint(bar.track, theme.faint)}]'
+          ' ${tally.done}/${tally.total}'
+          '${waiting.isEmpty ? '' : '  $waiting'}',
   ];
   Map<String, String> names = <String, String>{
     for (Map<String, Object?> run in building)
@@ -183,37 +190,87 @@ ProjectDashboardFrame renderProjectDashboard({
   List<Map<String, Object?>> runs = const <Map<String, Object?>>[],
   Map<String, ProjectDashboardSource> sources =
       const <String, ProjectDashboardSource>{},
+  Map<String, Object?> allocation = const {},
   bool reuse = false,
   String? pressedButton,
+  String? pressedDisclosure,
   bool showOutput = true,
+  int logOffset = 0,
   bool pinnedRun = false,
   ProjectOutputSummary? summary,
 }) {
   int width = math.max(1, columns);
   int height = math.max(1, lines);
+  final spacious = theme.panel.isNotEmpty && height >= 20 && width >= 48;
+  final gutter = spacious ? '  ' : '';
   List<String> frame = <String>[
-    theme.paint('MULTIPLEXOR / PROJECTS', '${theme.bold}${theme.textStrong}'),
+    theme.paint(
+      '${gutter}MULTIPLEXOR / PROJECTS',
+      '${theme.bold}${theme.accent}',
+    ),
   ];
   Map<int, int> hitRows = <int, int>{};
   int targetColumns = 0;
   int? selectAllRow;
+  ProjectLogView? logView;
   Map<int, List<ButtonSpan>> buttons = <int, List<ButtonSpan>>{};
   Map<int, ButtonSpan> checkboxes = <int, ButtonSpan>{};
   Map<int, ButtonSpan> disclosures = <int, ButtonSpan>{};
+  bool activeRun(Map<String, Object?> run) => const {
+    'running',
+    'queued',
+    'preparing',
+    'delivering',
+  }.contains(run['status']);
+  final active = runs.any(activeRun) || (run != null && activeRun(run));
+  final showCapacity =
+      !pinnedRun &&
+      allocation['running'] is int &&
+      (active || allocation['running'] != 0 || allocation['reason'] != null);
+  String capacityLine() {
+    final waiting = allocation['waiting'];
+    final reasons = waiting is Map<String, Object?>
+        ? waiting.entries
+              .where((entry) => entry.value != 0)
+              .map((entry) => '${entry.value} ${projectText(entry.key)}')
+              .join(', ')
+        : '';
+    final tasks = allocation['waitingTasks'];
+    return [
+      if (allocation['reason'] case final reason?) projectText(reason),
+      if (tasks is List && tasks.isNotEmpty)
+        'Waiting ${projectText(tasks.first)}',
+      if (allocation['nextWorkers'] case final next?
+          when next != allocation['workers'])
+        'next $next',
+      if (allocation['taskSlots'] case final slots?)
+        '$slots task ${slots == 1 ? 'slot' : 'slots'}',
+      allocation['running'] == 1
+          ? '1 target running'
+          : '${allocation['running']} targets running',
+      '${allocation['workersUsed']}/${allocation['workers']} workers',
+      '${allocation['ready']} ready',
+      if (reasons.isNotEmpty) reasons,
+    ].join(' · ');
+  }
+
   if (width < 40 || height < 12) {
-    frame.addAll(
-      _wrapWords(
-        'Use a terminal at least 40 columns by 12 rows. Builds continue '
-        'while this view is closed. q / Esc: detach',
-        width,
-      ),
-    );
+    frame.add('m actions · q / Esc: detach');
+    if (showCapacity) frame.addAll(_wrapWords(capacityLine(), width));
+    if (nodes.isNotEmpty) {
+      final node = nodes[selected];
+      frame.add('${node.displayLabel} · ${node.status}');
+      frame.addAll(_wrapWords(node.detail, width));
+      for (final detail in node.target?.allocationDetails ?? const <String>[]) {
+        frame.addAll(_wrapWords(detail, width));
+      }
+    }
+    if (notice.isNotEmpty) frame.addAll(_wrapWords(notice, width));
   } else {
-    String runLabel = width >= 54
-        ? 'No build runs. Press b to build or s to scan sources.'
-        : 'No build runs. b build · s scan';
-    if (run != null) {
+    if (spacious && height >= 30) frame.add('');
+    if (run != null && (pinnedRun || activeRun(run))) {
       String timing = projectRunTiming(run, now);
+      if (timing.endsWith(' -')) timing = '';
       String built = projectRunSources(run);
       String identity =
           '${pinnedRun ? 'HISTORY ' : ''}'
@@ -221,11 +278,13 @@ ProjectDashboardFrame renderProjectDashboard({
           '${projectRunOutcome(run)} / ${projectRunProjects(run)}'
           '${built.isEmpty ? '' : ' / $built'}'
           '${run['changed'] == true ? ' / reuse on' : ''}';
-      runLabel = '${_fit(identity, width - timing.length - 2)}  $timing';
+      final runLabel =
+          '${_fit(identity, width - timing.length - 2 - 2 * gutter.length)}  $timing';
+      frame.add(
+        theme.paint('$gutter$runLabel', '${theme.bold}${theme.textStrong}'),
+      );
     }
-    frame.add(runLabel);
-    // The tree keeps at least a dozen rows; a taller terminal spends up to
-    // six more on what is building.
+    // Leave space for the project list and its log on short terminals.
     frame.addAll(
       pinnedRun
           ? const <String>[]
@@ -233,27 +292,78 @@ ProjectDashboardFrame renderProjectDashboard({
               runs,
               theme,
               now,
-              width,
+              width - 2 * gutter.length,
               ((height - 12) ~/ 3).clamp(0, 6),
-            ),
+            ).map((line) => '$gutter$line'),
     );
-    frame.add(
-      'p Limits: ${limits.jobs} jobs  ${limits.memoryMiB} MiB'
-      '  ${limits.workers} workers   '
-      '${reuse ? theme.paint('u Reuse: ON, unchanged targets skip Gradle', theme.warn) : 'u Reuse: off'}',
-    );
-    int bodyHeight = height - frame.length - 3;
-    bool lateral = showOutput && width >= 120;
-    int stackedTableHeight = math.min(
-      math.max(4, nodes.length + 3),
-      math.max(5, (bodyHeight * 0.65).floor()),
-    );
-    // A body too short for the table and at least one log line shows the
-    // table alone; the log returns on a taller terminal.
-    bool outputShown =
-        showOutput && (lateral || bodyHeight - stackedTableHeight >= 3);
-    int tableHeight = !outputShown || lateral ? bodyHeight : stackedTableHeight;
+    final policy = [
+      'p Limits:',
+      if (limits.mode != ProjectMode.auto) limits.mode.name.toUpperCase(),
+      if (limits.auto) 'auto',
+      if (limits.hasCeilings)
+        '${limits.jobsLabel}  ${limits.memoryMiB} MiB  ${limits.workersLabel}',
+    ].join(' ');
+    if (showCapacity) {
+      frame.add(theme.paint('$gutter${capacityLine()}', theme.muted));
+    }
+    const fullReuse = 'u Reuse: ON, unchanged targets skip Gradle';
+    final reuseLabel =
+        policy.length + 3 + fullReuse.length + gutter.length <= width
+        ? fullReuse
+        : 'u Reuse: ON';
+    if (!limits.auto || limits.hasCeilings || reuse) {
+      frame.add(
+        '$gutter${theme.paint(policy, theme.muted)}   ${reuse ? theme.paint(reuseLabel, theme.warn) : theme.paint('u Reuse: off', theme.muted)}',
+      );
+    }
+    if (spacious && height >= 26) frame.add('');
+    int bodyHeight = height - frame.length - (spacious ? 5 : 3);
+    final projectCount = nodes.where((n) => n.depth == 0).length;
+    final branches = nodes.where((n) => n.isProject).length;
+    final gaps = math.max(0, projectCount - 1);
+    // The top edge of a tall toggle already separates its project.
+    final singleGaps = nodes
+        .skip(1)
+        .where((n) => n.depth == 0 && !n.isBranch)
+        .length;
+    final preferredRows =
+        nodes.length + (spacious ? singleGaps + branches * 2 : 0);
+    // Give the tree the optional header gap when one more row lets every
+    // project use a full-height button.
+    if (spacious &&
+        height >= 30 &&
+        !showOutput &&
+        preferredRows == bodyHeight - 2) {
+      frame.removeAt(1);
+      bodyHeight++;
+    }
+    // Both sections span the terminal. Give a short tree's spare rows to
+    // the log, keeping at least two project rows when the tree is long.
+    final outputShown =
+        showOutput && bodyHeight >= 8 && (summary != null || logs.isNotEmpty);
+    int tableHeight = bodyHeight;
+    if (outputShown) {
+      final preferred = math.max(4, preferredRows + 3 + (spacious ? 1 : 0));
+      tableHeight = math.min(
+        preferred,
+        math.max(5, (bodyHeight * 0.65).floor()),
+      );
+      // Keep the whole list or its project spacers if the log can still
+      // show four lines. Never resize the list as new output arrives.
+      for (final rows in [nodes.length, if (spacious) nodes.length + gaps]) {
+        if (rows + 3 <= bodyHeight - 6) {
+          tableHeight = math.max(tableHeight, rows + 3);
+        }
+      }
+    }
     int capacity = tableHeight - 3;
+    // Spend spare space between projects, keeping every child on a single
+    // line. A full tree keeps its original viewport and pinned ancestors.
+    final separate = spacious && nodes.length + gaps <= capacity;
+    final tall = spacious && preferredRows <= capacity;
+    final used = tall ? preferredRows : nodes.length + (separate ? gaps : 0);
+    final rich = theme.panel.isNotEmpty;
+    final checkboxOffset = rich ? 6 : 4;
     List<int> visible = projectTreeViewport(nodes, selected, capacity);
     // A top-level row names the source its project builds from when that is
     // not the working tree.
@@ -271,26 +381,28 @@ ProjectDashboardFrame renderProjectDashboard({
       String label = nodeLabel(node);
       naturalIdentityWidth = math.max(
         naturalIdentityWidth,
-        8 + node.depth * 3 + Ansi.visibleLength(label),
+        checkboxOffset + 4 + node.depth * 3 + Ansi.visibleLength(label),
       );
     }
-    int fixedWidth = 4 + _stateWidth + _timeWidth + 2;
-    // Beside the log the tree takes what its labels need, plus a detail
-    // column when the log still keeps 60 columns.
-    int lateralRoom = width - 61 - naturalIdentityWidth - fixedWidth;
-    bool showDetail = lateral ? lateralRoom >= 18 : width >= 100;
-    int tableWidth = !lateral
-        ? width
-        : showDetail
-        ? naturalIdentityWidth + fixedWidth + math.min(44, lateralRoom)
-        : (naturalIdentityWidth + fixedWidth).clamp(48, width - 49);
-    targetColumns = tableWidth;
-    bool showTime = lateral || tableWidth >= 68;
+    targetColumns = width;
+    final showState = nodes.any((node) => node.status != 'not built');
+    final showDetail =
+        width >= 100 && nodes.any((node) => node.detail.isNotEmpty);
+    final showTime =
+        width >= 68 &&
+        nodes.any(
+          (node) => node.target != null && node.target!.time(now) != '-',
+        );
     int identityWidth = showDetail
-        ? math.min(naturalIdentityWidth + 1, (tableWidth - 4) ~/ 2)
-        : tableWidth - 4 - (_stateWidth + 1) - (showTime ? _timeWidth + 1 : 0);
+        ? math.min(naturalIdentityWidth + 1, (width - 4) ~/ 2)
+        : width - 4 - (_stateWidth + 1) - (showTime ? _timeWidth + 1 : 0);
     int detailWidth =
-        tableWidth - 4 - identityWidth - _stateWidth - _timeWidth - 3;
+        width -
+        4 -
+        identityWidth -
+        _stateWidth -
+        (showTime ? _timeWidth + 1 : 0) -
+        2;
     List<ProjectDashboardRow> targets = nodes
         .where((ProjectDashboardNode node) => node.depth == 0)
         .expand((ProjectDashboardNode node) => node.targets)
@@ -308,35 +420,48 @@ ProjectDashboardFrame renderProjectDashboard({
         : checkedCount == buildable
         ? '[X]'
         : '[-]';
-    int headerRow = frame.length + 1;
+    final tableGap = spacious && capacity >= 3 && capacity > used;
+    int headerRow = frame.length + (tableGap ? 2 : 1);
     selectAllRow = buildable == 0 ? null : headerRow;
     if (buildable > 0) {
-      checkboxes[headerRow] = const ButtonSpan(
+      checkboxes[headerRow] = ButtonSpan(
         id: 'all',
-        colStart: 6,
-        colEnd: 9,
+        colStart: checkboxOffset + 2,
+        colEnd: checkboxOffset + 5,
       );
     }
     List<String> table = <String>[
-      '${_fit('    $allCheckbox ALL', identityWidth)} '
-          '${_fit('STATE', _stateWidth)}'
+      '${_fit('${' ' * checkboxOffset}$allCheckbox ALL', identityWidth)} '
+          '${_fit(showState ? 'STATE' : '', _stateWidth)}'
           '${showTime ? ' ${_fit('TIME', _timeWidth)}' : ''}'
           '${showDetail ? ' DETAIL' : ''}',
     ];
+    table[0] = theme.paint(table[0], theme.muted);
+    if (tableGap) table.insert(0, '');
     for (int index in visible) {
       ProjectDashboardNode node = nodes[index];
       ProjectDashboardRow? row = node.target;
       String branch = node.treePrefix(ascii: theme.glyphs.isAscii);
-      String disclosure = !node.isBranch
-          ? ' '
-          : node.expanded
-          ? theme.glyphs.isAscii
-                ? 'v'
-                : '▾'
-          : theme.glyphs.isAscii
-          ? '>'
-          : '▸';
-      String prefix = '${index == selected ? '>' : ' '} $branch';
+      final stride = tall && node.isProject ? 3 : 1;
+      final spacer = separate && index > 0 && node.depth == 0 && stride == 1;
+      if (spacer) table.add('');
+      final marker = index == selected ? '>' : ' ';
+      final indent = Ansi.visibleLength(branch);
+      final checkboxColumn = 2 + indent + checkboxOffset;
+      final disclosureColumn = 2 + indent + (rich ? 0 : 1);
+      final toggle = node.isBranch
+          ? renderTreeToggle(
+              expanded: node.expanded,
+              pressed: node.key == pressedDisclosure,
+              tall: stride == 3,
+              theme: theme,
+            )
+          : null;
+      final prefix = rich
+          ? '$branch${toggle?[stride ~/ 2] ?? '     '} '
+          : toggle == null
+          ? '$marker $branch  '
+          : '$marker$branch${toggle.single}';
       String label = nodeLabel(node);
       ProjectDashboardSource? source = sourceOf(node);
       if (source?.warning != null) {
@@ -344,11 +469,31 @@ ProjectDashboardFrame renderProjectDashboard({
         label =
             '${label.substring(0, cut)}${theme.paint(source.tag, theme.warn)}';
       }
-      String identity = '$prefix$disclosure ${node.checkbox(checked)} $label';
-      String state = node.status;
+      String identity = '$prefix${node.checkbox(checked)} $label';
+      String state = showState ? node.status : '';
+      final activeTargets = node.targets
+          .where((target) => target.active)
+          .length;
+      if (node.isBranch &&
+          activeTargets > 0 &&
+          const {
+            'running',
+            'queued',
+            'delivering',
+            'preparing',
+          }.contains(state)) {
+        final done = node.targets
+            .where((target) => target.current && !target.active)
+            .length;
+        final suffix = '$done/${done + activeTargets}';
+        if (state.length + suffix.length + 1 <= _stateWidth) {
+          state = '$state $suffix';
+        }
+      }
       String tone = _stateTone(theme, state, current: node.current);
+      final elapsed = row?.time(now);
       String rest =
-          '${showTime ? ' ${_fit(row?.time(now) ?? '-', _timeWidth)}' : ''}'
+          '${showTime ? ' ${_fit(elapsed == null || elapsed == '-' ? '' : elapsed, _timeWidth)}' : ''}'
           '${showDetail ? ' ${_fit(node.detail, detailWidth)}' : ''}';
       // A warning tone cut short by the column must not run on.
       String lead =
@@ -359,26 +504,40 @@ ProjectDashboardFrame renderProjectDashboard({
           : node.isBranch
           ? theme.bold
           : '';
-      table.add(
-        '${weight.isEmpty ? lead : theme.paint(lead, weight)} '
-        '${theme.paint(_fit(state, _stateWidth), tone)}'
-        '${rest.isEmpty ? '' : theme.paint(rest, theme.muted)}',
-      );
-      int screenRow = headerRow + table.length - 1;
-      int disclosureColumn = 2 + Ansi.visibleLength(prefix);
-      hitRows[screenRow] = index;
-      if (node.buildKeys.isNotEmpty) {
-        checkboxes[screenRow] = ButtonSpan(
-          id: node.key,
-          colStart: disclosureColumn + 2,
-          colEnd: disclosureColumn + 5,
-        );
+      final target =
+          '${weight.isEmpty ? lead : theme.paint(lead, weight)} '
+          '${theme.paint(_fit(state, _stateWidth), tone)}'
+          '${rest.isEmpty ? '' : theme.paint(rest, theme.muted)}';
+      final firstRow = frame.length + 1 + table.length;
+      final background = index == selected
+          ? theme.selectionBar
+          : index.isOdd
+          ? theme.alternateRow
+          : '';
+      for (int i = 0; i < stride; i++) {
+        final screenRow = firstRow + i;
+        final line = i == stride ~/ 2 ? target : toggle![i];
+        hitRows[screenRow] = index;
+        table.add(theme.surface(_fit(line, width - 4), background));
+        if (toggle != null) {
+          disclosures[screenRow] = ButtonSpan(
+            id: node.key,
+            colStart: disclosureColumn,
+            colEnd: disclosureColumn + Ansi.visibleLength(toggle[i]),
+          );
+        }
       }
-      if (node.isBranch) {
-        disclosures[screenRow] = ButtonSpan(
+      // A short tree can use the spacer above a compact project button as
+      // extra click area, without extending the neighboring checkbox.
+      if (spacer && toggle != null) {
+        hitRows[firstRow - 1] = index;
+        disclosures[firstRow - 1] = disclosures[firstRow]!;
+      }
+      if (node.buildKeys.isNotEmpty) {
+        checkboxes[firstRow + stride ~/ 2] = ButtonSpan(
           id: node.key,
-          colStart: disclosureColumn,
-          colEnd: disclosureColumn + 1,
+          colStart: checkboxColumn,
+          colEnd: checkboxColumn + 3,
         );
       }
     }
@@ -388,33 +547,47 @@ ProjectDashboardFrame renderProjectDashboard({
     while (table.length < tableHeight - 2) {
       table.add('');
     }
-    List<String> tablePanel = renderPanel(
+    List<String> tablePanel = renderSection(
+      shaded: true,
       title:
           'PROJECTS / ${targets.length} '
           '${targets.length == 1 ? 'TARGET' : 'TARGETS'}',
-      badge: '$checkedCount checked',
+      badge: checkedCount == 0 ? null : '$checkedCount checked',
       content: table,
-      width: tableWidth,
+      width: width,
       theme: theme,
       emphasis: PanelEmphasis.active,
     );
+    frame.addAll(tablePanel);
     if (outputShown) {
-      int logHeight = lateral ? bodyHeight : bodyHeight - tableHeight;
-      int logWidth = lateral ? width - tableWidth - 1 : width;
-      int logCapacity = math.max(0, logHeight - 2);
-      List<String> logContent = <String>[];
-      if (summary != null && logCapacity > 0) {
+      final logCapacity = bodyHeight - tableHeight - 2;
+      final inner = width - 4;
+      final logContent = <String>[];
+      if (summary != null && (logCapacity > 1 || logs.isEmpty)) {
         // The reason stays pinned above the scrolling log tail.
         List<String> pinned = <String>[
           summary.title,
           for (String line in summary.lines)
-            ..._wrapColumns(projectText(line), logWidth - 4),
+            ..._wrapColumns(projectText(line), inner),
         ];
-        int room = math.max(1, logCapacity ~/ 2);
+        final room = logs.isEmpty
+            ? logCapacity
+            : math.max(1, (logCapacity + 1) ~/ 2);
+        if (room == 1 &&
+            pinned.length > 1 &&
+            summary.tone != ProjectSummaryTone.note) {
+          pinned = [
+            Ansi.ellipsize(
+              '${pinned.first} ${pinned[1]}',
+              inner,
+              theme.glyphs.ellipsis,
+            ),
+          ];
+        }
         if (pinned.length > room) {
           pinned = <String>[
             ...pinned.take(room - 1),
-            Ansi.ellipsize(pinned[room - 1], logWidth - 4, '...'),
+            Ansi.ellipsize(pinned[room - 1], inner, '...'),
           ];
         }
         logContent.addAll(<String>[
@@ -428,7 +601,7 @@ ProjectDashboardFrame renderProjectDashboard({
           ),
           ...pinned.skip(1),
         ]);
-        if (logContent.length < logCapacity) logContent.add('');
+        if (logCapacity - logContent.length >= 4) logContent.add('');
       }
       List<String> logLines = logs.isEmpty
           ? <String>[
@@ -436,42 +609,51 @@ ProjectDashboardFrame renderProjectDashboard({
                 'Select a target to inspect its build output.',
             ]
           : logs;
-      logContent.addAll(
-        _projectOutputTail(
-          logLines,
-          logWidth - 4,
-          logCapacity - logContent.length,
-        ),
+      final available = logCapacity - logContent.length;
+      final tail = _projectOutputTail(logLines, inner, available, logOffset);
+      logView = (
+        top: frame.length,
+        bottom: frame.length + logCapacity + 1,
+        capacity: available,
+        offset: tail.offset,
       );
+      for (final (index, line) in tail.rows.indexed) {
+        logContent.add(
+          theme.surface(
+            _fit(line, inner),
+            index.isOdd ? theme.alternateRow : theme.panel,
+          ),
+        );
+      }
       while (logContent.length < logCapacity) {
         logContent.add('');
       }
-      ProjectDashboardNode? focused = nodes.isEmpty ? null : nodes[selected];
-      List<String> logPanel = renderPanel(
-        title: focused == null
-            ? 'OUTPUT'
-            : 'OUTPUT / ${focused.name}'
-                  '${focused.isProject ? '' : ' / ${focused.target?.target ?? focused.displayLabel}'}',
-        badge: 't hide',
-        content: logContent,
-        width: logWidth,
-        theme: theme,
+      final focused = nodes.isEmpty ? null : nodes[selected];
+      final heading = [
+        'BUILD LOG',
+        if (focused != null) focused.name,
+        if (focused != null && !focused.isProject)
+          focused.target?.target ?? focused.displayLabel,
+      ].join(' / ');
+      frame.addAll(
+        renderSection(
+          title: heading,
+          badge: tail.offset == 0 ? 't hide' : '${tail.offset} up    t hide',
+          content: logContent,
+          shaded: true,
+          width: width,
+          theme: theme,
+        ),
       );
-      if (lateral) {
-        for (int index = 0; index < bodyHeight; index++) {
-          frame.add('${tablePanel[index]} ${logPanel[index]}');
-        }
-      } else {
-        frame.addAll(tablePanel);
-        frame.addAll(logPanel);
-      }
-    } else {
-      frame.addAll(tablePanel);
     }
     frame.add(
       theme.paint(
-        '${stale ? 'STALE: ' : ''}$notice',
-        stale ? theme.warn : theme.muted,
+        '$gutter${stale ? 'STALE: ' : ''}$notice',
+        notice.startsWith('f details')
+            ? theme.danger
+            : stale
+            ? theme.warn
+            : theme.muted,
       ),
     );
     List<ButtonSpec> actionButtons = <ButtonSpec>[
@@ -491,9 +673,8 @@ ProjectDashboardFrame renderProjectDashboard({
             projectUnfinishedStates.contains(row.status),
       ))
         const ButtonSpec(id: 'retry', label: 'REBUILD FAILED', shortcut: 'r'),
-      const ButtonSpec(id: 'limits', label: 'LIMITS', shortcut: 'p'),
-      const ButtonSpec(id: 'locations', label: 'LOCATIONS', shortcut: 'o'),
-      const ButtonSpec(id: 'setup', label: 'CONVERT', shortcut: 'i'),
+      if (targets.isEmpty)
+        const ButtonSpec(id: 'setup', label: 'CONVERT', shortcut: 'i'),
       const ButtonSpec(id: 'actions', label: 'MORE'),
     ];
     // MORE reaches every action, so a narrow bar gives up the chips before
@@ -508,50 +689,35 @@ ProjectDashboardFrame renderProjectDashboard({
     while (actionButtons.length > 2 && barWidth() > width) {
       actionButtons.removeAt(actionButtons.length - 2);
     }
-    ButtonRowRender actions = layoutButtonRow(
+    final actions = layoutActions(
+      primaryId: 'build',
+      tall: spacious,
       buttons: actionButtons,
       width: width,
       theme: theme,
       showShortcuts: width >= 80,
       pressedId: pressedButton,
-      indent: 0,
     );
-    buttons[frame.length] = actions.spans;
-    frame.add(actions.row);
+    for (final row in actions) {
+      buttons[frame.length] = row.spans;
+      frame.add(row.row);
+    }
     frame.add(
-      _wholeHints(
-        width < 80
-            ? const <String>[
-                'Space mark',
-                'r rebuild failed',
-                'd deliver',
-                'i convert',
-                'u reuse',
-                'g source',
-                'a/x all/none',
-                'e/z tree',
-                't output',
-                'l full log',
-              ]
-            : const <String>[
-                'Space check',
-                'r rebuild failed',
-                'd deliver',
-                'u reuse',
-                'g source',
-                'l full log',
-                'h history',
-                'a all',
-                'x clear',
-                'e/z tree',
-                't output',
-                'Enter open',
-                'm menu',
-                's scan',
-                'i convert',
+      gutter +
+          theme.paint(
+            _wholeHints(
+              [
+                if (checkedCount > 0) 'x clear',
+                if (!showOutput) 't show log',
+                'Ctrl+K commands',
+                '? keys',
+                if (targets.isNotEmpty) 'Space check',
               ],
-        width,
-      ),
+              width - gutter.length,
+              gap: spacious ? '   ' : ' ',
+            ),
+            theme.muted,
+          ),
     );
   }
   while (frame.length < height) {
@@ -560,11 +726,12 @@ ProjectDashboardFrame renderProjectDashboard({
   return ProjectDashboardFrame(
     lines: frame
         .take(height)
-        .map((String line) => _fit(line, width))
+        .map((String line) => theme.surface(_fit(line, width), theme.canvas))
         .toList(growable: false),
     targetRows: hitRows,
     targetColumns: targetColumns,
     selectAllRow: selectAllRow,
+    logView: logView,
     checkboxes: checkboxes,
     disclosures: disclosures,
     buttons: buttons,
@@ -572,12 +739,12 @@ ProjectDashboardFrame renderProjectDashboard({
 }
 
 /// As many [hints] as fit [width], dropped whole from the end.
-String _wholeHints(List<String> hints, int width) {
+String _wholeHints(List<String> hints, int width, {String gap = ' '}) {
   List<String> shown = List<String>.of(hints);
-  while (shown.length > 1 && Ansi.visibleLength(shown.join(' ')) > width) {
+  while (shown.length > 1 && Ansi.visibleLength(shown.join(gap)) > width) {
     shown.removeLast();
   }
-  return shown.join(' ');
+  return shown.join(gap);
 }
 
 /// [text] broken into lines of at most [width] columns at spaces.
@@ -630,15 +797,19 @@ List<String> _wrapColumns(String line, int width) {
   return rows;
 }
 
-List<String> _projectOutputTail(List<String> logs, int width, int capacity) {
-  List<String> result = <String>[];
-  if (width <= 0 || capacity <= 0) return result;
-  for (String raw in logs.reversed) {
-    List<String> wrapped = _wrapColumns(projectText(raw), width);
-    for (String row in wrapped.reversed) {
-      result.add(row);
-      if (result.length == capacity) return result.reversed.toList();
-    }
-  }
-  return result.reversed.toList();
+/// Scroll by displayed rows, including wrapped compiler diagnostics. Only
+/// wrap far enough back to fill this viewport and clamp at the oldest page.
+({List<String> rows, int offset}) _projectOutputTail(
+  List<String> logs,
+  int width,
+  int capacity,
+  int offset,
+) {
+  if (capacity <= 0) return (rows: const [], offset: 0);
+  final reversed = logs.reversed
+      .expand((raw) => _wrapColumns(projectText(raw), width).reversed)
+      .take(capacity + math.max(0, offset))
+      .toList(growable: false);
+  final start = math.max(0, reversed.length - capacity);
+  return (rows: reversed.sublist(start).reversed.toList(), offset: start);
 }

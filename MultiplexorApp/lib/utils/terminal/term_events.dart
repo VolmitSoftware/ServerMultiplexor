@@ -13,6 +13,7 @@ enum TermEventKind {
   backspace,
   tab,
   ctrlC,
+  ctrlK,
   arrowUp,
   arrowDown,
   arrowLeft,
@@ -142,6 +143,7 @@ class TermEventParser {
     if (byte == 0x7F || byte == 0x08) {
       return const <TermEvent>[TermEvent(TermEventKind.backspace)];
     }
+    if (byte == 0x0b) return const [TermEvent(TermEventKind.ctrlK)];
     if (byte == 0x03) {
       return const <TermEvent>[TermEvent(TermEventKind.ctrlC)];
     }

@@ -358,7 +358,7 @@ final class AddonResolver {
     final Uri? uri = Uri.tryParse(resolved.location);
     if (uri != null && (uri.scheme == 'http' || uri.scheme == 'https')) {
       final HttpClientResponse response = await _response(uri);
-      final IOSink sink = target.openWrite();
+      final sink = await target.open(mode: FileMode.writeOnly);
       int bytes = 0;
       try {
         await for (final List<int> chunk in response.timeout(
@@ -368,7 +368,7 @@ final class AddonResolver {
           if (bytes > 256 * 1024 * 1024) {
             throw StateError('Addon exceeds 256 MiB');
           }
-          sink.add(chunk);
+          await sink.writeFrom(chunk);
         }
         await sink.flush();
       } finally {

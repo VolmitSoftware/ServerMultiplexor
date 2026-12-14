@@ -119,6 +119,8 @@ List<String> renderBrailleChart({
   double? forcedLow,
   double? forcedHigh,
   List<DateTime> events = const <DateTime>[],
+  // Draw a continuous dotted trace for the single-series dashboard plot.
+  bool trace = false,
 }) {
   final int outWidth = width < 0 ? 0 : width;
   final int outHeight = height < 0 ? 0 : height;
@@ -216,6 +218,7 @@ List<String> renderBrailleChart({
     return subY < 0 ? 0 : (subY > subRows - 1 ? subRows - 1 : subY);
   }
 
+  final traceTop = List<int>.filled(plotWidth, plotRows);
   bool anyInk = false;
   for (int seriesIndex = 0; seriesIndex < series.length; seriesIndex++) {
     final List<double?> buckets = hasWindow
@@ -238,9 +241,27 @@ List<String> renderBrailleChart({
       }
       final int subY = subYFor(value);
       mark(seriesIndex, subX, subY);
-      if (previousSubX >= 0 &&
-          subX - previousSubX - 1 <= _maxBridgeSubColumns &&
-          previousSubY != subY) {
+      final connected =
+          previousSubX >= 0 && subX - previousSubX - 1 <= _maxBridgeSubColumns;
+      if (trace && !ascii) {
+        final first = connected ? previousSubX + 1 : subX;
+        int last = connected ? previousSubY : subY;
+        for (int x = first; x <= subX; x++) {
+          final y = connected
+              ? (previousSubY +
+                        (subY - previousSubY) *
+                            (x - previousSubX) /
+                            (subX - previousSubX))
+                    .round()
+              : subY;
+          for (int k = last; k != y; k += last < y ? 1 : -1) {
+            mark(seriesIndex, x, k);
+          }
+          mark(seriesIndex, x, y);
+          if ((y >> 2) < traceTop[x >> 1]) traceTop[x >> 1] = y >> 2;
+          last = y;
+        }
+      } else if (connected && previousSubY != subY) {
         final int from = previousSubY < subY ? previousSubY : subY;
         final int to = previousSubY < subY ? subY : previousSubY;
         for (int y = from; y <= to; y++) {
@@ -311,7 +332,9 @@ List<String> renderBrailleChart({
   for (int cellY = 0; cellY < plotRows; cellY++) {
     final int offset = cellY * plotWidth;
     final String label = (labelByRow[cellY] ?? '').padLeft(labelWidth);
-    final String axisGlyph = cellY == plotRows - 1
+    final String axisGlyph = trace
+        ? ' '
+        : cellY == plotRows - 1
         ? theme.glyphs.axisBase
         : theme.glyphs.axisTick;
     final StringBuffer line = StringBuffer(
@@ -348,6 +371,13 @@ List<String> renderBrailleChart({
       } else if ((flags[index] & _flagEvent) != 0) {
         glyph = theme.glyphs.event;
         tone = theme.faint;
+      } else if (trace &&
+          !ascii &&
+          cellY > traceTop[cellX] &&
+          (theme.depth == ColorDepth.truecolor ||
+              theme.depth == ColorDepth.ansi256)) {
+        glyph = '⠒';
+        tone = theme.divider;
       } else {
         // A space carries no visible color (the palette is foreground-only),
         // so it joins the run in progress instead of splitting it.

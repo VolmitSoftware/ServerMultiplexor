@@ -24,6 +24,68 @@ String _row(String name, int port, {bool locked = false, int? rxBytes}) =>
 
 void main() {
   test(
+    'only three distinct fresh local readings can trigger low TPS',
+    () async {
+      var now = DateTime.utc(2026);
+      var ticks = 18.0;
+      var state = RuntimeState.running;
+      final feed = LocalMonitorFeed(
+        captureMetrics: (p) async => p != ConsumerProfile.plugin
+            ? ''
+            : metricsTsvRow(
+                name: 'test',
+                state: state,
+                tps: ticks,
+                locked: false,
+                isolated: true,
+              ),
+        capturePrimary: (_) async => null,
+        clock: () => now,
+      );
+      for (int i = 0; i < 3; i++) {
+        await feed.sweep();
+      }
+      expect(feed.buildHealth?.tps, isNull);
+      for (int i = 0; i < 2; i++) {
+        now = now.add(const Duration(seconds: 2));
+        await feed.sweep();
+      }
+      expect(feed.buildHealth?.tps, 18);
+      ticks = 20;
+      now = now.add(const Duration(seconds: 2));
+      await feed.sweep();
+      expect(feed.buildHealth?.tps, 20);
+      state = RuntimeState.starting;
+      now = now.add(const Duration(seconds: 2));
+      await feed.sweep();
+      expect(feed.buildHealth?.tps, isNull);
+    },
+  );
+
+  test(
+    'inventory shows the primary before metrics and yields to a fresh sweep',
+    () async {
+      final feed = LocalMonitorFeed(
+        captureMetrics: (profile) async =>
+            profile == ConsumerProfile.plugin ? _row('live', 25565) : '',
+        capturePrimary: (profile) async =>
+            profile == ConsumerProfile.plugin ? 'live' : null,
+      );
+      feed.seedInventory(ConsumerProfile.plugin, 'old\nchosen (active)\n');
+      feed.seedInventory(ConsumerProfile.fabric, 'other\n');
+      final first = feed.snapshot();
+      expect(first.instances, ['plugin/old', 'plugin/chosen', 'fabric/other']);
+      expect(first.primaryInstances, {'plugin/chosen'});
+      expect(first.latestFor('plugin/chosen'), isNull);
+      await feed.sweep();
+      final refreshed = feed.snapshot();
+      expect(refreshed.instances, ['plugin/live']);
+      expect(refreshed.primaryInstances, {'plugin/live'});
+      expect(refreshed.latestFor('plugin/live')?.port, 25565);
+    },
+  );
+
+  test(
     'profile captures share a timestamp for fleet history aggregation',
     () async {
       final DateTime start = DateTime.utc(2026, 9, 28);
@@ -184,55 +246,48 @@ void main() {
     },
   );
 
-  test(
-    'plugin network ordering and endpoints use qualified identifiers',
-    () async {
-      final LocalMonitorFeed feed = LocalMonitorFeed(
-        captureMetrics: (ConsumerProfile profile) async => switch (profile) {
-          ConsumerProfile.plugin =>
-            '${_row('lobby', 25566)}\n${_row('proxy', 25565)}',
-          ConsumerProfile.forge => _row('proxy', 25567),
-          _ => '',
-        },
-        capturePrimary: (ConsumerProfile profile) async => null,
-      );
-      await feed.sweep();
-      final MonitorSnapshot snapshot = feed.snapshot(
-        networks: const <MonitorNetworkGroup>[
-          MonitorNetworkGroup(
-            name: 'network',
-            proxy: 'proxy',
-            port: 25565,
-            members: <MonitorNetworkMember>[
-              MonitorNetworkMember(
-                instance: 'lobby',
-                alias: 'hub',
-                port: 25566,
-              ),
-            ],
-          ),
-        ],
-        advertisedEndpoints: const <String, String>{
-          'proxy': 'play.example.test:25565',
-        },
-        networkTopologyStale: true,
-      );
-      expect(snapshot.instances, <String>[
-        'plugin/proxy',
-        'plugin/lobby',
-        'forge/proxy',
-      ]);
-      expect(snapshot.networkRows['plugin/lobby']!.proxy, 'plugin/proxy');
-      expect(snapshot.networkRows['plugin/lobby']!.alias, 'hub');
-      expect(snapshot.networkRows['forge/proxy'], isNull);
-      expect(
-        snapshot.advertisedEndpointFor('plugin/proxy'),
-        'play.example.test:25565',
-      );
-      expect(snapshot.advertisedEndpointFor('forge/proxy'), isNull);
-      expect(snapshot.networkTopologyStale, isTrue);
-    },
-  );
+  test('network metadata preserves the consumer inventory order', () async {
+    final LocalMonitorFeed feed = LocalMonitorFeed(
+      captureMetrics: (ConsumerProfile profile) async => switch (profile) {
+        ConsumerProfile.plugin =>
+          '${_row('lobby', 25566)}\n${_row('proxy', 25565)}',
+        ConsumerProfile.forge => _row('proxy', 25567),
+        _ => '',
+      },
+      capturePrimary: (ConsumerProfile profile) async => null,
+    );
+    await feed.sweep();
+    final MonitorSnapshot snapshot = feed.snapshot(
+      networks: const <MonitorNetworkGroup>[
+        MonitorNetworkGroup(
+          name: 'network',
+          proxy: 'proxy',
+          port: 25565,
+          members: <MonitorNetworkMember>[
+            MonitorNetworkMember(instance: 'lobby', alias: 'hub', port: 25566),
+          ],
+        ),
+      ],
+      advertisedEndpoints: const <String, String>{
+        'proxy': 'play.example.test:25565',
+      },
+      networkTopologyStale: true,
+    );
+    expect(snapshot.instances, <String>[
+      'plugin/lobby',
+      'plugin/proxy',
+      'forge/proxy',
+    ]);
+    expect(snapshot.networkRows['plugin/lobby']!.proxy, 'plugin/proxy');
+    expect(snapshot.networkRows['plugin/lobby']!.alias, 'hub');
+    expect(snapshot.networkRows['forge/proxy'], isNull);
+    expect(
+      snapshot.advertisedEndpointFor('plugin/proxy'),
+      'play.example.test:25565',
+    );
+    expect(snapshot.advertisedEndpointFor('forge/proxy'), isNull);
+    expect(snapshot.networkTopologyStale, isTrue);
+  });
 
   test(
     'profile trend stores retain their original names and histories',

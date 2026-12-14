@@ -672,7 +672,7 @@ void main() {
       // above it belongs to the fleet table.
       expect(rows[34], startsWith('┌─ GAMMA '));
       expect(rows[34], contains('stopped · 15m'));
-      expect(rows[35], contains('stopped · START to launch'));
+      expect(rows[35], contains('stopped · Enter for actions'));
       expect(
         RegExp(r'\d').hasMatch(rows[35]),
         isFalse,
@@ -723,11 +723,11 @@ void main() {
       );
     });
 
-    test('offers START on a stopped selection and STOP on a running one', () {
+    test('offers STOP only when a server is live', () {
       final List<String> stopped = stripAll(
         frameOf(snapshot: mixedFleet(), selectedIndex: 1).rows,
       );
-      expect(stopped[21], contains('[ START ]'));
+      expect(stopped[21], isNot(contains('[ START ]')));
       expect(stopped[21], contains('[ DETAIL ]'));
       expect(stopped[21], contains('[ MORE ]'));
       expect(stopped[21], isNot(contains('[ STOP ]')));
@@ -911,24 +911,12 @@ void main() {
     });
 
     test('drops whole footer hints instead of clipping them at 80 columns', () {
-      const List<String> allHints = <String>[
-        '[tab] local/remote',
+      const allHints = [
         '[enter] open',
         'Space check',
-        'a all',
-        'x clear',
         'd detail',
-        'Shift+R repaint',
-        'S stop',
-        'X kill',
-        '⌫ delete',
-        'O console',
         'g consoles',
-        'n new',
-        'b build',
         'w workspace',
-        'c consumer',
-        'r range',
         'q quit',
       ];
       for (final int columns in <int>[80, 100, 132, 200]) {
@@ -936,7 +924,7 @@ void main() {
         final String footer = rows.last.trimRight();
         expect(footer, contains('[enter] open'), reason: 'at $columns');
         expect(footer, contains('d detail'), reason: 'at $columns');
-        expect(footer, contains('Shift+R repaint'), reason: 'at $columns');
+        expect(footer, contains('w workspace'), reason: 'at $columns');
         expect(footer, endsWith('q quit'), reason: 'at $columns');
         for (final String hint in footer.split(' · ')) {
           expect(allHints, contains(hint), reason: 'partial hint at $columns');
@@ -944,12 +932,12 @@ void main() {
       }
     });
 
-    test('shows every footer hint once the terminal is wide enough', () {
+    test('wide footers keep secondary actions in the menus', () {
       final List<String> rows = stripAll(frameOf(columns: 280).rows);
       expect(rows.last, contains('g consoles'));
-      expect(rows.last, contains('b build'));
+      expect(rows.last, isNot(contains('b build')));
       expect(rows.last, contains('w workspace'));
-      expect(rows.last, contains('r range'));
+      expect(rows.last, isNot(contains('X kill')));
     });
 
     test('shows provider-specific controls in the Remote footer', () {
@@ -967,16 +955,11 @@ void main() {
       );
       final String footer = rows.last.trimRight();
 
-      expect(footer, contains('[tab] local/remote'));
-      expect(footer, contains('Shift+R repaint'));
-      expect(footer, contains('S stop'));
-      expect(footer, contains('X kill'));
-      expect(footer, contains('O live console'));
-      expect(footer, contains('n new'));
-      expect(footer, contains('b bulk'));
+      expect(footer, contains('[enter] open'));
       expect(footer, contains('w workspace'));
       expect(footer, contains('c connection'));
-      expect(footer, contains('r range'));
+      expect(footer, isNot(contains('X kill')));
+      expect(footer, isNot(contains('Shift+R repaint')));
       expect(footer, isNot(contains('g consoles')));
       expect(footer, isNot(contains('b build')));
       expect(footer, isNot(contains('c consumer')));
@@ -1183,8 +1166,8 @@ void main() {
       );
 
       for (final (MonitorFrame frame, String label) in <(MonitorFrame, String)>[
-        (local, 'TAB REMOTE'),
-        (remote, 'TAB LOCAL'),
+        (local, 'REMOTE'),
+        (remote, 'LOCAL'),
       ]) {
         final MonitorHitbox hit = frame.hitboxes.singleWhere(
           (MonitorHitbox item) => item.id == viewSwitchHitId,
@@ -1223,7 +1206,7 @@ void main() {
 
       expect(
         Ansi.strip(frame.rows.first).substring(hit.colStart, hit.colEnd),
-        'TAB LOCAL',
+        'LOCAL',
       );
     });
 
@@ -1255,7 +1238,7 @@ void main() {
           expect(workspace.colEnd, lessThan(switchView.colStart));
           expect(
             row.substring(switchView.colStart, switchView.colEnd),
-            'TAB ${view == MonitorView.local ? 'REMOTE' : 'LOCAL'}',
+            view == MonitorView.local ? 'REMOTE' : 'LOCAL',
           );
           for (int col = workspace.colStart; col < workspace.colEnd; col++) {
             expect(
@@ -1334,8 +1317,8 @@ void main() {
       );
       expect(Ansi.strip(hovered), Ansi.strip(normal));
       expect(Ansi.strip(pressed), Ansi.strip(normal));
-      expect(hovered, contains('${color.bold}${color.accent}TAB REMOTE'));
-      expect(pressed, contains('${color.bold}${color.textStrong}TAB REMOTE'));
+      expect(hovered, contains('${color.bold}${color.accent}REMOTE'));
+      expect(pressed, contains('${color.bold}${color.textStrong}REMOTE'));
     });
 
     test('workspace header feedback stays within its own label', () {
@@ -1364,17 +1347,17 @@ void main() {
       expect(Ansi.strip(pressed), Ansi.strip(normal));
       expect(hovered, contains('${color.bold}${color.accent}W WORKSPACES'));
       expect(pressed, contains('${color.bold}${color.textStrong}W WORKSPACES'));
-      expect(hovered, contains('${color.faint}TAB REMOTE'));
-      expect(pressed, contains('${color.faint}TAB REMOTE'));
+      expect(hovered, contains('${color.faint}REMOTE'));
+      expect(pressed, contains('${color.faint}REMOTE'));
     });
 
-    test('swaps in the start chip when the selection is stopped', () {
+    test('keeps the menu accessible on a stopped server', () {
       final MonitorFrame frame = frameOf(
         snapshot: mixedFleet(),
         selectedIndex: 1,
       );
       final List<String> rows = stripAll(frame.rows);
-      expectChip(rows, frame.hitboxes, 21, 'act:start', 'START');
+      expectChip(rows, frame.hitboxes, 21, 'act:more', 'MORE');
       expect(
         frame.hitboxes.any((MonitorHitbox hit) => hit.id == 'act:stop'),
         isFalse,
@@ -1540,7 +1523,7 @@ void main() {
       final Set<String> drawn = <String>{
         for (final MonitorFrame frame in <MonitorFrame>[
           // A running selection draws STOP/RESTART/CONSOLE, a stopped one
-          // draws START, and an empty workspace draws the `+ NEW` prompt —
+          // keeps MORE, and an empty workspace draws the `+ NEW` prompt —
           // between them every chip the dashboard has.
           frameOf(snapshot: twoServers(), columns: 132, lines: 40),
           frameOf(snapshot: mixedFleet(), selectedIndex: 1),
@@ -1626,7 +1609,7 @@ void main() {
       );
       expect(stopped.length, 3);
       expect(stopped[0], contains('GAMMA'));
-      expect(stopped[1], contains('stopped · START to launch'));
+      expect(stopped[1], contains('stopped · Enter for actions'));
     });
 
     test('falls back to byte throughput when packet telemetry is absent', () {

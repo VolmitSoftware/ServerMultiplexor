@@ -29,6 +29,28 @@ void main() {
     expect(File('${log.path}.process.json').existsSync(), isFalse);
   }, skip: Platform.isWindows);
 
+  test('fork heap failures survive long Gradle output', () async {
+    final result = await runProjectProcess(
+      executable: '/bin/sh',
+      arguments: [
+        '-c',
+        r'''
+echo 'Terminating due to java.lang.OutOfMemoryError: Java heap space'
+i=0
+while [ "$i" -lt 320 ]; do echo progress; i=$((i+1)); done
+echo '* What went wrong:'
+echo 'Test executor exited with code 3'
+exit 1
+''',
+      ],
+      directory: directory.path,
+      log: log,
+    );
+    expect(result.lines, hasLength(300));
+    expect(result.gradleFailure, contains('Java heap space'));
+    expect(result.gradleFailure, contains('Test executor exited with code 3'));
+  }, skip: Platform.isWindows);
+
   test('pre-cancelled command never starts', () async {
     ProjectProcessResult result = await runProjectProcess(
       executable: 'does-not-exist',

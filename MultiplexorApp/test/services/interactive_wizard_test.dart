@@ -21,13 +21,25 @@ void main() {
       }
     });
 
-    test('empty group actions retain their consumer without an instance', () {
-      for (final ConsumerProfile profile in ConsumerProfile.values) {
-        expect(localMonitorTarget('group:new:${profile.shortName}'), (
-          profile,
-          '',
-        ));
+    test('the general server menu routes each platform to its consumer', () {
+      expect(
+        localServerPlatforms.values.toSet(),
+        ConsumerProfile.values.toSet(),
+      );
+      for (final type in [
+        'paper',
+        'purpur',
+        'folia',
+        'canvas',
+        'leaf',
+        'spigot',
+      ]) {
+        expect(localServerPlatforms[type], ConsumerProfile.plugin);
       }
+      expect(localServerPlatforms['forge'], ConsumerProfile.forge);
+      expect(localServerPlatforms['mohist'], ConsumerProfile.forge);
+      expect(localServerPlatforms['neoforge'], ConsumerProfile.neoforge);
+      expect(localServerPlatforms['fabric'], ConsumerProfile.fabric);
     });
 
     test('plain names remain available to scoped action implementations', () {

@@ -17,6 +17,12 @@ import '../models/gameplay_swarm.dart';
 import '../utils/async_work_pool.dart';
 import '../utils/duration_format.dart';
 import '../utils/process_runner.dart';
+import '../utils/prompt/line_input.dart';
+import '../utils/prompt/prompt_layer.dart';
+import '../utils/terminal/modal_surface.dart';
+import '../utils/terminal/panel.dart';
+import '../utils/terminal/button.dart';
+import '../utils/terminal/frame_patch.dart';
 import '../utils/terminal/theme.dart';
 import '../utils/terminal/term_events.dart';
 import '../utils/user_prompt.dart';
@@ -24,20 +30,26 @@ import 'consumer_service.dart';
 import 'instance_bulk.dart';
 import 'monitor/log_tail.dart';
 import 'monitor/local_monitor_feed.dart';
-import 'monitor/monitor_hitbox.dart';
 import 'monitor/metric_sample.dart';
 import 'monitor/metrics_sampler.dart';
 import 'monitor/monitor_frame_util.dart';
 import 'monitor/monitor_keymap.dart';
 import 'monitor/monitor_modal.dart';
+import 'monitor/monitor_model.dart' show MonitorLayout;
 import 'monitor/monitor_network_tree.dart';
+import 'monitor/monitor_operations.dart';
+import 'monitor/monitor_selection.dart';
 import 'monitor/monitor_screen.dart';
 import 'monitor/monitor_update.dart';
+import 'monitor/new_server_dialog.dart';
 import 'monitor/trend_store.dart';
 import 'networks/network_definition.dart';
 import 'passthrough_service.dart';
 import 'projects/project_build_service.dart';
+import 'projects/project_build_limits.dart';
 import 'projects/project_dashboard.dart';
+import 'projects/project_dashboard_model.dart';
+import 'projects/project_terminal.dart';
 import 'storage_settings.dart';
 import 'profiling/remote_profiler_models.dart';
 import 'pterodactyl/pterodactyl_client.dart';
@@ -64,6 +76,7 @@ import 'self_update_settings.dart';
 
 part 'interactive_wizard_addons.dart';
 part 'interactive_wizard_selection.dart';
+part 'interactive_wizard_connection.dart';
 part 'interactive_wizard_local.dart';
 part 'interactive_wizard_networks.dart';
 part 'interactive_wizard_swarm.dart';
@@ -457,13 +470,6 @@ final class _RemotePushEggSelection extends _RemotePushCreateSelection {
   final _RemoteEggPlanSelection selection;
 }
 
-final class _RemoteConnectKeys {
-  const _RemoteConnectKeys({required this.client, this.application});
-
-  final PterodactylCredential client;
-  final PterodactylCredential? application;
-}
-
 enum _RemoteAccountAction {
   verify,
   switchAccount,
@@ -710,13 +716,23 @@ bool pterodactylCredentialMatchesRole(
   return inferred == null || inferred == expected;
 }
 
+/// The same platform catalog drives creation and consumer-specific build menus.
+const localServerPlatforms = <String, ConsumerProfile>{
+  'paper': ConsumerProfile.plugin,
+  'purpur': ConsumerProfile.plugin,
+  'folia': ConsumerProfile.plugin,
+  'canvas': ConsumerProfile.plugin,
+  'leaf': ConsumerProfile.plugin,
+  'spigot': ConsumerProfile.plugin,
+  'fabric': ConsumerProfile.fabric,
+  'forge': ConsumerProfile.forge,
+  'mohist': ConsumerProfile.forge,
+  'neoforge': ConsumerProfile.neoforge,
+};
+
 (ConsumerProfile, String)? localMonitorTarget(String identifier) {
-  if (identifier.startsWith(groupNewHitPrefix)) {
-    final ConsumerProfile? profile = ConsumerProfile.parse(
-      identifier.substring(groupNewHitPrefix.length),
-    );
-    if (profile == null) throw ArgumentError.value(identifier, 'identifier');
-    return (profile, '');
+  if (identifier.startsWith('group:new:')) {
+    throw ArgumentError.value(identifier, 'identifier');
   }
   final int separator = identifier.indexOf('/');
   if (separator < 0) return null;
@@ -732,14 +748,8 @@ bool pterodactylCredentialMatchesRole(
 
 /// Monitor-driven interactive wizard.
 ///
-/// The landing view is the full-screen monitor ([MonitorScreen]): it owns the
-/// dashboard, the charts, the modal cards, and the per-instance quick keys.
-/// The flows behind those cards live here and are injected into the screen,
-/// which runs each one on a suspended terminal — so a card button and a key
-/// reach the same command by the same route. Local profiles share a dashboard
-/// while keeping separate metrics and trend stores. All background commands
-/// run shielded so stray keystrokes
-/// cannot corrupt the UI.
+/// The live dashboard is the home screen. Actions suspend it for prompts
+/// and return to the same server selection.
 class InteractiveWizard {
   InteractiveWizard({
     required this.consumerService,
@@ -748,6 +758,7 @@ class InteractiveWizard {
     required this.pterodactylSmb,
     required this.transfer,
     this.requestedConsumer,
+    this.automaticUpdateArguments,
   });
 
   final ConsumerService consumerService;
@@ -756,8 +767,15 @@ class InteractiveWizard {
   final PterodactylSmbService pterodactylSmb;
   final PterodactylTransferService transfer;
   final ConsumerProfile? requestedConsumer;
+  final List<String>? automaticUpdateArguments;
   ConsumerProfile? _consumerOverride;
   MonitorView _monitorView = MonitorView.local;
+  final _monitorLayout = MonitorLayout();
+  final _localOperations = MonitorOperations();
+  final _remoteOperations = <String?, MonitorOperations>{};
+  bool _operationsBusy() =>
+      _localOperations.busy ||
+      _remoteOperations.values.any((group) => group.busy);
 
   /// The platform last picked in this session, offered first next time.
   String? _lastPlatform;
@@ -769,6 +787,7 @@ class InteractiveWizard {
   /// rebuilds after connecting.
   String? _remoteInitialServer;
   MonitorUpdate? _appUpdate;
+  String? _attentionTarget;
 
   MonitorUpdate get _updater => _appUpdate ??= _createUpdater();
 
@@ -788,18 +807,7 @@ class InteractiveWizard {
     );
   }
 
-  static const List<String> _serverTypes = <String>[
-    'paper',
-    'purpur',
-    'folia',
-    'canvas',
-    'leaf',
-    'spigot',
-    'forge',
-    'mohist',
-    'fabric',
-    'neoforge',
-  ];
+  static final _serverTypes = localServerPlatforms.keys.toList(growable: false);
 
   /// How far back a new monitor session backfills its charts from the trend
   /// store. Matches the longest window the dashboard can cycle to.
@@ -819,23 +827,24 @@ class InteractiveWizard {
     await runMonitor();
   }
 
-  /// Runs the full-screen monitor as the landing view, dispatching every
-  /// hand-off it reports back into this wizard's own flows.
-  ///
-  /// Owns the terminal for its whole lifetime, so callers only have to have
-  /// checked [Ui.hasTerminal] first. Shared with `runtime watch`, which
-  /// lands on the same dashboard with the same flows behind it.
+  /// Shared landing view for the wizard and interactive runtime watch.
   Future<void> runMonitor() async {
     TermIo.instance.installSignalRestore();
     try {
-      // Switching providers rebuilds the corresponding monitoring session.
+      if (automaticUpdateArguments case final arguments?) {
+        _updater.startAutomatic(arguments);
+      }
       while (await _monitorSession()) {}
     } on PromptInputUnavailable catch (e) {
       Ui.error('Input stream lost: $e');
       stdout.writeln('Wizard closed to avoid a redraw loop.');
     } finally {
+      await Future.wait([
+        _localOperations.settle(),
+        for (final group in _remoteOperations.values) group.settle(),
+      ]);
       passthrough.disposeRcon();
-      _appUpdate?.service.client.close();
+      _appUpdate?.close();
       _appUpdate = null;
       TermIo.instance.restoreTerminal();
     }
@@ -910,16 +919,44 @@ class InteractiveWizard {
           return name.isEmpty ? null : name;
         },
         stores: stores,
+        historyWindow: _trendSeedWindow,
         ringCapacity: _localTrendCapacity,
       );
-      await Ui.spin(
-        'Loading servers',
-        () => feed.initialize(window: _trendSeedWindow),
+      // The local inventory is available before RCON and trend history.
+      for (final entry in sources.entries) {
+        final result = await entry.value.capture(['instance', 'list']);
+        if (result.success) feed.seedInventory(entry.key, result.stdout);
+      }
+      final projects = ProjectBuildService(
+        rootDirectory: passthrough.context.rootDir,
       );
+      final inventory = feed.snapshot();
+      final active = _activeConsumer();
+      final preferred = inventory.instances.where(
+        (id) => inventory.consumerFor(id) == active,
+      );
+      final initial =
+          preferred.where(inventory.isPrimary).firstOrNull ??
+          preferred.firstOrNull;
       List<WizardNetwork> networks = const <WizardNetwork>[];
       screen = MonitorScreen(
+        layout: _monitorLayout,
         update: _updater,
         sampler: feed,
+        operations: _localOperations,
+        otherOperationsBusy: _operationsBusy,
+        runCommand: _localCommand,
+        initialInstance: initial,
+        resumeBuilds: () async {
+          if (projects.limits().mode != ProjectMode.hold) return null;
+          String? message;
+          await projects.command(
+            ['limits', '--mode', 'auto'],
+            output: (_) => message = 'Build queue resumed',
+            error: (error) => message = error,
+          );
+          return message;
+        },
         theme: MonitorTheme.detect(),
         loadSnapshot: () async {
           bool topologyStale = false;
@@ -935,6 +972,7 @@ class InteractiveWizard {
             topologyStale = true;
           }
           return feed.snapshot(
+            projectSummary: _projectSummary(projects, feed),
             networks: <MonitorNetworkGroup>[
               for (final WizardNetwork network in networks)
                 network.monitorGroup,
@@ -947,11 +985,10 @@ class InteractiveWizard {
           );
         },
         suspend: _suspendedFlow,
-        createGroup: (ConsumerProfile profile) =>
-            _withConsumer(profile, _createInstance),
         quickAction: _monitorQuickAction,
         instanceAction: _monitorInstanceAction,
         workspaceAction: _monitorWorkspaceAction,
+        newServerDialog: _newServerDialog,
         bulkAction:
             (
               List<String> instances,
@@ -959,13 +996,16 @@ class InteractiveWizard {
               MonitorSnapshot snapshot,
             ) => _monitorSelectionAction(instances, action, snapshot),
         readLogTail: readLogTail,
-        refreshImmediately: false,
       );
       while (true) {
         final MonitorResult result = await screen.run();
         switch (result) {
           case MonitorUpdateRequested():
-            if (await _monitorFlowChanged(_updateApplication)) return false;
+            if (await screen.withPromptLayer(
+              () => _monitorFlowChanged(_updateApplication),
+            )) {
+              return false;
+            }
           case MonitorQuit():
             return false;
           case MonitorSwitchView():
@@ -980,6 +1020,59 @@ class InteractiveWizard {
       for (final PassthroughService source in sources.values) {
         source.disposeRcon();
       }
+    }
+  }
+
+  String _projectSummary(ProjectBuildService projects, LocalMonitorFeed feed) {
+    _attentionTarget = null;
+    try {
+      final catalog = projects.catalog();
+      final status = projects.status();
+      final runs = projectMaps(status['runs']);
+      final allocation = status['allocation'];
+      final mode = projects.limits().mode;
+      if (allocation != null) {
+        final health = feed.buildHealth;
+        if (health != null) {
+          projects.store.publishServerTps(health.time, health.tps);
+        }
+      }
+      final rows = projectDashboardRows(
+        catalog,
+        runs.firstOrNull,
+        earlier: runs.skip(1),
+      );
+      final failures = rows
+          .where(
+            (row) => const {
+              'failed',
+              'blocked',
+              'interrupted',
+              'undelivered',
+            }.contains(row.displayStatus),
+          )
+          .toList();
+      _attentionTarget = failures.firstOrNull?.key;
+      final running = rows
+          .where((row) => row.status == 'running' || row.status == 'preparing')
+          .length;
+      final queued = rows.where((row) => row.status == 'queued').length;
+      return [
+        if (failures.isNotEmpty)
+          '! ${failures.length} ${failures.length == 1 ? 'issue' : 'issues'}',
+        if (mode == ProjectMode.hold)
+          'Builds held · z resume'
+        else if ((running > 0 || queued > 0) &&
+            allocation is Map<String, Object?> &&
+            allocation['reason'] != null)
+          projectText(allocation['reason'])
+        else if (mode == ProjectMode.quiet)
+          'Quiet builds',
+        if (running > 0) '$running building',
+        if (queued > 0) '$queued queued',
+      ].join(' · ');
+    } on Exception {
+      return 'Project status unavailable';
     }
   }
 
@@ -1044,8 +1137,16 @@ class InteractiveWizard {
     }
 
     final MonitorScreen screen = MonitorScreen(
+      layout: _monitorLayout,
       update: _updater,
       sampler: sampler,
+      operations: _remoteOperations.putIfAbsent(
+        profile?.id,
+        MonitorOperations.new,
+      ),
+      otherOperationsBusy: _operationsBusy,
+      runCommand: (id, command, {required shortcut}) =>
+          _remoteCommand(profile, id, command, shortcut: shortcut),
       theme: MonitorTheme.detect(),
       loadSnapshot: loadSnapshot,
       suspend: _suspendedFlow,
@@ -1079,7 +1180,11 @@ class InteractiveWizard {
       final MonitorResult result = await screen.run();
       switch (result) {
         case MonitorUpdateRequested():
-          if (await _monitorFlowChanged(_updateApplication)) return false;
+          if (await screen.withPromptLayer(
+            () => _monitorFlowChanged(_updateApplication),
+          )) {
+            return false;
+          }
         case MonitorQuit():
           return false;
         case MonitorSwitchView():
@@ -1091,7 +1196,9 @@ class InteractiveWizard {
           }
           // A flow can save a key or switch panels and then be escaped out
           // of, so the change flag is checked even when it reports nothing.
-          if (await _monitorFlowChanged(_openRemoteConnection) ||
+          if (await screen.withPromptLayer(
+                () => _monitorFlowChanged(_openRemoteConnection),
+              ) ||
               _remoteConnectionChanged) {
             return true;
           }
@@ -1125,6 +1232,12 @@ class InteractiveWizard {
 
   Future<bool> _updateApplication() async {
     final MonitorUpdate updater = _updater;
+    if (updater.automaticReady) {
+      final code = await updater.finishAutomatic();
+      if (code == null) return false;
+      exitCode = code;
+      return true;
+    }
     if (updater.state == MonitorUpdateState.development) {
       Ui.report('Development build: update with ./start.sh');
       return false;
@@ -1159,7 +1272,7 @@ class InteractiveWizard {
       '--consumer',
       _activeConsumer().shortName,
       'wizard',
-    ]);
+    ], reviewed: release);
     if (code == null) {
       updater.state = MonitorUpdateState.current;
       updater.release = null;
@@ -1205,17 +1318,7 @@ class InteractiveWizard {
     }
   }
 
-  /// The monitor's suspension callback. The screen brackets the call with
-  /// its own terminal transitions, so all this adds is a clean canvas and an
-  /// absolute guarantee that nothing escapes: an exception thrown here
-  /// propagates out of [MonitorScreen.run] and would end the session.
-  ///
-  /// That guarantee is load-bearing now, not belt and braces. What runs
-  /// through here is no longer only the non-prompting quick actions: every
-  /// card button and action-bar chip lands here too, and those flows do
-  /// prompt — for a port, a PIN, a confirmation. A lost stdin mid-prompt is
-  /// therefore reachable, and it is reported and swallowed rather than
-  /// rethrown, because there is still a dashboard to return to.
+  /// An input loss inside a prompt returns to the dashboard.
   Future<void> _suspendedFlow(Future<void> Function() flow) async {
     Ui.clearScreen();
     try {
@@ -1246,11 +1349,9 @@ class InteractiveWizard {
     }
     switch (action) {
       case MonitorAction.restart:
-        await _quickRestart(instance);
       case MonitorAction.stop:
-        await _quickStop(instance);
       case MonitorAction.kill:
-        await _quickKill(instance);
+        throw StateError('Power commands run on the dashboard');
       case MonitorAction.console:
         await _quickConsole(instance);
       case MonitorAction.consolesGrid:
@@ -1261,6 +1362,8 @@ class InteractiveWizard {
       case MonitorAction.open:
       case MonitorAction.detail:
       case MonitorAction.newInstance:
+      case MonitorAction.projects:
+      case MonitorAction.attention:
       case MonitorAction.buildMenu:
       case MonitorAction.workspaceCard:
       case MonitorAction.update:
@@ -1280,15 +1383,7 @@ class InteractiveWizard {
     }
   }
 
-  /// Every per-instance action a card button or an action-bar chip can
-  /// dispatch, on the same commands the flat menus ran. The screen has
-  /// already suspended itself and cleared the screen, so a flow here is free
-  /// to prompt.
-  ///
-  /// The isolation pair carries its own answer: the card only ever offers
-  /// ISOLATE for a shared instance and SHARE for an isolated one, both read
-  /// from the same capture the frame was drawn from, so which button was
-  /// pressed *is* the current state.
+  /// Per-instance actions that need a prompt, console or editor.
   Future<void> _monitorInstanceAction(
     String name,
     InstanceModalAction action,
@@ -1307,15 +1402,12 @@ class InteractiveWizard {
     }
     switch (action) {
       case InstanceModalAction.start:
-        Ui.doing('Starting $name in background');
-        await _settle(
-          await _shellRun(<String>['runtime', 'start', name, '--no-console']),
-          'Started $name',
-        );
       case InstanceModalAction.stop:
-        await _quickStop(name);
       case InstanceModalAction.restart:
-        await _quickRestart(name);
+      case InstanceModalAction.makeActive:
+      case InstanceModalAction.motd:
+      case InstanceModalAction.folder:
+        throw StateError('This command runs on the dashboard');
       case InstanceModalAction.console:
         await _quickConsole(name);
       case InstanceModalAction.pushToRemote:
@@ -1335,16 +1427,6 @@ class InteractiveWizard {
         Ui.report('That action is Remote-only');
       case InstanceModalAction.setPort:
         await _setInstancePort(name);
-      case InstanceModalAction.makeActive:
-        await _settle(
-          await _shellRun(<String>['instance', 'activate', name]),
-          'Made $name the active instance',
-        );
-      case InstanceModalAction.motd:
-        await _settle(
-          await _shellRun(<String>['instance', 'motd-style', name]),
-          'Updated styled MOTD for $name',
-        );
       case InstanceModalAction.lock:
         await _lockInstance(name);
       case InstanceModalAction.unlock:
@@ -1355,11 +1437,6 @@ class InteractiveWizard {
         await _toggleIsolated(name, currentlyIsolated: true);
       case InstanceModalAction.copyDropins:
         await _copyDropinsIntoIsolated(name);
-      case InstanceModalAction.folder:
-        await _settle(
-          await _shellRun(<String>['instance', 'open', name]),
-          'Opened the folder for $name',
-        );
       case InstanceModalAction.update:
         await _updateInstance(name);
       case InstanceModalAction.factoryReset:
@@ -1385,15 +1462,7 @@ class InteractiveWizard {
     }
   }
 
-  /// Every workspace action the card, the workspace bar, and the `n`/`b`
-  /// keys can dispatch. Same suspension contract as
-  /// [_monitorInstanceAction].
-  ///
-  /// The card offers START ALL and STOP ALL unconditionally — it is a fixed
-  /// grid, not the old menu that hid entries it had no work for — so this is
-  /// where "nothing to do" is answered. Reporting it is the point: a
-  /// suspension that runs no command and returns silently reads as a flash
-  /// of the screen and nothing else.
+  /// Interactive workspace actions run in the selected server's consumer.
   Future<void> _monitorWorkspaceAction(
     WorkspaceModalAction action,
     String? selectedIdentifier,
@@ -1417,6 +1486,12 @@ class InteractiveWizard {
     switch (action) {
       case WorkspaceModalAction.projects:
         await _projectsDashboard();
+      case WorkspaceModalAction.catalog:
+        await _addToCatalog();
+      case WorkspaceModalAction.reviewUpdates:
+        await _reviewUpdates(selectedIdentifier);
+      case WorkspaceModalAction.attention:
+        await _projectsDashboard(initialTarget: _attentionTarget);
       case WorkspaceModalAction.diagnostics:
         await _shellRun(<String>['doctor']);
         await Ui.pause();
@@ -1429,13 +1504,14 @@ class InteractiveWizard {
       case WorkspaceModalAction.createMany:
         await _createMany();
       case WorkspaceModalAction.startAll:
-        await _runRuntimeBatch(InstanceBulkAction.start);
+        await _startAllAndAttach();
       case WorkspaceModalAction.stopAll:
-        await _runRuntimeBatch(InstanceBulkAction.stop);
+        throw StateError('Stop all runs on the dashboard');
       case WorkspaceModalAction.wipe:
         await _wipeEverything();
       case WorkspaceModalAction.newInstance:
-        await _createInstance();
+        // Local creation is handled by the dashboard dialog.
+        return;
       case WorkspaceModalAction.connect:
         Ui.report('Remote connection settings are not in Local view');
       case WorkspaceModalAction.files:
@@ -1453,30 +1529,11 @@ class InteractiveWizard {
       case MonitorAction.restart:
       case MonitorAction.stop:
       case MonitorAction.kill:
+        throw StateError('Power commands run on the dashboard');
       case MonitorAction.console:
-        final PterodactylProfile profile = _requireRemoteProfile();
-        final PterodactylResourceUsage resources = await Ui.spin(
-          'Checking remote server',
-          () => pterodactyl.resources(profile.id, identifier),
-        );
-        final RemoteQuickActionEffect effect = remoteQuickActionEffect(
-          action: action,
-          currentState: resources.currentState,
-        );
-        switch (effect) {
-          case RemoteQuickActionEffect.none:
-            break;
-          case RemoteQuickActionEffect.start:
-            await _remotePower(identifier, PterodactylPowerSignal.start);
-          case RemoteQuickActionEffect.stop:
-            await _remotePower(identifier, PterodactylPowerSignal.stop);
-          case RemoteQuickActionEffect.restart:
-            await _remotePower(identifier, PterodactylPowerSignal.restart);
-          case RemoteQuickActionEffect.kill:
-            await _remotePower(identifier, PterodactylPowerSignal.kill);
-          case RemoteQuickActionEffect.console:
-            await _remoteConsole(identifier);
-        }
+        final profile = _requireRemoteProfile();
+        await pterodactyl.resources(profile.id, identifier);
+        await _remoteConsole(identifier);
       case MonitorAction.consolesGrid:
         Ui.report('Remote servers have no multi-console grid');
       case MonitorAction.delete:
@@ -1485,6 +1542,8 @@ class InteractiveWizard {
       case MonitorAction.open:
       case MonitorAction.detail:
       case MonitorAction.newInstance:
+      case MonitorAction.projects:
+      case MonitorAction.attention:
       case MonitorAction.buildMenu:
       case MonitorAction.workspaceCard:
       case MonitorAction.toggleSelection:
@@ -1510,11 +1569,9 @@ class InteractiveWizard {
   ) async {
     switch (action) {
       case InstanceModalAction.start:
-        await _remotePower(identifier, PterodactylPowerSignal.start);
       case InstanceModalAction.stop:
-        await _remotePower(identifier, PterodactylPowerSignal.stop);
       case InstanceModalAction.restart:
-        await _remotePower(identifier, PterodactylPowerSignal.restart);
+        throw StateError('Power commands run on the dashboard');
       case InstanceModalAction.console:
         await _remoteConsole(identifier);
       case InstanceModalAction.pullToLocal:
@@ -1577,6 +1634,9 @@ class InteractiveWizard {
         await _remoteCreateMany();
       case WorkspaceModalAction.projects:
         await _projectsDashboard();
+      case WorkspaceModalAction.catalog:
+      case WorkspaceModalAction.reviewUpdates:
+      case WorkspaceModalAction.attention:
       case WorkspaceModalAction.buildTuning:
       case WorkspaceModalAction.diagnostics:
       case WorkspaceModalAction.networks:
@@ -1586,22 +1646,43 @@ class InteractiveWizard {
     }
   }
 
-  Future<void> _remotePower(
+  Future<String> _remoteCommand(
+    PterodactylProfile? profile,
     String identifier,
-    PterodactylPowerSignal signal,
-  ) async {
-    final PterodactylProfile profile = _requireRemoteProfile();
-    final bool stopping = signal == PterodactylPowerSignal.stop;
-    await Ui.spin(
-      stopping
-          ? 'Stopping $identifier (waits up to '
-                '${pterodactyl.stopTimeout.inSeconds}s, never kills)'
-          : '${signal.name} remote server',
-      () => pterodactyl.power(profile.id, identifier, signal),
-    );
-    Ui.report(
-      stopping ? 'Stopped $identifier' : 'Sent ${signal.name} to $identifier',
-    );
+    MonitorCommand command, {
+    required bool shortcut,
+  }) async {
+    if (profile == null) throw StateError('Remote panel unavailable');
+    final signal = switch (command) {
+      MonitorCommand.start => PterodactylPowerSignal.start,
+      MonitorCommand.stop => PterodactylPowerSignal.stop,
+      MonitorCommand.restart => PterodactylPowerSignal.restart,
+      MonitorCommand.kill => PterodactylPowerSignal.kill,
+      _ => throw StateError('Local command on remote server'),
+    };
+    var requested = signal;
+    if (shortcut) {
+      final resources = await pterodactyl.resources(profile.id, identifier);
+      final effect = remoteQuickActionEffect(
+        action: switch (command) {
+          MonitorCommand.restart => MonitorAction.restart,
+          MonitorCommand.stop => MonitorAction.stop,
+          MonitorCommand.kill => MonitorAction.kill,
+          _ => throw StateError('Invalid power shortcut'),
+        },
+        currentState: resources.currentState,
+      );
+      if (effect == RemoteQuickActionEffect.none) {
+        return '$identifier already stopped';
+      }
+      if (effect == RemoteQuickActionEffect.start) {
+        requested = PterodactylPowerSignal.start;
+      }
+    }
+    await pterodactyl.power(profile.id, identifier, requested);
+    return requested == PterodactylPowerSignal.stop
+        ? 'Stopped $identifier'
+        : 'Sent ${requested.name} to $identifier';
   }
 
   Future<void> _remoteUploadJar(String identifier) async {
@@ -3234,29 +3315,46 @@ class InteractiveWizard {
       Ui.report('No remote servers can ${signal.name} right now');
       return;
     }
-    final PterodactylBulkResult result = await Ui.spin(
-      '${signal.name}: ${eligible.length} remote servers in parallel',
-      () => pterodactyl.bulkPower(
-        profileId: profile.id,
-        serverIdentifiers: eligible,
-        signal: signal,
-      ),
+    _scheduleRemotePower(profile, eligible, signal);
+  }
+
+  void _scheduleRemotePower(
+    PterodactylProfile profile,
+    List<String> ids,
+    PterodactylPowerSignal signal, {
+    int skipped = 0,
+  }) {
+    final label = switch (signal) {
+      PterodactylPowerSignal.start => MonitorCommand.start.label,
+      PterodactylPowerSignal.stop => MonitorCommand.stop.label,
+      PterodactylPowerSignal.restart => MonitorCommand.restart.label,
+      PterodactylPowerSignal.kill => MonitorCommand.kill.label,
+    };
+    final operations = _remoteOperations.putIfAbsent(
+      profile.id,
+      MonitorOperations.new,
     );
-    final String summary =
-        '${signal.name} sent to ${result.succeededCount}/${eligible.length} eligible servers';
-    if (result.isSuccess) {
-      Ui.report(summary);
-      return;
-    }
-    for (final PterodactylBulkItemResult item in result.items) {
-      if (!item.succeeded) {
-        Ui.warn(
-          '${_safeRemoteText(item.name)}: ${_safeRemoteText(item.error ?? 'unknown failure')}',
-        );
+    final started = operations.start({for (final id in ids) id: label}, () async {
+      final result = await pterodactyl.bulkPower(
+        profileId: profile.id,
+        serverIdentifiers: ids,
+        signal: signal,
+      );
+      final summary =
+          '${signal.name} · ${result.succeededCount}/${ids.length} succeeded'
+          '${skipped == 0 ? '' : ' · $skipped skipped'}';
+      if (!result.isSuccess) {
+        final errors = result.items
+            .where((item) => !item.succeeded)
+            .map(
+              (item) =>
+                  '${_safeRemoteText(item.name)}: ${_safeRemoteText(item.error ?? 'unknown failure')}',
+            );
+        throw StateError('$summary · ${errors.join(' · ')}');
       }
-    }
-    Ui.success(summary);
-    await Ui.pause();
+      return summary;
+    });
+    if (!started) Ui.report('A selected server is already busy');
   }
 
   Future<void> _remoteBulkActions(String? selectedIdentifier) async {
@@ -3359,6 +3457,22 @@ class InteractiveWizard {
     final List<String> identifiers = targets
         .map((PterodactylFleetSample sample) => sample.server.identifier)
         .toList(growable: false);
+    final signal = switch (action) {
+      RemoteBulkAction.start => PterodactylPowerSignal.start,
+      RemoteBulkAction.stop => PterodactylPowerSignal.stop,
+      RemoteBulkAction.restart => PterodactylPowerSignal.restart,
+      RemoteBulkAction.kill => PterodactylPowerSignal.kill,
+      _ => null,
+    };
+    if (signal != null) {
+      _scheduleRemotePower(
+        profile,
+        identifiers,
+        signal,
+        skipped: skippedChecked.length,
+      );
+      return true;
+    }
     for (final PterodactylFleetSample sample in targets) {
       Ui.keyValue(
         'pending',
@@ -3369,26 +3483,6 @@ class InteractiveWizard {
     final PterodactylBulkResult result = await Ui.spin(
       '${action.name}: ${targets.length} remote servers',
       () => switch (action) {
-        RemoteBulkAction.start => pterodactyl.bulkPower(
-          profileId: profile.id,
-          serverIdentifiers: identifiers,
-          signal: PterodactylPowerSignal.start,
-        ),
-        RemoteBulkAction.stop => pterodactyl.bulkPower(
-          profileId: profile.id,
-          serverIdentifiers: identifiers,
-          signal: PterodactylPowerSignal.stop,
-        ),
-        RemoteBulkAction.restart => pterodactyl.bulkPower(
-          profileId: profile.id,
-          serverIdentifiers: identifiers,
-          signal: PterodactylPowerSignal.restart,
-        ),
-        RemoteBulkAction.kill => pterodactyl.bulkPower(
-          profileId: profile.id,
-          serverIdentifiers: identifiers,
-          signal: PterodactylPowerSignal.kill,
-        ),
         RemoteBulkAction.reinstall => pterodactyl.bulkReinstall(
           profileId: profile.id,
           serverIdentifiers: identifiers,
@@ -3397,8 +3491,7 @@ class InteractiveWizard {
           profileId: profile.id,
           serverIdentifiers: identifiers,
         ),
-        RemoteBulkAction.createMany || RemoteBulkAction.done =>
-          throw StateError('Invalid existing-server bulk action: $action'),
+        _ => throw StateError('Invalid existing-server bulk action: $action'),
       },
     );
     Ui.blank();
@@ -4299,171 +4392,24 @@ class InteractiveWizard {
     }
   }
 
-  /// URL, key, verify. Values survive a failure so only the wrong part is
-  /// retyped; the CA field appears only after a certificate failure.
   Future<bool> _addPterodactylConnection() async {
-    String typedUrl = '';
-    PterodactylPanelAddress? address;
-    String? certificate;
-    // False once the operator drops the CA saved with an existing profile.
-    bool keepSavedCertificate = true;
-    _RemoteConnectKeys? keys;
-    while (true) {
-      if (address == null) {
-        (typedUrl, address) = await _promptPanelAddress(typedUrl);
-      }
-      final PterodactylProfile profile = PterodactylProfile.forConnect(
-        existing: pterodactyl.listProfiles(),
-        origin: address.origin,
-        trustedCertificatePath: certificate,
-        keepTrustedCertificate: keepSavedCertificate,
-      );
-      if (keys == null) {
-        Ui.info(remoteClientKeyGuidance(profile.origin));
-        keys = await _promptConnectKeys();
-      }
-      final _RemoteConnectKeys entered = keys;
-      try {
-        final PterodactylVerification verification = await Ui.spin(
-          'Connecting to ${profile.panelUri.host}',
-          () => pterodactyl.connectProfile(
-            profile,
-            clientCredential: entered.client,
-            applicationCredential: entered.application,
-          ),
-        );
-        _remoteProfileId = profile.id;
-        _remoteInitialServer = address.serverIdentifier;
-        _remoteConnectionChanged = true;
-        Ui.report(remoteConnectedReport(verification));
-        return true;
-      } on PromptBackNavigation {
-        rethrow;
-      } on PromptInputUnavailable {
-        rethrow;
-      } catch (error) {
-        Ui.error('$error');
-        final List<RemoteConnectRetry> options = remoteConnectRetryOptions(
-          error,
-        );
-        final int choice = await Ui.choose('Connection failed', <String>[
-          for (final RemoteConnectRetry option in options)
-            switch (option) {
-              RemoteConnectRetry.editUrl => 'Edit URL',
-              RemoteConnectRetry.reenterKey => 'Re-enter key',
-              RemoteConnectRetry.trustCertificate =>
-                'Trust a CA certificate (PEM file)',
-              RemoteConnectRetry.clearCertificate =>
-                'Connect without a CA certificate',
-              RemoteConnectRetry.cancel => 'Cancel',
-            },
-        ]);
-        switch (options[choice]) {
-          case RemoteConnectRetry.editUrl:
-            address = null;
-          case RemoteConnectRetry.reenterKey:
-            keys = null;
-          case RemoteConnectRetry.trustCertificate:
-            certificate = await _promptCertificatePath(
-              profile.trustedCertificatePath,
-            );
-            keepSavedCertificate = certificate != null;
-          case RemoteConnectRetry.clearCertificate:
-            certificate = null;
-            keepSavedCertificate = false;
-          case RemoteConnectRetry.cancel:
-            return false;
-        }
-      }
-    }
-  }
-
-  Future<(String, PterodactylPanelAddress)> _promptPanelAddress(
-    String previous,
-  ) async {
-    String typed = previous;
-    while (true) {
-      typed = await Ui.input(
-        'Panel URL',
-        defaultValue: typed.isEmpty ? null : typed,
-      );
-      try {
-        return (typed, PterodactylPanelAddress.parse(typed));
-      } on FormatException catch (error) {
-        Ui.warn(error.message);
-      }
-    }
-  }
-
-  /// The PEM CA file to trust, or null to connect without one.
-  Future<String?> _promptCertificatePath(String? previous) async {
-    Ui.note(
-      'Point to the PEM file of the CA that signs the panel certificate, or '
-      'leave it empty to connect without one.',
-    );
-    final String home = Platform.environment['HOME'] ?? '';
-    // A broken saved path is not offered again, so Enter clears it.
-    final String? suggestion =
-        previous != null && pterodactylCertificateFileProblem(previous) == null
-        ? previous
-        : null;
-    while (true) {
-      final String raw = await Ui.input(
-        'CA certificate (PEM)',
-        defaultValue: suggestion,
-      );
-      if (raw.isEmpty) return null;
-      final List<String> paths = remoteUploadPaths(raw);
-      if (paths.length != 1) {
-        Ui.warn('Enter the path of one .pem file.');
-        continue;
-      }
-      final String path = File(_expandHome(paths.single, home)).absolute.path;
-      final String? problem = pterodactylCertificateFileProblem(path);
-      if (problem == null) return path;
-      Ui.warn(problem);
-    }
+    final result = await RemoteConnectionForm(
+      profiles: pterodactyl.listProfiles(),
+      test: pterodactyl.testConnection,
+      save: pterodactyl.connectProfile,
+    ).run();
+    if (result == null) return false;
+    _remoteProfileId = result.verification.profile.id;
+    _remoteInitialServer = result.server;
+    _remoteConnectionChanged = true;
+    Ui.report(remoteConnectedReport(result.verification));
+    return true;
   }
 
   static String _expandHome(String path, String home) =>
       path.startsWith('~/') && home.isNotEmpty
       ? '$home${path.substring(1)}'
       : path;
-
-  /// One key normally; an Application key alone cannot open servers, so a
-  /// Client key is asked for after it.
-  Future<_RemoteConnectKeys> _promptConnectKeys() async {
-    final PterodactylCredential first = await _promptCredential('API key');
-    PterodactylCredentialRole? role = inferPterodactylCredentialRole(
-      first.value,
-    );
-    if (role == null) {
-      final int choice = await Ui.choose('API key type', <String>[
-        'Client API key',
-        'Application API key',
-      ]);
-      role = choice == 0
-          ? PterodactylCredentialRole.client
-          : PterodactylCredentialRole.application;
-    }
-    if (role == PterodactylCredentialRole.client) {
-      return _RemoteConnectKeys(client: first);
-    }
-    Ui.warn(
-      'Application keys cannot open servers or consoles. Paste a Client API '
-      'key (ptlc_) as well.',
-    );
-    while (true) {
-      final PterodactylCredential client = await _promptCredential(
-        'Client API key',
-      );
-      if (inferPterodactylCredentialRole(client.value) !=
-          PterodactylCredentialRole.application) {
-        return _RemoteConnectKeys(client: client, application: first);
-      }
-      Ui.warn('That is another Application key; paste the ptlc_ Client key.');
-    }
-  }
 
   Future<PterodactylProfile> _pickRemoteProfile(
     List<PterodactylProfile> profiles,
@@ -4624,38 +4570,67 @@ class InteractiveWizard {
 
   // ─── Instance actions ────────────────────────────────────────────────
 
-  Future<void> _quickRestart(String name) async {
-    final _InstanceRow? row = await Ui.shielded(() => _loadInstanceRow(name));
-    final bool running = row != null && row.state != RuntimeState.stopped;
-    Ui.doing(running ? 'Restarting $name' : 'Starting $name');
-    final int code = running
-        ? await _shellRun(<String>['runtime', 'restart', name, '--no-console'])
-        : await _shellRun(<String>['runtime', 'start', name, '--no-console']);
-    await _settle(code, running ? 'Restarted $name' : 'Started $name');
+  /// Captured commands never write to the terminal or change the active
+  /// consumer, even when the user opens another workspace during a stop.
+  Future<String> _localCommand(
+    String id,
+    MonitorCommand command, {
+    required bool shortcut,
+  }) async {
+    final (profile, name) = localMonitorTarget(id) ?? (_activeConsumer(), id);
+    final source = _commandsForConsumer(profile);
+    try {
+      if (command == MonitorCommand.restart ||
+          command == MonitorCommand.stop ||
+          command == MonitorCommand.kill) {
+        final rows = await _loadInstanceRows(source: source);
+        final row = rows.where((row) => row.name == name).firstOrNull;
+        if (row == null) throw StateError('Cannot read the state of $name');
+        if (row.state == RuntimeState.stopped) {
+          if (command != MonitorCommand.restart) return '$name already stopped';
+          command = MonitorCommand.start;
+        }
+      }
+      final (args, message) = switch (command) {
+        MonitorCommand.start => (
+          ['runtime', 'start', name, '--no-console'],
+          'Started $name',
+        ),
+        MonitorCommand.restart => (
+          ['runtime', 'restart', name, '--no-console'],
+          'Restarted $name',
+        ),
+        MonitorCommand.stop => (['runtime', 'stop', name], 'Stopped $name'),
+        MonitorCommand.kill => (
+          ['runtime', 'stop', name, '--force'],
+          'Killed $name',
+        ),
+        MonitorCommand.makeActive => (
+          ['instance', 'activate', name],
+          'Made $name active',
+        ),
+        MonitorCommand.motd => (
+          ['instance', 'motd-style', name],
+          'Updated MOTD for $name',
+        ),
+        MonitorCommand.folder => (
+          ['instance', 'open', name],
+          'Opened folder for $name',
+        ),
+      };
+      final result = await source.capture(args);
+      if (!result.success) throw StateError('$name · ${_commandError(result)}');
+      return message;
+    } finally {
+      source.disposeRcon();
+    }
   }
 
-  Future<void> _quickStop(String name) async {
-    final _InstanceRow? row = await Ui.shielded(() => _loadInstanceRow(name));
-    if (row == null || row.state == RuntimeState.stopped) {
-      return;
-    }
-    Ui.doing('Stopping $name (force after 60 seconds)');
-    await _settle(
-      await _shellRun(<String>['runtime', 'stop', name]),
-      'Stopped $name',
-    );
-  }
-
-  Future<void> _quickKill(String name) async {
-    final _InstanceRow? row = await Ui.shielded(() => _loadInstanceRow(name));
-    if (row == null || row.state == RuntimeState.stopped) {
-      return;
-    }
-    Ui.doing('Killing $name');
-    await _settle(
-      await _shellRun(<String>['runtime', 'stop', name, '--force']),
-      'Killed $name',
-    );
+  String _commandError(CapturedResult result) {
+    final error = result.stderr.trim();
+    return error.isEmpty
+        ? 'Command exited with ${result.exitCode}'
+        : error.split('\n').last;
   }
 
   Future<void> _quickConsoles() async {
@@ -4686,7 +4661,7 @@ class InteractiveWizard {
     }
   }
 
-  Future<void> _runRuntimeBatch(InstanceBulkAction action) async {
+  Future<void> _startAllAndAttach() async {
     final ConsumerProfile profile = _activeConsumer();
     final PassthroughService scoped = _commandsForConsumer(profile);
     try {
@@ -4694,28 +4669,21 @@ class InteractiveWizard {
         () => _loadInstanceRows(source: scoped),
       );
       final List<String> targets = rows
-          .where(
-            (_InstanceRow row) => action == InstanceBulkAction.start
-                ? row.state == RuntimeState.stopped
-                : row.state != RuntimeState.stopped,
-          )
+          .where((_InstanceRow row) => row.state == RuntimeState.stopped)
           .map((_InstanceRow row) => row.name)
           .toList(growable: false);
-      final bool starting = action == InstanceBulkAction.start;
       if (targets.isEmpty) {
-        Ui.report(starting ? 'No stopped servers' : 'No running servers');
+        Ui.report('No stopped servers');
         return;
       }
-      Ui.doing('${action.name}: ${targets.length} servers in parallel');
+      Ui.doing('Starting ${targets.length} servers in parallel');
       final int code = await Ui.shielded(
-        () => scoped.run(<String>['instance', 'bulk', action.name, ...targets]),
+        () => scoped.run(<String>['instance', 'bulk', 'start', ...targets]),
       );
       await _settle(
         code,
-        '${starting ? 'Started' : 'Stopped'} ${targets.length} '
-        'server${targets.length == 1 ? '' : 's'}',
+        'Started ${targets.length} server${targets.length == 1 ? '' : 's'}',
       );
-      if (!starting) return;
 
       // The bulk engine settles every target before console attachment.
       // Read actual state because a successful launch can exit immediately.
@@ -4766,44 +4734,67 @@ class InteractiveWizard {
 
   // ─── Create flow ─────────────────────────────────────────────────────
 
-  Future<void> _createInstance() async {
-    final String type = await _pickServerPlatform();
-    final _BuildVersionChoice versionChoice = await _pickSupportedVersion(type);
-    final String version = versionChoice.version;
+  NewServerDialog _newServerDialog(void Function() redraw) => NewServerDialog(
+    redraw: redraw,
+    initialType: _lastPlatform,
+    platforms: [
+      for (final entry in localServerPlatforms.entries)
+        (
+          type: entry.key,
+          label: _serverTypeLabel(entry.key),
+          content: entry.key == 'mohist'
+              ? 'Mods + plugins'
+              : entry.value == ConsumerProfile.plugin
+              ? 'Plugins'
+              : 'Mods',
+        ),
+    ],
+    loadAges: _platformAges,
+    loadVersions: (type) => _loadCatalog(type, localServerPlatforms[type]!),
+    validName: _isValidInstanceName,
+    validVersion: _looksLikeMinecraftVersion,
+    create: (draft) {
+      final type = draft.catalog.type;
+      _lastPlatform = type;
+      return _withConsumer(
+        localServerPlatforms[type]!,
+        () => _createOnPlatform(draft),
+      );
+    },
+  );
 
-    final String name = await Ui.input(
-      'Instance name',
-      defaultValue: '$type-${version.trim()}',
-      validator: _isValidInstanceName,
-      validationMessage: 'Use letters, numbers, ., _, or - with no spaces.',
+  Future<Map<String, Duration?>> _platformAges() async {
+    final entries = await Future.wait(
+      ConsumerProfile.values.map((profile) async {
+        final source = _commandsForConsumer(profile);
+        try {
+          final builds = await _cachedBuilds('all', source: source);
+          return builds.where(
+            (build) => localServerPlatforms[build.type] == profile,
+          );
+        } finally {
+          source.disposeRcon();
+        }
+      }),
     );
+    final cache = entries.expand((builds) => builds).toList();
+    return {
+      for (final type in _serverTypes) type: _newestAgeForType(cache, type),
+    };
+  }
 
+  Future<void> _createOnPlatform(ServerDraft draft) async {
+    final type = draft.catalog.type;
+    final version = draft.version;
+    final name = draft.name;
     final bool refresh = _announceRefreshPlan(
       type: type,
       version: version,
-      cachedAge: versionChoice.cachedAge,
-      offline: versionChoice.offline,
+      cachedAge: newestCachedAge(draft.catalog.cache, version: version),
+      offline: draft.catalog.metadataUnavailable,
     );
-
     final bool isMohist = type == 'mohist';
-    final Set<int> mohistSources = isMohist
-        ? await Ui.checklist(
-            'Track drop-ins for $name',
-            const <String>[
-              'Mods from the Forge consumer',
-              'Plugins from the plugin consumer',
-            ],
-            initiallySelected: const <int>{0, 1},
-          )
-        : const <int>{};
-    // Non-hybrid servers retain the existing all-or-isolated subscription
-    // choice. Mohist derives isolation from its two explicit source choices.
-    final bool subscribe = isMohist
-        ? mohistSources.isNotEmpty
-        : await Ui.confirm(
-            'Subscribe $name to plugin/mod dropins and shared ops?',
-          );
-    final bool isolated = !subscribe;
+    final bool isolated = !draft.shared && !draft.plugins;
     final List<String> artifacts = isolated && !isMohist
         ? await _selectDropinArtifacts(
             'Copy artifacts into this isolated server',
@@ -4821,8 +4812,8 @@ class InteractiveWizard {
       version.trim(),
       if (refresh) '--auto-build',
       if (isolated) '--isolated',
-      if (isMohist && mohistSources.contains(0)) '--mod-dropins',
-      if (isMohist && mohistSources.contains(1)) '--plugin-dropins',
+      if (isMohist && draft.shared) '--mod-dropins',
+      if (isMohist && draft.plugins) '--plugin-dropins',
       for (final String artifact in artifacts) ...<String>[
         '--artifact',
         artifact,
@@ -5312,7 +5303,8 @@ class InteractiveWizard {
 
   // ─── Build & tuning ──────────────────────────────────────────────────
 
-  Future<void> _projectsDashboard() => ProjectDashboard(
+  Future<void> _projectsDashboard({String? initialTarget}) => ProjectDashboard(
+    initialTarget: initialTarget,
     service: ProjectBuildService(rootDirectory: passthrough.context.rootDir),
   ).run();
 
@@ -5588,38 +5580,37 @@ class InteractiveWizard {
     return type;
   }
 
-  Future<_BuildVersionChoice> _pickSupportedVersion(String type) async {
-    final String label = _serverTypeLabel(type);
-    late final List<String> supported;
-    late final String? latest;
-    late final List<BuildCacheEntry> cache;
-    final PassthroughService scoped = _commandsForConsumer(_activeConsumer());
+  Future<BuildVersionCatalog> _loadCatalog(
+    String type,
+    ConsumerProfile profile,
+  ) async {
+    final scoped = _commandsForConsumer(profile);
     try {
-      await Ui.spin(
-        'Fetching $label versions',
-        () => Future.wait<void>(<Future<void>>[
-          () async {
-            supported = await _resolveSupportedVersions(type, source: scoped);
-          }(),
-          () async {
-            latest = await _resolveLatestVersion(type, source: scoped);
-          }(),
-          () async {
-            cache = await _cachedBuilds(type, source: scoped);
-          }(),
-        ]),
+      final (supported, latest, cache) = await (
+        _resolveSupportedVersions(type, source: scoped),
+        _resolveLatestVersion(type, source: scoped),
+        _cachedBuilds(type, source: scoped),
+      ).wait;
+      return BuildVersionCatalog(
+        type: type,
+        supported: supported,
+        latest: latest,
+        cache: cache,
       );
     } finally {
       scoped.disposeRcon();
     }
+  }
 
-    final BuildVersionCatalog catalog = BuildVersionCatalog(
-      type: type,
-      supported: supported,
-      latest: latest,
-      cache: cache,
+  Future<_BuildVersionChoice> _pickSupportedVersion(String type) async {
+    final String label = _serverTypeLabel(type);
+    final catalog = await Ui.spin(
+      'Fetching $label versions',
+      () => _loadCatalog(type, _activeConsumer()),
     );
-
+    final supported = catalog.supported;
+    final latest = catalog.latest;
+    final cache = catalog.cache;
     Future<_BuildVersionChoice> manualEntry() async {
       final String manual = await Ui.input(
         '$label Minecraft version',
@@ -5640,28 +5631,30 @@ class InteractiveWizard {
 
     String? versionDetail(String version) {
       final List<String> parts = <String>[
-        if (version == latest) Ansi.style('latest', Ansi.cyan),
+        if (version == latest) Ui.theme.paint('latest', Ui.theme.accent),
       ];
       final Duration? age = newestCachedAge(cache, version: version);
       if (age != null) {
         parts.add(
-          Ansi.style(
+          Ui.theme.paint(
             'cached ${formatBuildAge(age)}',
-            age <= BuildCachePolicy.ttl ? Ansi.green : Ansi.yellow,
+            age <= BuildCachePolicy.ttl ? Ui.theme.ok : Ui.theme.warn,
           ),
         );
       }
-      return parts.isEmpty ? null : parts.join(Ansi.style(' · ', Ansi.gray));
+      return parts.isEmpty
+          ? null
+          : parts.join(Ui.theme.paint(' · ', Ui.theme.muted));
     }
 
     final Duration? newestAny = newestCachedAge(cache);
-    final String footer = Ansi.style(
+    final String footer = Ui.theme.paint(
       catalog.metadataUnavailable
           ? 'Upstream metadata unavailable · cached versions remain usable · retry or enter a version'
           : newestAny == null
           ? '$label builds: none cached · create fetches fresh from upstream'
           : '$label builds updated ${formatBuildAge(newestAny)} · auto-refresh after ${BuildCachePolicy.ttl.inHours}h',
-      Ansi.gray,
+      Ui.theme.muted,
     );
 
     final List<MenuEntry<String>> entries = <MenuEntry<String>>[
@@ -5761,11 +5754,11 @@ class InteractiveWizard {
 
   String _freshnessDetail(Duration? age) {
     if (age == null) {
-      return Ansi.style('no cached build', Ansi.gray);
+      return Ui.theme.paint('no cached build', Ui.theme.muted);
     }
-    return Ansi.style(
+    return Ui.theme.paint(
       'updated ${formatBuildAge(age)}',
-      age <= BuildCachePolicy.ttl ? Ansi.green : Ansi.yellow,
+      age <= BuildCachePolicy.ttl ? Ui.theme.ok : Ui.theme.warn,
     );
   }
 
@@ -5776,16 +5769,16 @@ class InteractiveWizard {
       final Duration? age = _newestAgeForType(cache, type);
       final String token = formatBuildAgeShort(age);
       final String colored = age == null
-          ? Ansi.style(token, Ansi.gray)
-          : Ansi.style(
+          ? Ui.theme.paint(token, Ui.theme.muted)
+          : Ui.theme.paint(
               token,
-              age <= BuildCachePolicy.ttl ? Ansi.green : Ansi.yellow,
+              age <= BuildCachePolicy.ttl ? Ui.theme.ok : Ui.theme.warn,
             );
-      parts.add('${Ansi.style(type, Ansi.gray)} $colored');
+      parts.add('${Ui.theme.paint(type, Ui.theme.muted)} $colored');
     }
-    return '${Ansi.style('builds', '${Ansi.gray}${Ansi.bold}')}  '
-        '${parts.join(Ansi.style(' · ', Ansi.gray))}'
-        '${Ansi.style('  ·  auto-refresh after ${BuildCachePolicy.ttl.inHours}h', Ansi.gray)}';
+    return '${Ui.theme.paint('builds', '${Ui.theme.muted}${Ui.theme.bold}')}  '
+        '${parts.join(Ui.theme.paint(' · ', Ui.theme.muted))}'
+        '${Ui.theme.paint('  ·  auto-refresh after ${BuildCachePolicy.ttl.inHours}h', Ui.theme.muted)}';
   }
 
   // ─── Backend helpers ─────────────────────────────────────────────────
@@ -6014,19 +6007,10 @@ class InteractiveWizard {
   }
 
   List<String> _serverTypesForActiveConsumer() {
-    return switch (_activeConsumer()) {
-      ConsumerProfile.plugin => const <String>[
-        'paper',
-        'purpur',
-        'folia',
-        'canvas',
-        'leaf',
-        'spigot',
-      ],
-      ConsumerProfile.forge => const <String>['forge', 'mohist'],
-      ConsumerProfile.fabric => const <String>['fabric'],
-      ConsumerProfile.neoforge => const <String>['neoforge'],
-    };
+    final consumer = _activeConsumer();
+    return _serverTypes
+        .where((type) => localServerPlatforms[type] == consumer)
+        .toList();
   }
 
   String _serverTypeLabel(String type) {

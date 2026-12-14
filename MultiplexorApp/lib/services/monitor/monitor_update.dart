@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../self_update_release.dart';
 import '../self_update_service.dart';
 
@@ -23,6 +25,42 @@ class MonitorUpdate {
   MonitorUpdateState state;
   SelfUpdateRelease? release;
   String? error;
+
+  Completer<bool>? _installGate;
+  Future<int?>? _automatic;
+  bool _closed = false;
+
+  bool get automaticReady => _installGate != null;
+
+  /// Run the network check in the background. The UI releases its terminal
+  /// before allowing an install to write progress and restart the app.
+  void startAutomatic(List<String> arguments) {
+    _automatic ??= service.automatic(
+      arguments,
+      readyToInstall: () {
+        if (_closed) return Future.value(false);
+        _installGate = Completer<bool>();
+        return _installGate!.future;
+      },
+      onError: (message) {
+        error = message;
+        state = MonitorUpdateState.failed;
+      },
+    );
+  }
+
+  Future<int?> finishAutomatic() async {
+    _installGate?.complete(true);
+    _installGate = null;
+    return await _automatic;
+  }
+
+  void close() {
+    _closed = true;
+    _installGate?.complete(false);
+    _installGate = null;
+    service.client.close();
+  }
 
   String get label => switch (state) {
     MonitorUpdateState.unchecked => 'u CHECK FOR UPDATE',

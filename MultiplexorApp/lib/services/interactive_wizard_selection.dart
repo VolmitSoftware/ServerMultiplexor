@@ -71,7 +71,7 @@ extension _SelectionWizard on InteractiveWizard {
               'Delete selected',
               value: InstanceBulkAction.delete,
               shortcut: 'd',
-              labelColor: Ansi.red,
+              labelColor: Ui.theme.danger,
             ),
           ],
         );
@@ -93,6 +93,40 @@ extension _SelectionWizard on InteractiveWizard {
       );
       return;
     }
+    if (action == InstanceBulkAction.delete) {
+      final message = await _localSelection(targets, action, snapshot);
+      if (message != null) Ui.report(message);
+      return;
+    }
+    final label = switch (action) {
+      InstanceBulkAction.start => MonitorCommand.start.label,
+      InstanceBulkAction.stop => MonitorCommand.stop.label,
+      InstanceBulkAction.restart => MonitorCommand.restart.label,
+      InstanceBulkAction.delete => throw StateError(
+        'Deletion requires confirmation',
+      ),
+    };
+    _localOperations.startBatch(
+      {
+        for (final id in targets)
+          id: monitorBulkEligible(snapshot, id, action) ? label : 'CHECKING',
+      },
+      (narrow) async => (await _localSelection(
+        targets,
+        action,
+        snapshot,
+        onEligible: (ids) => narrow({for (final id in ids) id: label}),
+      ))!,
+    );
+  }
+
+  Future<String?> _localSelection(
+    List<String> targets,
+    InstanceBulkAction action,
+    MonitorSnapshot snapshot, {
+    void Function(Iterable<String>)? onEligible,
+  }) async {
+    final identifiers = <(ConsumerProfile, String), String>{};
     final Map<ConsumerProfile, List<String>> grouped =
         <ConsumerProfile, List<String>>{};
     for (final String identifier in targets) {
@@ -102,6 +136,7 @@ extension _SelectionWizard on InteractiveWizard {
       final (ConsumerProfile, String)? target = localMonitorTarget(identifier);
       final ConsumerProfile profile =
           target?.$1 ?? snapshot.consumerFor(identifier);
+      identifiers[(profile, target?.$2 ?? identifier)] = identifier;
       grouped
           .putIfAbsent(profile, () => <String>[])
           .add(target?.$2 ?? identifier);
@@ -112,7 +147,15 @@ extension _SelectionWizard on InteractiveWizard {
             profile: _commandsForConsumer(profile),
         };
     try {
-      await _runLocalSelectionAction(grouped, action, sources);
+      return await _runLocalSelectionAction(
+        grouped,
+        action,
+        sources,
+        (eligible) => onEligible?.call([
+          for (final entry in eligible.entries)
+            for (final name in entry.value) identifiers[(entry.key, name)]!,
+        ]),
+      );
     } finally {
       for (final PassthroughService source in sources.values) {
         source.disposeRcon();
@@ -121,25 +164,26 @@ extension _SelectionWizard on InteractiveWizard {
   }
 
   /// One plan across every platform the selection spans: a single
-  /// confirmation for deletes, then each platform's bulk command. Success
-  /// returns straight to the dashboard; a failure keeps its output up.
-  Future<void> _runLocalSelectionAction(
+  /// confirmation for deletes, then each platform's bulk command.
+  Future<String?> _runLocalSelectionAction(
     Map<ConsumerProfile, List<String>> grouped,
     InstanceBulkAction action,
     Map<ConsumerProfile, PassthroughService> sources,
+    void Function(Map<ConsumerProfile, List<String>>) onEligible,
   ) async {
-    final Map<ConsumerProfile, Map<String, _InstanceRow>> rows = await Ui.spin(
-      'Checking selected servers',
-      () async => <ConsumerProfile, Map<String, _InstanceRow>>{
-        for (final ConsumerProfile profile in grouped.keys)
-          profile: <String, _InstanceRow>{
-            for (final _InstanceRow row in await _loadInstanceRows(
-              source: sources[profile],
-            ))
-              row.name: row,
-          },
-      },
-    );
+    Future<Map<ConsumerProfile, Map<String, _InstanceRow>>> readRows() async =>
+        <ConsumerProfile, Map<String, _InstanceRow>>{
+          for (final ConsumerProfile profile in grouped.keys)
+            profile: <String, _InstanceRow>{
+              for (final _InstanceRow row in await _loadInstanceRows(
+                source: sources[profile],
+              ))
+                row.name: row,
+            },
+        };
+    final rows = action == InstanceBulkAction.delete
+        ? await Ui.shielded(readRows)
+        : await readRows();
     final Map<ConsumerProfile, List<String>> eligible =
         <ConsumerProfile, List<String>>{};
     final List<String> skipped = <String>[];
@@ -163,13 +207,13 @@ extension _SelectionWizard on InteractiveWizard {
         }
       }
     }
+    onEligible(eligible);
     final int count = eligible.values.fold(
       0,
       (int total, List<String> names) => total + names.length,
     );
     if (count == 0) {
-      Ui.report(instanceBulkOutcome(action, 0, skipped: skipped.length));
-      return;
+      return instanceBulkOutcome(action, 0, skipped: skipped.length);
     }
     if (action == InstanceBulkAction.delete) {
       Ui.appHeader('DELETE SELECTED', <String>[
@@ -191,32 +235,34 @@ extension _SelectionWizard on InteractiveWizard {
         'Delete $count ${count == 1 ? 'server' : 'servers'} and their data?',
         destructive: true,
       )) {
-        return;
+        return null;
       }
-    } else {
-      Ui.doing('Bulk ${action.name}: $count servers');
     }
-    bool failed = false;
-    for (final ConsumerProfile profile in eligible.keys) {
-      final List<String> names = eligible[profile]!;
-      final int code = await Ui.shielded(
-        () => sources[profile]!.run(<String>[
-          'instance',
-          'bulk',
-          action.name,
-          ...names,
-          if (action == InstanceBulkAction.delete) ...<String>[
+    final failures = <String>[];
+    for (final profile in eligible.keys) {
+      final names = eligible[profile]!;
+      final args = ['instance', 'bulk', action.name, ...names];
+      if (action == InstanceBulkAction.delete) {
+        final code = await Ui.shielded(
+          () => sources[profile]!.run([
+            ...args,
             '--confirm',
             instanceBulkDeleteToken(names),
-          ],
-        ]),
-      );
-      failed = failed || code != 0;
+          ]),
+        );
+        if (code != 0) failures.add(profile.shortName);
+      } else {
+        final result = await sources[profile]!.capture(args);
+        if (!result.success) {
+          failures.add('${profile.shortName} · ${_commandError(result)}');
+        }
+      }
     }
-    if (failed) {
+    if (failures.isNotEmpty && action == InstanceBulkAction.delete) {
       await Ui.pause();
-      return;
+      return null;
     }
-    Ui.report(instanceBulkOutcome(action, count, skipped: skipped.length));
+    if (failures.isNotEmpty) throw StateError(failures.join(' · '));
+    return instanceBulkOutcome(action, count, skipped: skipped.length);
   }
 }

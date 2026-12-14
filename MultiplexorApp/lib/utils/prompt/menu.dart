@@ -4,6 +4,8 @@ import '../terminal/ansi.dart';
 import '../terminal/term_events.dart';
 import '../terminal/term_io.dart';
 import '../terminal/theme.dart';
+import '../terminal/panel.dart';
+import 'prompt_layer.dart';
 
 part 'menu_layout.dart';
 
@@ -118,8 +120,8 @@ Future<T> menuSelect<T>(
       ? initialIndex
       : selectable.first;
 
-  final String hintText =
-      '${hint ?? '↑↓ move · enter select · esc back · click'} · Shift+R repaint';
+  final dialog = PromptLayer.current?.dialog();
+  final hintText = hint ?? 'Enter  Select     Esc  Back';
   String? currentFooter = footer;
   // Two border rows carry the title and the hint; a footer, when the menu has
   // one, is a content row just above the bottom border.
@@ -128,6 +130,8 @@ Future<T> menuSelect<T>(
   /// The entries the last draw showed, and where the next one scrolls from.
   /// Null until the first draw, which centers the selection.
   MenuWindow shownWindow = MenuWindow.all(entries.length);
+  int itemHeight = 1;
+  int menuWidth = 0;
   int? windowStart;
 
   /// Rows the last draw wrote, which is what [clear] has to erase.
@@ -181,7 +185,14 @@ Future<T> menuSelect<T>(
   void draw({required bool repaint}) {
     final int columns = io.terminalColumns;
     final int lines = io.terminalLines;
-    final int slots = lines - tailLines;
+    final notes = dialog?.notes(columns) ?? const <String>[];
+    final padding =
+        dialog != null && lines >= entries.length + notes.length + tailLines + 6
+        ? 1
+        : 0;
+    final extra = dialog == null ? 0 : notes.length + 2 * padding + 2;
+    final int slots = lines - tailLines - extra;
+    itemHeight = menuItemHeight(entries.length, selectable.length, slots);
     final MenuWindow window = menuWindow(
       entryCount: entries.length,
       slots: slots,
@@ -198,15 +209,25 @@ Future<T> menuSelect<T>(
       title: title,
       hint: hintText,
       footer: currentFooter,
-      columns: columns,
+      columns: dialog == null ? columns : (columns - 3).clamp(1, columns),
       theme: MonitorTheme.cached,
+      modalNotes: dialog == null ? null : notes,
+      padding: padding,
       window: window,
+      itemHeight: itemHeight,
     );
+    menuWidth = Ansi.visibleLength(rows.first);
     final int previousHeight = drawnHeight;
     drawnHeight = rows.length;
     final bool resized = columns != lastColumns || lines != lastLines;
     lastColumns = columns;
     lastLines = lines;
+
+    if (dialog != null) {
+      dialog.draw(rows, force: !repaint || resized);
+      frameTop = dialog.top + 1 + notes.length + padding;
+      return;
+    }
 
     // Parking the cursor at column 1 of the last row makes the resting position
     // exact: it does not depend on how wide the terminal renders the glyphs in
@@ -290,6 +311,10 @@ Future<T> menuSelect<T>(
   /// Erases the frame, leaving the cursor on the row its top border occupied
   /// so the caller can print its own line in the menu's place.
   void clear() {
+    if (dialog != null) {
+      dialog.close();
+      return;
+    }
     final int? top = frameTop;
     if (top == null) {
       final ({int up, int erase, int back}) moves = menuClearMoves(
@@ -350,15 +375,18 @@ Future<T> menuSelect<T>(
     /// Entry under a mouse click, using the row the last draw measured. Null
     /// when the terminal does not report the cursor, or when the click missed
     /// the entries — the borders and the footer are not clickable.
-    int? entryAtRow(int row) {
+    int? entryAt(TermEvent event) {
       final int? first = frameTop;
-      if (first == null) {
+      final column = event.col - (dialog?.left ?? 0);
+      if (first == null || column < 1 || column > menuWidth) {
         return null;
       }
       final int? index = menuEntryAtRow(
-        row: row,
+        row: event.row,
         frameTop: first,
         window: shownWindow,
+        entries: entries,
+        itemHeight: itemHeight,
       );
       if (index == null) {
         return null;
@@ -398,7 +426,8 @@ Future<T> menuSelect<T>(
 
     /// A left press seen by this menu. A release without one (the tail of a
     /// click that opened the menu, or another button) activates nothing.
-    bool leftPressed = false;
+    int? pressedEntry;
+    bool outsidePress = false;
 
     while (true) {
       TermEvent? event;
@@ -453,6 +482,18 @@ Future<T> menuSelect<T>(
         continue;
       }
 
+      if (dialog != null &&
+          (io.terminalColumns != lastColumns ||
+              io.terminalLines != lastLines)) {
+        pressedEntry = null;
+        outsidePress = false;
+        draw(repaint: true);
+      }
+      if (dialog?.needsResize == true &&
+          event.kind != TermEventKind.escape &&
+          event.kind != TermEventKind.ctrlC) {
+        continue;
+      }
       switch (event.kind) {
         case TermEventKind.arrowUp:
         case TermEventKind.wheelUp:
@@ -496,20 +537,27 @@ Future<T> menuSelect<T>(
           if (event.button != 0) {
             break;
           }
-          leftPressed = true;
-          final int? index = entryAtRow(event.row);
+          outsidePress = dialog?.outside(event.row, event.col) ?? false;
+          final int? index = pressedEntry = entryAt(event);
           if (index != null && index != selected) {
             selected = index;
             draw(repaint: true);
           }
           break;
         case TermEventKind.mouseUp:
-          if (!leftPressed) {
-            break;
+          if (event.button == 0 &&
+              outsidePress &&
+              (dialog?.outside(event.row, event.col) ?? false)) {
+            throw const PromptBackNavigation();
           }
-          leftPressed = false;
-          final int? index = entryAtRow(event.row);
-          if (index != null && index == selected) {
+          outsidePress = false;
+          final int? pressed = pressedEntry;
+          pressedEntry = null;
+          final int? index = entryAt(event);
+          if (event.button == 0 &&
+              index != null &&
+              index == pressed &&
+              index == selected) {
             return finish(index);
           }
           break;
@@ -551,6 +599,7 @@ Future<T> menuSelect<T>(
       }
     }
   } finally {
+    dialog?.close();
     io.disableMouse();
     io.showCursor();
     io.setRawMode(false);

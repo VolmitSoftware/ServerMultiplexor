@@ -7,9 +7,22 @@ import 'dart:math';
 import 'package:ffi/ffi.dart';
 
 class ProjectProcessResult {
-  const ProjectProcessResult(this.exitCode, this.lines);
+  const ProjectProcessResult(
+    this.exitCode,
+    this.lines, {
+    this.heapExhausted = false,
+  });
   final int exitCode;
   final List<String> lines;
+  final bool heapExhausted;
+
+  String? get gradleFailure {
+    final reason = projectGradleFailure(lines);
+    if (!heapExhausted || (reason?.contains('Java heap space') ?? false)) {
+      return reason;
+    }
+    return ['JVM ran out of Java heap space', ?reason].join('\n');
+  }
 }
 
 /// Stops the process tree recorded beside [log]. With [force] the tree is
@@ -349,6 +362,8 @@ Future<ProjectProcessResult> runProjectProcess({
   Map<String, String> environment = const <String, String>{},
   bool Function()? cancelled,
   void Function(String)? onLine,
+  void Function(int)? onStart,
+  bool background = false,
   Duration timeout = const Duration(hours: 2),
 }) async {
   if (timeout <= Duration.zero) {
@@ -383,7 +398,15 @@ Future<ProjectProcessResult> runProjectProcess({
     onError: (Object error, StackTrace trace) => fail(error, trace),
   );
   List<String> tail = <String>[];
+  bool heapExhausted = false;
   void record(String line) {
+    // A fork can exit long before Gradle prints its generic exit-code
+    // summary. Keep the cause even after it leaves the bounded tail.
+    if (line.contains(
+      'Terminating due to java.lang.OutOfMemoryError: Java heap space',
+    )) {
+      heapExhausted = true;
+    }
     sink.writeln(line);
     tail.add(line);
     if (tail.length > 300) {
@@ -420,6 +443,7 @@ Future<ProjectProcessResult> runProjectProcess({
               r'set -m; ownership="$1"; shift; "$@" & child=$!; printf "%s\n" "$child" > "$ownership"; wait "$child"',
               'multiplexor-command',
               owner.groupFile.path,
+              if (background) ...['nice', '-n', '5'],
               executable,
               ...arguments,
             ],
@@ -430,6 +454,7 @@ Future<ProjectProcessResult> runProjectProcess({
     );
     Process active = process;
     owner.rootPid = active.pid;
+    onStart?.call(active.pid);
     _activeProcesses[active.pid] = owner;
     owner.save();
     owner.launching = true;
@@ -502,7 +527,11 @@ Future<ProjectProcessResult> runProjectProcess({
     if (failure.isCompleted) {
       await failure.future;
     }
-    return ProjectProcessResult(timedOut ? 124 : (stopping ? 130 : code), tail);
+    return ProjectProcessResult(
+      timedOut ? 124 : (stopping ? 130 : code),
+      tail,
+      heapExhausted: heapExhausted,
+    );
   } finally {
     timer?.cancel();
     try {

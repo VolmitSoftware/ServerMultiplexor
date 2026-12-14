@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:multiplexor/services/self_update_release.dart';
@@ -89,6 +90,29 @@ void main() {
     },
   );
 
+  test(
+    'the terminal can handle input during the automatic check and cancel the install',
+    () async {
+      final ready = Completer<void>();
+      final permission = Completer<bool>();
+      final update = service().automatic(
+        ['wizard'],
+        readyToInstall: () {
+          ready.complete();
+          return permission.future;
+        },
+      );
+      await ready.future;
+      expect(installs, isEmpty);
+      // Other operators can change policy while the UI owns the terminal.
+      await service().command(['auto', 'off']);
+      permission.complete(true);
+      expect(await update, isNull);
+      expect(installs, isEmpty);
+      expect(restarts, isEmpty);
+    },
+  );
+
   test('Windows helper handoff exits without a second restart', () async {
     helper = true;
     expect(await service().automatic(<String>[]), 0);
@@ -135,6 +159,15 @@ void main() {
       expect(restarts, isEmpty);
     },
   );
+
+  test('reviewed release is applied without another latest check', () async {
+    final updater = service();
+    final release = await updater.check();
+    client.fail = true;
+    await updater.installReviewed(release!);
+    expect(client.checks, 1);
+    expect(installs, hasLength(1));
+  });
 
   test('dashboard current and failed installs never restart', () async {
     client.available = false;

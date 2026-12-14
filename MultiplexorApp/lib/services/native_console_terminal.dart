@@ -368,7 +368,12 @@ final class NativeConsoleTerminal {
     if (width < 28 || height < 9) {
       return <String>['Resize terminal to at least 29 x 10.', 'Esc: detach']
           .take(height)
-          .map((String line) => Ansi.clipVisible(line, width))
+          .map(
+            (String line) => _theme.surface(
+              Ansi.padVisible(Ansi.clipVisible(line, width), width),
+              _theme.canvas,
+            ),
+          )
           .join('\n');
     }
     final int areaHeight = height - 3;
@@ -391,7 +396,7 @@ final class NativeConsoleTerminal {
     final List<String> frame = <String>[
       _theme.paint(
         'MULTIPLEXOR  CONSOLES  ${_selected + 1}/${_targets.length}',
-        '${_theme.bold}${_theme.textStrong}',
+        '${_theme.bold}${_theme.accent}',
       ),
     ];
     for (int row = 0; row < gridRows; row++) {
@@ -432,7 +437,9 @@ final class NativeConsoleTerminal {
     final String before = _buffer.sublist(inputStart, _cursor).join();
     final String after = _buffer.skip(_cursor + 1).join();
     frame
-      ..add('$prompt$before${Ansi.inverse}$caret${Ansi.reset}$after')
+      ..add(
+        '${_theme.paint(prompt, _theme.accent)}$before${Ansi.inverse}$caret${Ansi.reset}$after',
+      )
       ..add(
         _theme.paint(
           'Tab: pane  Enter: send  PgUp/PgDn: scroll  Shift+R: repaint  Esc: detach',
@@ -441,7 +448,12 @@ final class NativeConsoleTerminal {
       );
     return frame
         .take(height)
-        .map((String line) => Ansi.clipVisible(line, width))
+        .map(
+          (String line) => _theme.surface(
+            Ansi.padVisible(Ansi.clipVisible(line, width), width),
+            _theme.canvas,
+          ),
+        )
         .join('\n');
   }
 
@@ -477,7 +489,8 @@ final class NativeConsoleTerminal {
             ),
           ),
     );
-    return renderPanel(
+    return renderSection(
+      shaded: index == _selected,
       title: '${_safeLine(target.name)} :${target.port}',
       badge: index == _selected ? 'selected' : null,
       content: content,

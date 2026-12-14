@@ -103,42 +103,110 @@ final class ContentStore {
   });
 
   Future<void> update(String? target) =>
-      _mutate((List<Map<String, Object?>> entries, Directory stage) async {
-        final List<Map<String, Object?>> next = <Map<String, Object?>>[];
-        final List<_PreparedContent> downloads = <_PreparedContent>[];
-        for (final Map<String, Object?> entry in entries) {
-          if (target != null &&
-              entry['name'] != target &&
-              entry['slug'] != target) {
-            next.add(entry);
-            continue;
-          }
-          final _PreparedContent prepared;
-          if (entry['source'] == 'modrinth') {
-            prepared = await _modrinth(
-              slug: addonString(entry, 'slug'),
-              name: addonString(entry, 'name'),
-              minecraft: addonString(entry, 'mc'),
-              loader: addonString(entry, 'loader'),
-              stage: stage,
-            );
-          } else {
-            final String url = addonString(entry, 'url');
-            _validateUrl(url);
-            prepared = await _download(
-              ResolvedAddon(location: url, version: 'direct'),
-              Map<String, Object?>.from(entry),
-              stage,
-            );
-          }
-          next.add(prepared.entry);
-          downloads.add(prepared);
+      _mutate((entries, stage) => _prepareUpdates(entries, stage, target));
+
+  Future<Map<String, Object?>> previewUpdates(Directory directory) async {
+    final previous = read();
+    directory.createSync(recursive: true);
+    final stage = directory.createTempSync('prepare-');
+    try {
+      final plan = await _prepareUpdates(previous, stage, null);
+      for (final candidate in plan.downloads) {
+        final name = addonString(candidate.entry, 'file');
+        await candidate.file.copy(p.join(directory.path, name));
+      }
+      return {
+        'previous': previous,
+        'installed': await _installedHashes(previous),
+        'next': plan.entries,
+      };
+    } finally {
+      stage.deleteSync(recursive: true);
+    }
+  }
+
+  Future<void> applyReview(Map<String, Object?> review, Directory directory) =>
+      _mutate((entries, stage) async {
+        if (jsonEncode(entries) != jsonEncode(review['previous'])) {
+          throw StateError('Managed content changed. Preview again.');
         }
-        if (target != null && downloads.isEmpty) {
-          throw StateError('Content entry not found: $target');
+        if (jsonEncode(await _installedHashes(entries)) !=
+            jsonEncode(review['installed'])) {
+          throw StateError('Installed content files changed after preview.');
+        }
+        final next = (review['next'] as List).map(addonObject).toList();
+        final downloads = <_PreparedContent>[];
+        for (final entry in next) {
+          final name = addonString(entry, 'file');
+          _validateFileName(name);
+          final snapshot = File(p.join(directory.path, name));
+          _regularFileOrMissing(snapshot.path);
+          final file = await snapshot.copy(
+            p.join(stage.createTempSync('review-').path, 'artifact.jar'),
+          );
+          if ((await sha256.bind(file.openRead()).first).toString() !=
+              entry['sha256']) {
+            throw StateError('Reviewed content checksum mismatch for $name');
+          }
+          downloads.add(_PreparedContent(entry, file));
         }
         return _ContentPlan(next, downloads);
       });
+
+  Future<Map<String, String?>> _installedHashes(
+    List<Map<String, Object?>> entries,
+  ) async {
+    final hashes = <String, String?>{};
+    for (final entry in entries) {
+      final file = File(p.join(dropinsPath, addonString(entry, 'file')));
+      _regularFileOrMissing(file.path);
+      hashes[addonString(entry, 'name')] = file.existsSync()
+          ? (await sha256.bind(file.openRead()).first).toString()
+          : null;
+    }
+    return hashes;
+  }
+
+  Future<_ContentPlan> _prepareUpdates(
+    List<Map<String, Object?>> entries,
+    Directory stage,
+    String? target,
+  ) async {
+    final List<Map<String, Object?>> next = <Map<String, Object?>>[];
+    final List<_PreparedContent> downloads = <_PreparedContent>[];
+    for (final Map<String, Object?> entry in entries) {
+      if (target != null &&
+          entry['name'] != target &&
+          entry['slug'] != target) {
+        next.add(entry);
+        continue;
+      }
+      final _PreparedContent prepared;
+      if (entry['source'] == 'modrinth') {
+        prepared = await _modrinth(
+          slug: addonString(entry, 'slug'),
+          name: addonString(entry, 'name'),
+          minecraft: addonString(entry, 'mc'),
+          loader: addonString(entry, 'loader'),
+          stage: stage,
+        );
+      } else {
+        final String url = addonString(entry, 'url');
+        _validateUrl(url);
+        prepared = await _download(
+          ResolvedAddon(location: url, version: 'direct'),
+          Map<String, Object?>.from(entry),
+          stage,
+        );
+      }
+      next.add(prepared.entry);
+      downloads.add(prepared);
+    }
+    if (target != null && downloads.isEmpty) {
+      throw StateError('Content entry not found: $target');
+    }
+    return _ContentPlan(next, downloads);
+  }
 
   Future<void> remove(String target) =>
       _mutate((List<Map<String, Object?>> entries, Directory stage) async {

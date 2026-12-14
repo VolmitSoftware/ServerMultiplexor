@@ -146,6 +146,13 @@ MenuWindow menuWindow({
   return current;
 }
 
+/// Spend spare rows on selectable entries only. Never hide an option to
+/// make room for padding, and leave some space for the preceding prompt.
+int menuItemHeight(int entries, int selectable, int slots) {
+  if (selectable == 0) return 1;
+  return 1 + ((slots - entries - 2) ~/ selectable).clamp(0, 2);
+}
+
 /// Index of the entry drawn on screen row [row], or null when that row is not
 /// an entry row: the frame's first row is its top border, the "more" markers
 /// of [window] are not entries, and its last rows are the footer and the
@@ -157,10 +164,21 @@ int? menuEntryAtRow({
   required int row,
   required int frameTop,
   required MenuWindow window,
+  int itemHeight = 1,
+  List<MenuEntry<Object?>>? entries,
 }) {
   final int slot = row - frameTop - 1 - (window.moreAbove ? 1 : 0);
+  if (slot < 0) return null;
+  if (itemHeight > 1 && entries != null) {
+    int bottom = 0;
+    for (int i = window.start; i < window.end; i++) {
+      bottom += entries[i].isSeparator ? 1 : itemHeight;
+      if (slot < bottom) return i;
+    }
+    return null;
+  }
   final int index = window.start + slot;
-  if (slot < 0 || index >= window.end) {
+  if (index >= window.end) {
     return null;
   }
   return index;
@@ -229,6 +247,20 @@ String _menuBorder({
   required MonitorTheme theme,
 }) {
   final MonitorGlyphs glyphs = theme.glyphs;
+  if (theme.panel.isNotEmpty && width >= _menuMinInlayWidth) {
+    final title = left == glyphs.frameTl;
+    final label = Ansi.ellipsize(inlay, width - 4, glyphs.ellipsis);
+    final rule = title
+        ? theme.paint(
+            glyphs.frameH * (width - 4 - Ansi.visibleLength(label)),
+            theme.divider,
+          )
+        : '';
+    return theme.surface(
+      _menuForceWidth('  $label  $rule', width),
+      theme.canvas,
+    );
+  }
   final String tone = theme.frame;
   if (width < _menuMinInlayWidth || Ansi.visibleLength(inlay) == 0) {
     final String solid = '$left${glyphs.frameH * (width - 2)}$right';
@@ -261,6 +293,12 @@ String _menuFramedRow(
 }) {
   final int inner = width - _menuChromeWidth < 0 ? 0 : width - _menuChromeWidth;
   final String body = Ansi.padVisible(Ansi.clipVisible(content, inner), inner);
+  if (theme.panel.isNotEmpty) {
+    return theme.surface(
+      _menuForceWidth('  $body  ', width),
+      isSelected ? theme.selectionBar : theme.panel,
+    );
+  }
   final String rule = theme.paint(theme.glyphs.frameV, theme.frame);
   final String bar = isSelected ? theme.selectionBar : '';
   if (bar.isEmpty) {
@@ -287,9 +325,9 @@ String _menuSeparatorRow(
     inner - _menuRuleChromeWidth - _menuInlayTailWidth,
   );
   final int fill = inner - _menuRuleChromeWidth - Ansi.visibleLength(text);
-  return theme.paint('$dash$dash ', theme.frame) +
-      theme.paint(text, '${theme.bold}${theme.faint}') +
-      theme.paint(' ${dash * (fill < 0 ? 0 : fill)}', theme.frame);
+  return theme.paint('$dash$dash ', theme.divider) +
+      theme.paint(text, '${theme.bold}${theme.accent}') +
+      theme.paint(' ${dash * (fill < 0 ? 0 : fill)}', theme.divider);
 }
 
 /// An inlaid run styled for [theme]: the tone where the theme has color, and
@@ -305,7 +343,7 @@ String _menuCallerText(String text, MonitorTheme theme) {
   if (_isColorless(theme)) {
     return Ansi.strip(text);
   }
-  return text.contains('\x1B') ? text : theme.paint(text, theme.faint);
+  return text.contains('\x1B') ? text : theme.paint(text, theme.muted);
 }
 
 /// The line a finished prompt leaves in its place: `✓ Prompt · value`.
@@ -328,9 +366,9 @@ String renderPromptResult({
     '${theme.paint(value, valueTone ?? theme.ok)}';
 
 /// The terminal rows of one menu frame, in draw order: the top border with
-/// [title] inlaid, one row per entry in [window] (all of them by default) and
+/// [title] inlaid, [itemHeight] rows per option in [window] and
 /// its "more" markers, the footer row when [footer] is set, and the bottom
-/// border with [hint] inlaid. `window.rows + 2` rows, one more with a footer.
+/// border with [hint] inlaid. Separators always occupy one row.
 ///
 /// The box is sized for every entry, not only the visible ones, so it keeps
 /// its width while the window scrolls.
@@ -349,6 +387,9 @@ List<String> renderMenuRows<T>(
   required int columns,
   required MonitorTheme theme,
   MenuWindow? window,
+  int itemHeight = 1,
+  List<String>? modalNotes,
+  int padding = 0,
 }) {
   final MenuWindow shown = window ?? MenuWindow.all(entries.length);
   final int maxWidth = columns > 1 ? columns - 1 : 1;
@@ -448,11 +489,49 @@ List<String> renderMenuRows<T>(
   if (below != null) demand(Ansi.visibleLength(below));
   demand(inlayDemand(upperTitle));
   demand(inlayDemand(hint));
+  if (modalNotes != null) {
+    demand(46);
+    for (final note in modalNotes) {
+      demand(Ansi.visibleLength(note));
+    }
+  } else if (theme.panel.isNotEmpty) {
+    demand(68);
+  }
 
   final int desired = contentWidth + _menuChromeWidth;
   final int width = desired > maxWidth ? maxWidth : desired;
   final int inner = width - _menuChromeWidth < 0 ? 0 : width - _menuChromeWidth;
 
+  if (modalNotes != null) {
+    String row(String text, [bool selected = false]) => theme.surface(
+      _menuForceWidth(text, inner),
+      selected ? theme.selectionBar : theme.panel,
+    );
+    return renderPanel(
+      title: upperTitle,
+      width: width,
+      theme: theme,
+      emphasis: PanelEmphasis.active,
+      content: [
+        for (final note in modalNotes) row(theme.paint(note, theme.text)),
+        if (padding > 0) row(''),
+        if (above != null) row(above),
+        for (int i = shown.start; i < shown.end; i++)
+          if (entries[i].isSeparator)
+            row(_menuSeparatorRow(headings[i], inner: inner, theme: theme))
+          else
+            for (int line = 0; line < itemHeight; line++)
+              row(
+                line == (itemHeight - 1) ~/ 2 ? contents[i]! : '',
+                i == selected,
+              ),
+        if (below != null) row(below),
+        if (footer != null) row(styledFooter),
+        if (padding > 0) row(''),
+        row(theme.paint(hint, theme.muted)),
+      ],
+    );
+  }
   return <String>[
     _menuBorder(
       left: theme.glyphs.frameTl,
@@ -464,13 +543,21 @@ List<String> renderMenuRows<T>(
     if (above != null)
       _menuFramedRow(above, isSelected: false, width: width, theme: theme),
     for (int i = shown.start; i < shown.end; i++)
-      _menuFramedRow(
-        contents[i] ??
-            _menuSeparatorRow(headings[i], inner: inner, theme: theme),
-        isSelected: contents[i] != null && i == selected,
-        width: width,
-        theme: theme,
-      ),
+      for (
+        int line = 0;
+        line < (entries[i].isSeparator ? 1 : itemHeight);
+        line++
+      )
+        _menuFramedRow(
+          entries[i].isSeparator
+              ? _menuSeparatorRow(headings[i], inner: inner, theme: theme)
+              : line == (itemHeight - 1) ~/ 2
+              ? contents[i]!
+              : '',
+          isSelected: contents[i] != null && i == selected,
+          width: width,
+          theme: theme,
+        ),
     if (below != null)
       _menuFramedRow(below, isSelected: false, width: width, theme: theme),
     if (footer != null)
@@ -483,7 +570,7 @@ List<String> renderMenuRows<T>(
     _menuBorder(
       left: theme.glyphs.frameBl,
       right: theme.glyphs.frameBr,
-      inlay: _menuInlay(hint, theme.faint, theme),
+      inlay: _menuInlay(hint, theme.muted, theme),
       width: width,
       theme: theme,
     ),

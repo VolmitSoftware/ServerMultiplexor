@@ -1,7 +1,7 @@
 import '../../services/app_context.dart';
 import '../../services/interactive_wizard.dart';
 
-Future<void> handleWizard() async {
+Future<void> handleWizard({List<String>? automaticUpdateArguments}) async {
   final wizard = InteractiveWizard(
     consumerService: consumerService,
     passthrough: passthroughService,
@@ -9,6 +9,7 @@ Future<void> handleWizard() async {
     pterodactylSmb: pterodactylSmbService,
     transfer: pterodactylTransferService,
     requestedConsumer: appContext.requestedConsumer,
+    automaticUpdateArguments: automaticUpdateArguments,
   );
   await wizard.run();
 }

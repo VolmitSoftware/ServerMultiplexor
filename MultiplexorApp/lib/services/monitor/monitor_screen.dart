@@ -13,25 +13,31 @@ library;
 import 'dart:async';
 import 'dart:io';
 
-import '../../models/consumer_profile.dart';
 import '../../utils/prompt/flow_notice.dart';
+import '../../utils/prompt/prompt_layer.dart';
+import '../../utils/terminal/button.dart';
+import '../../utils/terminal/command_palette.dart';
 import '../../utils/terminal/frame_patch.dart';
+import '../../utils/terminal/nebula.dart';
 import '../../utils/terminal/term_events.dart';
 import '../../utils/terminal/term_io.dart';
 import '../../utils/terminal/theme.dart';
 import '../instance_bulk.dart';
+import '../runtime_state.dart';
 import 'metric_sample.dart';
 import 'metrics_sampler.dart';
 import 'monitor_cadence.dart';
 import 'monitor_detail_model.dart';
 import 'monitor_frame_util.dart';
-import 'monitor_groups.dart';
 import 'monitor_hitbox.dart';
 import 'monitor_keymap.dart';
 import 'monitor_modal.dart';
 import 'monitor_model.dart';
+import 'monitor_nebula.dart';
+import 'monitor_operations.dart';
 import 'monitor_selection.dart';
 import 'monitor_update.dart';
+import 'new_server_dialog.dart';
 
 /// How long each iteration waits for input: the heartbeat that notices
 /// resizes, the clock and the sweep cadence. Input arriving, or a sweep or
@@ -161,20 +167,6 @@ WorkspaceModalAction monitorBuildShortcutAction(MonitorView view) =>
     ? WorkspaceModalAction.bulkActions
     : WorkspaceModalAction.buildTuning;
 
-String moveLocalMonitorFocus({
-  required MonitorSnapshot snapshot,
-  required String? focusedGroup,
-  required String? selectedInstance,
-  required int delta,
-}) {
-  final List<String> targets = localMonitorFocusTargets(snapshot);
-  final String current = focusedGroup != null
-      ? '$groupNewHitPrefix$focusedGroup'
-      : '$serverHitPrefix$selectedInstance';
-  final int index = targets.indexOf(current);
-  return targets[(index < 0 ? 0 : index + delta).clamp(0, targets.length - 1)];
-}
-
 /// Why the monitor screen stopped: either the user left it, or it is
 /// handing off to a flow the dashboard itself does not implement.
 ///
@@ -211,7 +203,8 @@ class MonitorUpdateRequested extends MonitorResult {
 ///
 /// Every collaborator is injected: [sampler] supplies metric history,
 /// [loadSnapshot] rebuilds the workspace view after each sweep,
-/// [quickAction] performs a per-instance command bound to a key,
+/// [runCommand] runs silent actions while the dashboard keeps the terminal,
+/// [quickAction] handles interactive commands bound to a key,
 /// [instanceAction] and [workspaceAction] run the flows behind the two modal
 /// cards and the action bars, [readLogTail] reads a log tail for the detail
 /// view, and [suspend] runs any of them while this screen is out of the way.
@@ -229,21 +222,57 @@ class MonitorScreen {
     required this.loadSnapshot,
     required this.suspend,
     required this.quickAction,
+    required this.runCommand,
+    required this.operations,
+    this.otherOperationsBusy,
     required this.instanceAction,
     required this.workspaceAction,
     required this.readLogTail,
+    this.newServerDialog,
     this.bulkAction,
-    this.createGroup,
+    this.resumeBuilds,
     Duration sweepInterval = _localSweepInterval,
     this.sweepIntervalProvider,
     this.refreshImmediately = true,
     this.sessionInvalidated,
     this.update,
+    MonitorLayout? layout,
     String? initialInstance,
-  }) : _sweepInterval = sweepInterval,
+  }) : _layout = layout ?? MonitorLayout(),
+       _sweepInterval = sweepInterval,
        _initialInstance = initialInstance;
 
+  final NewServerDialog Function(void Function() redraw)? newServerDialog;
+  NewServerDialog? _newServer;
   final MonitorMetricsSource sampler;
+  final MonitorOperations operations;
+  final bool Function()? otherOperationsBusy;
+  final Future<String> Function(
+    String instance,
+    MonitorCommand command, {
+    required bool shortcut,
+  })
+  runCommand;
+  // Keep progress visible until a sweep started after completion has returned.
+  final _finishing = <String, String>{};
+  bool _pending(String id) =>
+      _finishing.containsKey(id) || operations.contains(id);
+  bool get _working => operations.busy || otherOperationsBusy?.call() == true;
+
+  void _showNotice(String message) {
+    _notice = message;
+    _noticeUntil = DateTime.now().add(_noticeLifetime);
+    _markDirty();
+  }
+
+  void _commandFinished(Map<String, String> finished) {
+    _finishing.addAll(finished);
+    _markDirty();
+    _kickRefresh(queue: true);
+  }
+
+  final MonitorLayout _layout;
+  final Future<String?> Function()? resumeBuilds;
   final MonitorUpdate? update;
   final MonitorTheme theme;
   final Future<MonitorSnapshot> Function() loadSnapshot;
@@ -258,7 +287,6 @@ class MonitorScreen {
   )
   workspaceAction;
   final Future<List<String>> Function(String logPath, int maxLines) readLogTail;
-  final Future<void> Function(ConsumerProfile consumer)? createGroup;
   final Future<void> Function(
     List<String> instances,
     InstanceBulkAction? action,
@@ -297,6 +325,10 @@ class MonitorScreen {
   /// The frame text last written, i.e. what the terminal is showing. Null
   /// means "nothing trustworthy on screen": the next render is a full one.
   String? _last;
+  List<String> _workspaceRows = const [];
+  NebulaFrame? _nebula;
+  final _motion = Stopwatch();
+  int _lastTick = 0;
 
   /// The hitboxes from the most recently built frame — the mouse-click map.
   /// Rebuilt every [_render], including in detail mode, where it is always
@@ -315,14 +347,17 @@ class MonitorScreen {
   /// non-null it owns pointer and keyboard input outright: nothing behind it
   /// is clickable and global bindings cannot leak through the card.
   MonitorModalState? _modal;
+  CommandPalette? _palette;
+  String? _paletteTarget;
+  String? _lastFailure;
 
   /// The enabled modal button carrying keyboard focus. Null means the first
   /// enabled button, which lets a newly opened card render focus immediately
   /// before its hitboxes have been published.
   String? _modalSelectedId;
+  List<MonitorHitbox> _modalKeyboardGrid = const [];
 
   int _selectedIndex = 0;
-  String? _focusedGroup;
   final MonitorSelection _selection = MonitorSelection();
   Duration _range = monitorRanges.first;
   bool _forceFull = true;
@@ -396,6 +431,8 @@ class MonitorScreen {
       _selectedIndex = _snapshot.instances.indexOf(initial);
     }
     _resetViewState();
+    operations.onComplete = _commandFinished;
+    operations.onChange = _markDirty;
 
     try {
       // Inside the try: taking the terminal is itself a sequence of writes
@@ -404,6 +441,9 @@ class MonitorScreen {
       await _takeTerminal(io);
       return await _loop(io);
     } finally {
+      operations.onComplete = null;
+      operations.onChange = null;
+      _finishing.clear();
       // restoreTerminal() is the backstop for the whole session (echo, line
       // mode, SGR, the signal watch), so a failure while stepping off the
       // alternate screen must not be allowed to skip it. A sweep still in
@@ -426,6 +466,8 @@ class MonitorScreen {
   /// main view with nothing stale on it. The chart range and selection
   /// survive on purpose — they are the user's place in the dashboard.
   void _resetViewState() {
+    _nebula = null;
+    _motion.stop();
     _last = null;
     _forceFull = true;
     _incrementalCharactersSinceFullFrame = 0;
@@ -437,6 +479,8 @@ class MonitorScreen {
     _logLines = const <String>[];
     _logInstance = null;
     _logReadAt = null;
+    _newServer = null;
+    _palette = null;
     _modal = null;
     _modalSelectedId = null;
     _clearPointer();
@@ -508,6 +552,14 @@ class MonitorScreen {
         return const MonitorQuit();
       }
 
+      if (update?.automaticReady == true &&
+          !_working &&
+          _modal == null &&
+          _palette == null &&
+          _newServer == null) {
+        return const MonitorUpdateRequested();
+      }
+
       if (DateTime.now().difference(_lastSweepKick) >= sweepInterval) {
         _kickRefresh();
       }
@@ -515,7 +567,10 @@ class MonitorScreen {
       if (event != null) {
         _redraw.markDirty();
         final MonitorResult? result = await _handleEvent(event);
-        if (result != null) {
+        if (_working &&
+            (result is MonitorQuit || result is MonitorUpdateRequested)) {
+          _showNotice('Server actions in progress · try again when done');
+        } else if (result != null) {
           return result;
         }
       }
@@ -540,7 +595,8 @@ class MonitorScreen {
     final Completer<void> wake = Completer<void>();
     _wake = wake;
     try {
-      return await io.readEventAsync(_readTimeout, wake: wake.future);
+      final timeout = _nebula == null ? _readTimeout : NebulaFrame.interval;
+      return await io.readEventAsync(timeout, wake: wake.future);
     } finally {
       _wake = null;
     }
@@ -559,6 +615,16 @@ class MonitorScreen {
   // --- rendering ----------------------------------------------------------
 
   void _render(TermIo io) {
+    if (operations.takeNotice() case final message?) {
+      if (message.startsWith('Failed · ')) {
+        _lastFailure = message.substring('Failed · '.length);
+        _showNotice('Failed · f details · $_lastFailure');
+      } else if (_notice?.startsWith('Failed · ') != true ||
+          DateTime.now().isAfter(_noticeUntil)) {
+        _showNotice(message);
+        _noticeUntil = DateTime.now().add(const Duration(seconds: 3));
+      }
+    }
     final DateTime wallClock = DateTime.now();
     final MonitorGeometry? geometry = _geometry.observe(
       columns: io.terminalColumns,
@@ -591,17 +657,28 @@ class MonitorScreen {
       updateLabel: update?.label,
       updateState: update?.state,
     );
+    final tick =
+        _motion.elapsedMilliseconds ~/ NebulaFrame.interval.inMilliseconds;
     if (!_forceFull &&
         _last != null &&
         !_redraw.due(now: wallClock, key: redrawKey)) {
+      final idle = _nebula;
+      if (idle != null && tick != _lastTick) {
+        _lastTick = tick;
+        _writeFrame(io, idle.textAt(tick));
+      }
       return;
     }
     _redraw.built(now: wallClock, key: redrawKey);
 
     _clampSelection();
-    // The monitor deliberately has no heartbeat animation. Telemetry changes
-    // still patch their affected rows between periodic full repaints.
-    const int activityFrame = -1;
+    _lastTick = tick;
+    final int activityFrame =
+        !_detailMode &&
+            fitsStackedDashboard(columns, lines) &&
+            (_groupedLocal || _snapshot.view == MonitorView.remote)
+        ? tick
+        : -1;
     final DateTime chartNow = _dataTime;
     final MonitorModalState? modal = _modal;
     // Nothing behind a modal is clickable, so nothing behind one is drawn as
@@ -609,9 +686,13 @@ class MonitorScreen {
     // pointer is spent on the card instead.
     final String? baseHovered = modal == null ? _hoveredId : null;
     final String? basePressed = modal == null ? _pressedId : null;
-    final MonitorFrame base = _detailMode
+    final pending = {..._finishing, ...operations.pending};
+    final notice = wallClock.isBefore(_noticeUntil) ? _notice : null;
+    final MonitorFrame content = _detailMode
         ? buildDetailFrame(
             instance: _detailInstance,
+            pending: pending[_detailInstance],
+            notice: notice,
             history: _historyFor(_detailInstance),
             logLines: _logLines,
             frame: activityFrame,
@@ -624,10 +705,11 @@ class MonitorScreen {
             pressedId: basePressed,
           )
         : buildMonitorFrame(
+            interactive: true,
+            monitorLayout: _layout,
             snapshot: _snapshot,
             checkedInstances: _selection.checked,
             selectedIndex: _selectedIndex,
-            focusedGroup: _focusedGroup,
             frame: activityFrame,
             columns: columns,
             lines: lines,
@@ -635,11 +717,14 @@ class MonitorScreen {
             range: _range,
             now: chartNow,
             clockNow: wallClock.toUtc(),
-            updateLabel: update?.label,
+            updateLabel: update?.state == MonitorUpdateState.available
+                ? update?.label
+                : null,
             updateChecking: update?.state == MonitorUpdateState.checking,
             hoveredId: baseHovered,
             pressedId: basePressed,
-            notice: wallClock.isBefore(_noticeUntil) ? _notice : null,
+            pending: pending,
+            notice: notice,
             logLines:
                 _snapshot.view == MonitorView.local &&
                     _logInstance != null &&
@@ -647,10 +732,42 @@ class MonitorScreen {
                 ? _logLines
                 : null,
           );
-    final MonitorFrame frame = modal == null
-        ? base
-        : _overlay(modal, base, columns, lines);
+    final base =
+        content is! NebulaFrame &&
+            NebulaLayer.supported(theme) &&
+            columns >= 30 &&
+            lines >= 10
+        ? NebulaFrame(
+            NebulaLayer(
+              content.rows
+                  .map((row) => theme.surface(row, theme.canvas))
+                  .toList(),
+              columns,
+              theme,
+            ),
+            hitboxes: content.hitboxes,
+            tick: tick,
+          )
+        : content;
+    _workspaceRows = base.rows;
+    final palette = _palette;
+    final MonitorFrame frame = palette != null
+        ? MonitorFrame(
+            rows: palette.render(base.rows, columns, lines, theme),
+            hitboxes: const [],
+          )
+        : _newServer?.render(base, columns, lines, theme) ??
+              (modal == null ? base : _overlay(modal, base, columns, lines));
+    _nebula = frame is NebulaFrame ? frame : null;
+    if (_nebula == null) {
+      _motion.stop();
+    } else {
+      _motion.start();
+    }
     _hitboxes = frame.hitboxes;
+    _modalKeyboardGrid = frame is MonitorModalFrame
+        ? frame.keyboardGrid
+        : const [];
     if (modal != null) {
       final List<String> ids = _modalButtonIds();
       if (!ids.contains(_modalSelectedId)) {
@@ -666,7 +783,13 @@ class MonitorScreen {
     _hoveredId = _liveId(_hoveredId);
     _pressedId = _liveId(_pressedId);
 
-    final String text = frame.rows.join('\n');
+    final text = frame is! NebulaFrame && modal == null && _newServer == null
+        ? frame.rows.map((row) => theme.surface(row, theme.canvas)).join('\n')
+        : frame.rows.join('\n');
+    _writeFrame(io, text);
+  }
+
+  void _writeFrame(TermIo io, String text) {
     bool fullFrame = _forceFull || _last == null;
     String patch = renderTerminalPatch(
       previous: _last,
@@ -765,8 +888,7 @@ class MonitorScreen {
       .where(
         (MonitorHitbox hitbox) =>
             hitbox.kind == MonitorHitKind.serverRow ||
-            hitbox.kind == MonitorHitKind.listArea ||
-            _groupedLocal && hitbox.id.startsWith(groupNewHitPrefix),
+            hitbox.kind == MonitorHitKind.listArea,
       )
       .toList(growable: false);
 
@@ -774,9 +896,6 @@ class MonitorScreen {
       _snapshot.view == MonitorView.local && _snapshot.groupedLocal;
 
   String? get _selectedInstance {
-    if (_groupedLocal && _focusedGroup != null) {
-      return null;
-    }
     final List<String> instances = _snapshot.instances;
     if (instances.isEmpty ||
         _selectedIndex < 0 ||
@@ -792,9 +911,6 @@ class MonitorScreen {
     if (count == 0) {
       // An unreachable provider lists nothing; the focus waits for it.
       if (!_snapshot.unavailable) _selectedIndex = 0;
-      if (_groupedLocal) {
-        _focusedGroup ??= ConsumerProfile.plugin.shortName;
-      }
       return;
     }
     if (_selectedIndex < 0) {
@@ -805,23 +921,6 @@ class MonitorScreen {
   }
 
   void _moveSelection(int delta) {
-    if (_groupedLocal && !_detailMode) {
-      final String target = moveLocalMonitorFocus(
-        snapshot: _snapshot,
-        focusedGroup: _focusedGroup,
-        selectedInstance: _selectedInstance,
-        delta: delta,
-      );
-      if (target.startsWith(groupNewHitPrefix)) {
-        _focusedGroup = target.substring(groupNewHitPrefix.length);
-      } else {
-        _focusedGroup = null;
-        _selectedIndex = _snapshot.instances.indexOf(
-          target.substring(serverHitPrefix.length),
-        );
-      }
-      return;
-    }
     final int count = _snapshot.instances.length;
     if (count == 0) {
       return;
@@ -867,6 +966,7 @@ class MonitorScreen {
   }
 
   Future<void> _sweepAndReload() async {
+    final completed = _finishing.keys.toList();
     try {
       await sampler.sweep();
       final MonitorSnapshot next = await loadSnapshot();
@@ -879,6 +979,9 @@ class MonitorScreen {
         await sampler.retain(next.instances);
       }
     } finally {
+      for (final id in completed) {
+        _finishing.remove(id);
+      }
       _markDirty();
     }
   }
@@ -911,7 +1014,13 @@ class MonitorScreen {
   /// log file.
   String? get _logTarget {
     if (_detailMode) return _detailInstance.isEmpty ? null : _detailInstance;
-    return _snapshot.view == MonitorView.local ? _selectedInstance : null;
+    final instance = _selectedInstance;
+    if (instance == null ||
+        _snapshot.view != MonitorView.local ||
+        _latestFor(instance)?.state == RuntimeState.stopped) {
+      return null;
+    }
+    return instance;
   }
 
   /// Refreshes the visible log tail at most once per [_logTailInterval], and
@@ -974,11 +1083,64 @@ class MonitorScreen {
   // --- input --------------------------------------------------------------
 
   Future<MonitorResult?> _handleEvent(TermEvent event) async {
+    final palette = _palette;
+    if (palette != null) {
+      final id = palette.handle(event);
+      if (!palette.closed) return null;
+      _palette = null;
+      _clearPointer();
+      if (id == null) return null;
+      return _dispatchCommand(id);
+    }
+    final dialog = _newServer;
+    if (dialog != null) {
+      final result = dialog.handle(event, _hitboxes);
+      if (result == NewServerResult.pending) return null;
+      _newServer = null;
+      _clearPointer();
+      if (result == NewServerResult.cancel) return null;
+      final invalidated = await _suspended(() => dialog.create(dialog.draft));
+      return invalidated ? const MonitorSwitchConsumer() : null;
+    }
     _clampSelection();
+    if (_modal == null) {
+      if (event.kind == TermEventKind.ctrlK ||
+          event.kind == TermEventKind.char && event.char == '?') {
+        _openPalette(help: event.kind != TermEventKind.ctrlK);
+        return null;
+      }
+      if (event.kind == TermEventKind.char &&
+          event.char == 'f' &&
+          _lastFailure != null) {
+        _openFailure();
+        return null;
+      }
+    }
+    if (_modal == null &&
+        !_detailMode &&
+        event.kind == TermEventKind.char &&
+        event.char == 'h' &&
+        _hitboxes.any((box) => box.id == serverListHitId)) {
+      return _activateBase(serverListHitId);
+    }
     final MonitorAction action = monitorActionForEvent(
       event,
       groupedLocal: _groupedLocal,
     );
+    if (_groupedLocal &&
+        !_detailMode &&
+        _modal == null &&
+        event.kind == TermEventKind.char &&
+        event.char == 'z' &&
+        resumeBuilds != null) {
+      final message = await resumeBuilds!();
+      if (message != null) {
+        _notice = message;
+        _noticeUntil = DateTime.now().add(_noticeLifetime);
+        _kickRefresh(queue: true);
+      }
+      return null;
+    }
     if (action == MonitorAction.repaint) {
       // Repaint precedes modal hotkeys, which otherwise accept uppercase
       // letters and could treat Shift+R as the modal's restart shortcut.
@@ -1056,7 +1218,11 @@ class MonitorScreen {
       _ => null,
     };
     if (move != null) {
-      _modalSelectedId = moveModalSelection(_hitboxes, _modalSelectedId, move);
+      _modalSelectedId = moveModalSelection(
+        _modalKeyboardGrid,
+        _modalSelectedId,
+        move,
+      );
       _clearPointer();
       return null;
     }
@@ -1068,6 +1234,13 @@ class MonitorScreen {
           ? null
           : ids.first;
       return selected == null ? null : _activateModal(modal, selected);
+    }
+    if (event.kind == TermEventKind.delete && modal is InstanceModal) {
+      final id = instanceModalHitId(InstanceModalAction.delete);
+      if (_hitboxes.any((box) => box.id == id)) {
+        return _activateModal(modal, id);
+      }
+      return null;
     }
     if (event.kind == TermEventKind.char) {
       final String? id = modalActionIdForHotkey(_hitboxes, event.char);
@@ -1081,7 +1254,7 @@ class MonitorScreen {
     );
   }
 
-  List<String> _modalButtonIds() => _hitboxes
+  List<String> _modalButtonIds() => _modalKeyboardGrid
       .where((MonitorHitbox hitbox) => hitbox.kind == MonitorHitKind.button)
       .map((MonitorHitbox hitbox) => hitbox.id)
       .toList(growable: false);
@@ -1113,12 +1286,7 @@ class MonitorScreen {
   /// not being read, and silently re-windowing its charts is not an answer
   /// to a scroll aimed at the card.
   ///
-  /// The list is no longer the full width of the frame: it is a slim panel
-  /// with the selected server's chart beside it, sharing its rows. So the
-  /// pointer has to be inside the list's columns as well as its rows —
-  /// testing rows alone would turn a wheel over the chart into a selection
-  /// change. Both bounds come from the server-row hitboxes themselves rather
-  /// than from a constant here, so they cannot drift from what was drawn.
+  /// Derive the list bounds from its visible rows.
   /// The row band is one row wider at each end than the hitboxes: a clipped
   /// list spends that row on a `+N more` marker, which is part of the list
   /// even though it is deliberately not a click target.
@@ -1171,21 +1339,10 @@ class MonitorScreen {
   /// constants the builders draw their chips from, so this switch and the
   /// bars cannot drift apart on an id.
   Future<MonitorResult?> _activateBase(String id) async {
-    if (_groupedLocal && id.startsWith(groupNewHitPrefix)) {
-      final ConsumerProfile? consumer = ConsumerProfile.parse(
-        id.substring(groupNewHitPrefix.length),
-      );
-      if (consumer != null) {
-        _focusedGroup = consumer.shortName;
-        return _runGroupCreation(consumer);
-      }
-      return null;
-    }
     if (_groupedLocal && id.startsWith(primaryHitPrefix)) {
       final String instance = id.substring(primaryHitPrefix.length);
       final int index = _snapshot.instances.indexOf(instance);
       if (index >= 0) {
-        _focusedGroup = null;
         _selectedIndex = index;
         return _runInstanceAction(InstanceModalAction.makeActive);
       }
@@ -1196,7 +1353,6 @@ class MonitorScreen {
       final int index = _snapshot.instances.indexOf(instance);
       if (index >= 0) {
         _selection.toggle(instance, _snapshot);
-        _focusedGroup = null;
         _selectedIndex = index;
       }
       return null;
@@ -1206,6 +1362,12 @@ class MonitorScreen {
       return null;
     }
     switch (id) {
+      case failureHitId:
+        _openFailure();
+      case commandsHitId:
+        _openPalette();
+      case shortcutsHitId:
+        _openPalette(help: true);
       case updateHitId:
         return _updateAction();
       case selectAllHitId:
@@ -1220,8 +1382,6 @@ class MonitorScreen {
         return _runBulkAction(InstanceBulkAction.restart);
       case bulkDeleteHitId:
         return _runBulkAction(InstanceBulkAction.delete);
-      case actStartHitId:
-        return _runInstanceAction(InstanceModalAction.start);
       case actStopHitId:
         return _runInstanceAction(InstanceModalAction.stop);
       case actRestartHitId:
@@ -1257,6 +1417,9 @@ class MonitorScreen {
         _range = nextRange(_range);
       case viewSwitchHitId:
         return const MonitorSwitchView();
+      case serverListHitId:
+        _layout.toggleList();
+        _clearPointer();
     }
     return null;
   }
@@ -1269,13 +1432,9 @@ class MonitorScreen {
     if (index < 0) {
       return;
     }
-    if (_groupedLocal) {
-      _focusedGroup = null;
+    if (_selectedInstance == instance ||
+        _groupedLocal && !fitsStackedDashboard(_lastColumns, _lastLines)) {
       _selectedIndex = index;
-      _openInstanceModal(instance);
-      return;
-    }
-    if (index == _selectedIndex) {
       _openInstanceModal(instance);
       return;
     }
@@ -1285,10 +1444,7 @@ class MonitorScreen {
   /// Activation inside a modal card: a button runs its action, the card
   /// itself swallows the click, and anything outside the card dismisses.
   ///
-  /// The card is always closed *before* the flow runs. The flow takes the
-  /// terminal, so leaving the card up would only mean redrawing it on the
-  /// way back — and the reading it was drawn from is the one the action is
-  /// about to invalidate.
+  /// Dismiss the card and keep its original target even if the list moved.
   Future<MonitorResult?> _activateModal(
     MonitorModalState modal,
     String id,
@@ -1302,18 +1458,17 @@ class MonitorScreen {
     }
     switch (modal) {
       case InstanceModal(instance: final String instance):
+        if (id == actDetailHitId) {
+          _closeModal();
+          _enterDetail();
+          return null;
+        }
         final InstanceModalAction? action = instanceModalActionForId(id);
         if (action == null) {
           return null;
         }
-        if (_instanceOperationBlocked(instance, action)) {
-          return null;
-        }
         _closeModal();
-        final bool invalidated = await _suspended(
-          () => instanceAction(instance, action),
-        );
-        return invalidated ? const MonitorSwitchConsumer() : null;
+        return _runInstanceAction(action, instance: instance);
       case WorkspaceModal():
         final WorkspaceModalAction? action = workspaceModalActionForId(id);
         if (action == null) {
@@ -1324,11 +1479,38 @@ class MonitorScreen {
     }
   }
 
-  /// Runs [action] against whichever instance the view is pointed at, on a
-  /// suspended terminal. Without a target there is nothing to act on.
-  Future<MonitorResult?> _runInstanceAction(InstanceModalAction action) async {
-    final String? target = _actionTarget();
-    if (target == null || _instanceOperationBlocked(target, action)) {
+  void _startCommand(
+    String target,
+    MonitorCommand command, {
+    bool shortcut = false,
+  }) {
+    final label =
+        command == MonitorCommand.restart &&
+            shortcut &&
+            _latestFor(target)?.state == RuntimeState.stopped
+        ? MonitorCommand.start.label
+        : command.label;
+    operations.start({
+      target: label,
+    }, () => runCommand(target, command, shortcut: shortcut));
+  }
+
+  Future<MonitorResult?> _runInstanceAction(
+    InstanceModalAction action, {
+    String? instance,
+  }) async {
+    final target = instance ?? _actionTarget();
+    if (target == null ||
+        _pending(target) ||
+        _instanceOperationBlocked(target, action)) {
+      return null;
+    }
+    final command = MonitorCommand.forButton(
+      action,
+      remote: _snapshot.view == MonitorView.remote,
+    );
+    if (command != null) {
+      _startCommand(target, command);
       return null;
     }
     final bool invalidated = await _suspended(
@@ -1340,36 +1522,40 @@ class MonitorScreen {
   Future<MonitorResult?> _runWorkspaceAction(
     WorkspaceModalAction action,
   ) async {
-    if (_groupedLocal && action == WorkspaceModalAction.newInstance) {
-      return _runGroupCreation(_creationConsumer());
-    }
-    final bool invalidated = await _suspended(
-      () => workspaceAction(action, _workspaceTarget()),
-    );
-    return invalidated ? const MonitorSwitchConsumer() : null;
-  }
-
-  ConsumerProfile _creationConsumer() {
-    final ConsumerProfile? focused = ConsumerProfile.parse(_focusedGroup);
-    if (focused != null) {
-      return focused;
-    }
-    final String? selected = _actionTarget();
-    return selected == null
-        ? ConsumerProfile.plugin
-        : _snapshot.consumerFor(selected);
-  }
-
-  String? _workspaceTarget() => _groupedLocal && _focusedGroup != null
-      ? '$groupNewHitPrefix$_focusedGroup'
-      : _actionTarget();
-
-  Future<MonitorResult?> _runGroupCreation(ConsumerProfile consumer) async {
-    final Future<void> Function(ConsumerProfile)? callback = createGroup;
-    if (callback == null) {
+    if (operations.busy &&
+        (action == WorkspaceModalAction.startAll ||
+            action == WorkspaceModalAction.stopAll ||
+            action == WorkspaceModalAction.wipe ||
+            action == WorkspaceModalAction.bulkActions)) {
+      _showNotice('Wait for the current server actions to finish');
       return null;
     }
-    final bool invalidated = await _suspended(() => callback(consumer));
+    if (action == WorkspaceModalAction.newInstance && newServerDialog != null) {
+      _clearPointer();
+      _newServer = newServerDialog!(_markDirty);
+      return null;
+    }
+    final target = action == WorkspaceModalAction.newInstance
+        ? null
+        : _actionTarget();
+    if (action == WorkspaceModalAction.stopAll && _groupedLocal) {
+      // Like Start all, keep this scoped to the selected consumer.
+      if (target == null || bulkAction == null) {
+        _showNotice('No running servers');
+        return null;
+      }
+      final snapshot = _snapshot;
+      final profile = snapshot.consumerFor(target);
+      final targets = snapshot.instances
+          .where((id) => snapshot.consumerFor(id) == profile)
+          .toList();
+      if (targets.any(_pending)) return null;
+      await bulkAction!(targets, InstanceBulkAction.stop, snapshot);
+      return null;
+    }
+    final bool invalidated = await _suspended(
+      () => workspaceAction(action, target),
+    );
     return invalidated ? const MonitorSwitchConsumer() : null;
   }
 
@@ -1386,10 +1572,19 @@ class MonitorScreen {
     final MonitorSnapshot snapshot = _snapshot;
     final List<String> targets = _selection.targets(snapshot);
     if (targets.isEmpty ||
+        targets.any(_pending) ||
         action != null &&
             !targets.any(
               (String target) => monitorBulkEligible(_snapshot, target, action),
             )) {
+      return null;
+    }
+    if (snapshot.view == MonitorView.local &&
+        action != null &&
+        action != InstanceBulkAction.delete) {
+      // Direct local power actions schedule silent work. Pickers and
+      // destructive confirmations still require the prompt layer.
+      await callback(targets, action, snapshot);
       return null;
     }
     final bool invalidated = await _suspended(
@@ -1399,11 +1594,15 @@ class MonitorScreen {
   }
 
   void _openInstanceModal(String? instance) {
-    if (instance == null || instance.isEmpty) {
+    if (instance == null || instance.isEmpty || _pending(instance)) {
       return;
     }
     _modal = InstanceModal(instance);
-    _modalSelectedId = null;
+    _modalSelectedId =
+        _latestFor(instance)?.state == RuntimeState.running &&
+            _snapshot.operationBlockReasonFor(instance) == null
+        ? instanceModalHitId(InstanceModalAction.console)
+        : null;
     _clearPointer();
   }
 
@@ -1443,6 +1642,14 @@ class MonitorScreen {
           _detailInstance = '';
           return null;
         case MonitorBackTarget.dashboard:
+          if (!_selection.isEmpty) {
+            _selection.clear();
+            return null;
+          }
+          if (_layout.listHidden) {
+            _layout.toggleList();
+            return null;
+          }
           return const MonitorQuit();
       }
     }
@@ -1462,8 +1669,8 @@ class MonitorScreen {
         _moveSelection(1);
         return null;
       case MonitorAction.open:
-        if (_groupedLocal && !_detailMode && _focusedGroup != null) {
-          return _runGroupCreation(_creationConsumer());
+        if (_groupedLocal && !_detailMode && _snapshot.instances.isEmpty) {
+          return _runWorkspaceAction(WorkspaceModalAction.newInstance);
         }
         // What `enter` used to hand back to the caller is now a card drawn
         // over this frame: same actions, without leaving the dashboard.
@@ -1509,6 +1716,11 @@ class MonitorScreen {
         return _runQuickAction(action);
       case MonitorAction.newInstance:
         return _runWorkspaceAction(WorkspaceModalAction.newInstance);
+      case MonitorAction.projects:
+        return _runWorkspaceAction(WorkspaceModalAction.projects);
+      case MonitorAction.attention:
+        if (!_groupedLocal) return null;
+        return _runWorkspaceAction(WorkspaceModalAction.attention);
       case MonitorAction.buildMenu:
         if (!_detailMode && !_selection.isEmpty) return _runBulkAction(null);
         return _runWorkspaceAction(monitorBuildShortcutAction(_snapshot.view));
@@ -1550,25 +1762,181 @@ class MonitorScreen {
     return _selectedInstance;
   }
 
-  MonitorResult? _updateAction() {
-    final MonitorUpdate? updater = update;
-    if (updater == null || updater.state == MonitorUpdateState.checking) {
+  void _openFailure() {
+    if (_lastFailure case final message?) {
+      _clearPointer();
+      _palette = CommandPalette.message(message);
+    }
+  }
+
+  List<PaletteEntry> _commands({required bool help}) {
+    final remote = _snapshot.view == MonitorView.remote;
+    final target = _actionTarget();
+    final flags = _snapshot.flagsFor(target ?? '');
+    final checked = !_selection.isEmpty && !_detailMode;
+    final buttons = target == null || _pending(target)
+        ? const <ButtonSpec>[]
+        : monitorMenuButtons(
+            InstanceModal(target),
+            remote: remote,
+            latest: _latestFor(target),
+            locked: flags.locked,
+            isolated: flags.isolated,
+            instanceBlocked: _snapshot.operationBlockReasonFor(target) != null,
+          ).toList();
+    return [
+      if (help) ...[
+        const PaletteEntry('', 'Find a command', 'Ctrl+K'),
+        const PaletteEntry('', 'Shortcuts', '?'),
+        if (!_detailMode) const PaletteEntry('', 'Move selection', '↑ ↓'),
+        const PaletteEntry('', 'Back one level', 'Esc'),
+        const PaletteEntry('', 'Quit', 'q'),
+        const PaletteEntry('', 'Redraw', 'R'),
+        if (!_detailMode) ...[
+          const PaletteEntry('', 'Check server', 'v'),
+          const PaletteEntry('', 'Select or clear all', 'a'),
+          const PaletteEntry('', 'Clear checks', 'x'),
+          if (!remote) const PaletteEntry('', 'Make primary', 'Space'),
+          const PaletteEntry('', 'Delete with confirmation', 'Del / ⌫'),
+          if (checked) const PaletteEntry('', 'Selected actions', 'b'),
+          if (!remote) const PaletteEntry('', 'Resume builds', 'z'),
+        ],
+        const PaletteEntry('', 'Stop server or checked rows', 'S'),
+        const PaletteEntry('', 'Force stop', 'X'),
+        const PaletteEntry('', 'Open console', 'O'),
+        const PaletteEntry('', 'Stopped server', '○'),
+      ],
+      if (target != null && !_detailMode)
+        const PaletteEntry(actDetailHitId, 'Server details', 'd'),
+      if (target != null && !_pending(target))
+        const PaletteEntry(actMoreHitId, 'Server actions', 'Enter'),
+      if (!help && target != null)
+        for (final button in buttons)
+          if (!button.danger && button.id != actDetailHitId)
+            PaletteEntry(
+              button.id,
+              button.label,
+              switch (instanceModalActionForId(button.id)) {
+                InstanceModalAction.console => 'O',
+                InstanceModalAction.stop when !checked => 'S',
+                InstanceModalAction.makeActive => 'Space',
+                _ => '',
+              },
+            ),
+      if (_lastFailure != null)
+        const PaletteEntry(failureHitId, 'Last error', 'f'),
+      if (!_detailMode) ...[
+        const PaletteEntry(wsNewHitId, 'New server', '+ / n'),
+        if (fitsStackedDashboard(_lastColumns, _lastLines) &&
+            _snapshot.instances.isNotEmpty)
+          PaletteEntry(
+            serverListHitId,
+            _layout.listHidden ? 'Show server list' : 'Hide server list',
+            'h',
+          ),
+        const PaletteEntry(wsMoreHitId, 'Workspace', 'w'),
+        if (!remote) const PaletteEntry(wsConsolesHitId, 'All consoles', 'g'),
+        if (remote) const PaletteEntry(wsConnectHitId, 'Connection', 'c'),
+        if (!remote) const PaletteEntry('attention', 'Build issues', '!'),
+        if (checked && !help)
+          const PaletteEntry('checked', 'Selected actions', 'b'),
+        if (update != null)
+          const PaletteEntry(updateHitId, 'Check for updates', 'u'),
+      ],
+      const PaletteEntry(wsProjectsHitId, 'Projects', 'p'),
+      const PaletteEntry(rangeHitId, 'Cycle chart range', 'r'),
+      PaletteEntry(
+        viewSwitchHitId,
+        remote ? 'Local servers' : 'Remote servers',
+        'Tab',
+      ),
+      if (!help)
+        for (final button in monitorMenuButtons(
+          const WorkspaceModal(),
+          remote: remote,
+          networks: _groupedLocal || _snapshot.consumerName == 'plugin',
+        ))
+          if (!button.danger &&
+              ![
+                WorkspaceModalAction.projects,
+                WorkspaceModalAction.connect,
+                WorkspaceModalAction.startAll,
+                WorkspaceModalAction.stopAll,
+              ].contains(workspaceModalActionForId(button.id)))
+            PaletteEntry(button.id, button.label),
+      if (help && (!checked || _detailMode))
+        PaletteEntry(
+          '',
+          remote ? 'Remote bulk actions' : 'Build and tuning',
+          'b',
+        ),
+      if (!help) const PaletteEntry(shortcutsHitId, 'Keyboard shortcuts', '?'),
+    ];
+  }
+
+  void _openPalette({bool help = false}) {
+    _clearPointer();
+    _paletteTarget = _actionTarget();
+    _palette = CommandPalette(
+      _commands(help: help),
+      title: help
+          ? 'Shortcuts'
+          : _paletteTarget == null
+          ? 'Commands'
+          : 'Commands / ${_snapshot.displayNameFor(_paletteTarget!)}',
+      reference: help,
+    );
+  }
+
+  Future<MonitorResult?> _dispatchCommand(String id) async {
+    // A sweep can remove the focused server or change its eligible actions
+    // while the search is open. Never transfer the command to its neighbour.
+    if (_paletteTarget != _actionTarget() ||
+        !_commands(help: false).any((entry) => entry.id == id)) {
+      _showNotice('Selection changed · choose the command again');
       return null;
     }
-    if (updater.state == MonitorUpdateState.available ||
-        updater.state == MonitorUpdateState.development ||
-        updater.state == MonitorUpdateState.unsupported ||
-        updater.state == MonitorUpdateState.failed) {
-      return const MonitorUpdateRequested();
+    final action = instanceModalActionForId(id);
+    if (action != null) {
+      return _runInstanceAction(action, instance: _paletteTarget);
     }
-    unawaited(updater.check());
+    final workspace = workspaceModalActionForId(id);
+    if (workspace != null) return _runWorkspaceAction(workspace);
+    if (id == 'attention') return _handleAction(MonitorAction.attention);
+    if (id == 'checked') return _runBulkAction(null);
+    return _activateBase(id);
+  }
+
+  MonitorResult? _updateAction() {
+    final updater = update;
+    if (updater == null) return null;
+    switch (updater.state) {
+      case MonitorUpdateState.available:
+        return const MonitorUpdateRequested();
+      case MonitorUpdateState.development:
+        _showNotice('Development build · update with ./start.sh');
+      case MonitorUpdateState.unsupported:
+        _showNotice('No release for this platform');
+      case MonitorUpdateState.checking:
+        _showNotice('Checking for updates');
+      default:
+        unawaited(
+          updater.check().then((_) {
+            if (updater.state == MonitorUpdateState.current) {
+              _showNotice('Up to date');
+            }
+            if (updater.state == MonitorUpdateState.failed) {
+              _showNotice('Update check failed · u retry');
+            }
+            _markDirty();
+          }),
+        );
+    }
     return null;
   }
 
   Future<MonitorResult?> _runQuickAction(MonitorAction action) async {
-    final String? target = action == MonitorAction.consolesGrid
-        ? _workspaceTarget()
-        : _actionTarget();
+    final String? target = _actionTarget();
     // The consoles grid is a workspace-level view, not a per-instance
     // command: it opens with or without a selection, and the name is only a
     // hint about which pane to focus. Every other quick action needs a
@@ -1578,6 +1946,14 @@ class MonitorScreen {
     }
     if (target != null && _quickOperationBlocked(target, action)) {
       return null;
+    }
+    if (target != null && action != MonitorAction.consolesGrid) {
+      if (_pending(target)) return null;
+      final command = MonitorCommand.forKey(action);
+      if (command != null) {
+        _startCommand(target, command, shortcut: true);
+        return null;
+      }
     }
     final bool invalidated = await _suspended(
       () => quickAction(target ?? '', action),
@@ -1613,6 +1989,9 @@ class MonitorScreen {
     };
   }
 
+  Future<T> withPromptLayer<T>(Future<T> Function() flow) =>
+      PromptLayer.over(_workspaceRows, flow);
+
   /// Hands the terminal back for [flow] and takes it again afterwards.
   ///
   /// The restore half runs in a `finally`, so a flow that throws still
@@ -1620,12 +1999,11 @@ class MonitorScreen {
   Future<bool> _suspended(Future<void> Function() flow) async {
     final TermIo io = TermIo.instance;
     bool invalidated = false;
+    _motion.stop();
     await _releaseTerminal(io);
     try {
-      await suspend(flow);
+      await withPromptLayer(() => suspend(flow));
     } finally {
-      _detailMode = false;
-      _detailInstance = '';
       await _takeTerminal(io);
       // Whatever the flow drew is gone with the alternate screen swap, and
       // anything typed at it must not reach the dashboard as commands. The

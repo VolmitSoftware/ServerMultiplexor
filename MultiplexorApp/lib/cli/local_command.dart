@@ -85,7 +85,8 @@ class LocalCommand {
         throw FormatException('Option specified more than once: --$key');
       }
       String? value = equals < 0 ? null : token.substring(equals + 1);
-      if (_booleanOptions.contains(key)) {
+      if (_booleanOptions.contains(key) ||
+          (keyPath == 'projects limits' && key == 'auto')) {
         if (value != null && value != 'true' && value != 'false') {
           throw FormatException('--$key expects true or false');
         }

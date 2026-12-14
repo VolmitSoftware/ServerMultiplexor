@@ -558,6 +558,29 @@ void main() {
     },
   );
 
+  test(
+    'Ice destinations accept a click across the full height of Save',
+    () async {
+      final theme = MonitorTheme.detect(
+        env: {'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
+        isTty: true,
+      );
+      final saved = await _run(
+        [
+          const TermEvent(TermEventKind.mouseDown, row: 32, col: 54),
+          const TermEvent(TermEventKind.mouseUp, row: 34, col: 54),
+          _escape,
+        ],
+        columns: 120,
+        lines: 36,
+        theme: theme,
+      );
+      expect(saved.result?.arguments, _savedArguments);
+      expect(saved.terminal.frames.first, contains(theme.primaryButton));
+      expect(saved.terminal.frames.first, contains(theme.selectionBar));
+    },
+  );
+
   test('all editable fields fit together at 48 columns and 14 rows', () async {
     for (bool newDestination in <bool>[false, true]) {
       _Outcome outcome = await _run(
@@ -844,6 +867,7 @@ Future<_Outcome> _run(
   bool canDeliver = false,
   int columns = 80,
   int lines = 24,
+  MonitorTheme? theme,
   ProjectDirectoryPicker? directoryPicker,
   List<ProjectRemoteConnection> connections = const <ProjectRemoteConnection>[],
   ProjectServerPicker? pickServer,
@@ -855,7 +879,7 @@ Future<_Outcome> _run(
     newDestination: newDestination,
     canDeliver: canDeliver,
     terminal: terminal,
-    theme: MonitorTheme.plainAscii(),
+    theme: theme ?? MonitorTheme.plainAscii(),
     directoryPicker: directoryPicker,
     connections: connections,
     activeConnection: connections.firstOrNull?.id,

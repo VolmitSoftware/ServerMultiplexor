@@ -66,8 +66,10 @@ class MonitorSnapshot {
     this.networkRows = const <String, MonitorNetworkRow>{},
     this.networkTopologyStale = false,
     this.groupedLocal = false,
+    this.projectSummary,
     this.instanceConsumers = const <String, ConsumerProfile>{},
     this.primaryInstances = const <String>{},
+    this.pending = const {},
   });
 
   /// Instance names in display order.
@@ -78,8 +80,12 @@ class MonitorSnapshot {
   final Map<String, MonitorNetworkRow> networkRows;
   final bool networkTopologyStale;
   final bool groupedLocal;
+  final String? projectSummary;
   final Map<String, ConsumerProfile> instanceConsumers;
   final Set<String> primaryInstances;
+
+  /// UI progress by stable identity. Never folded into sampled history.
+  final Map<String, String> pending;
 
   ConsumerProfile consumerFor(String instance) =>
       instanceConsumers[instance] ??
@@ -162,28 +168,32 @@ class MonitorSnapshot {
       view == MonitorView.remote && consumerName == 'remote:not connected';
 
   /// This snapshot with every history cut to [monitorHistorySince] `start`.
-  MonitorSnapshot windowed(DateTime start) => MonitorSnapshot(
-    instances: instances,
-    history: <String, List<MetricSample>>{
-      for (final MapEntry<String, List<MetricSample>> entry in history.entries)
-        entry.key: monitorHistorySince(entry.value, start),
-    },
-    consumerName: consumerName,
-    flags: flags,
-    activeInstance: activeInstance,
-    view: view,
-    displayNames: displayNames,
-    advertisedEndpoints: advertisedEndpoints,
-    bindEndpoints: bindEndpoints,
-    operationBlockReasons: operationBlockReasons,
-    captureError: captureError,
-    lastSuccessfulCapture: lastSuccessfulCapture,
-    networkRows: networkRows,
-    networkTopologyStale: networkTopologyStale,
-    groupedLocal: groupedLocal,
-    instanceConsumers: instanceConsumers,
-    primaryInstances: primaryInstances,
-  );
+  MonitorSnapshot windowed(DateTime start, {Map<String, String>? pending}) =>
+      MonitorSnapshot(
+        pending: pending ?? this.pending,
+        instances: instances,
+        history: <String, List<MetricSample>>{
+          for (final MapEntry<String, List<MetricSample>> entry
+              in history.entries)
+            entry.key: monitorHistorySince(entry.value, start),
+        },
+        consumerName: consumerName,
+        flags: flags,
+        activeInstance: activeInstance,
+        view: view,
+        displayNames: displayNames,
+        advertisedEndpoints: advertisedEndpoints,
+        bindEndpoints: bindEndpoints,
+        operationBlockReasons: operationBlockReasons,
+        captureError: captureError,
+        lastSuccessfulCapture: lastSuccessfulCapture,
+        networkRows: networkRows,
+        networkTopologyStale: networkTopologyStale,
+        groupedLocal: groupedLocal,
+        projectSummary: projectSummary,
+        instanceConsumers: instanceConsumers,
+        primaryInstances: primaryInstances,
+      );
 }
 
 List<String> _endpointList(String? encoded) {

@@ -461,15 +461,17 @@ class TermIo {
   ///
   /// [deferSignalExit] holds off SIGINT and SIGTERM while a caller finishes
   /// its own cleanup. A hangup never waits: the terminal is already gone.
-  void installSignalRestore() {
+  /// Returns true if the caller installed the watch and owns its cleanup.
+  bool installSignalRestore() {
     if (_signalSubs.isNotEmpty) {
-      return;
+      return false;
     }
     _watchSignal(ProcessSignal.sigint, 130, deferrable: true);
     if (!Platform.isWindows) {
       _watchSignal(ProcessSignal.sigterm, 143, deferrable: true);
     }
     _watchSignal(ProcessSignal.sighup, 129, deferrable: false);
+    return true;
   }
 
   void _watchSignal(

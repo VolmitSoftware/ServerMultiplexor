@@ -188,6 +188,62 @@ String _buildBottomBorder({
   return _forceWidth(buffer.toString(), width);
 }
 
+/// Flat section with two-column gutters. Keeps the same row and column
+/// offsets as a panel so pointer targets work in monochrome terminals too.
+List<String> renderSection({
+  required String title,
+  required List<String> content,
+  required int width,
+  required MonitorTheme theme,
+  String? badge,
+  String? styledBadge,
+  String? footer,
+  PanelEmphasis emphasis = PanelEmphasis.normal,
+  bool shaded = false,
+}) {
+  if (theme.panel.isEmpty || width < 8) {
+    return renderPanel(
+      title: title,
+      content: content,
+      width: width,
+      theme: theme,
+      badge: badge,
+      styledBadge: styledBadge,
+      footer: footer,
+      emphasis: emphasis,
+    );
+  }
+  final inner = width - 4;
+  final background = shaded ? theme.panel : theme.canvas;
+  final tone = switch (emphasis) {
+    PanelEmphasis.normal => theme.textStrong,
+    PanelEmphasis.active => theme.accent,
+    PanelEmphasis.danger => theme.danger,
+  };
+  final badgeText = styledBadge ?? theme.paint(badge ?? '', theme.muted);
+  final right = Ansi.visibleLength(badgeText) + 4 <= inner ? badgeText : '';
+  final available = inner - Ansi.visibleLength(right);
+  final heading = theme.paint(
+    Ansi.ellipsize(
+      title,
+      right.isEmpty ? available : available - 2,
+      theme.glyphs.ellipsis,
+    ),
+    '${theme.bold}$tone',
+  );
+  String row(String text) =>
+      theme.surface('  ${_forceWidth(text, inner)}  ', background);
+  return [
+    row('${_forceWidth(heading, available)}$right'),
+    for (final line in content) row(line),
+    row(
+      footer == null
+          ? theme.paint(theme.glyphs.frameH * inner, theme.divider)
+          : theme.paint(footer, theme.muted),
+    ),
+  ];
+}
+
 /// Pads or clips every row of [block] to exactly [width] visible columns.
 List<String> padBlock(List<String> block, int width) {
   final int safeWidth = width < 0 ? 0 : width;

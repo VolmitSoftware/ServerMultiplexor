@@ -24,6 +24,8 @@ enum MonitorAction {
   console,
   consolesGrid,
   newInstance,
+  projects,
+  attention,
   buildMenu,
   workspaceCard,
   update,
@@ -124,6 +126,7 @@ MonitorAction monitorActionForEvent(
     case TermEventKind.mouseUp:
     case TermEventKind.mouseMove:
     case TermEventKind.cursorReport:
+    case TermEventKind.ctrlK:
     case TermEventKind.unknown:
       return MonitorAction.none;
   }
@@ -134,13 +137,15 @@ MonitorAction _charAction(String char) => switch (char) {
   'v' => MonitorAction.toggleSelection,
   'a' => MonitorAction.selectAll,
   'x' => MonitorAction.clearSelection,
-  'd' => MonitorAction.detail,
+  'd' || 'D' => MonitorAction.detail,
   'R' => MonitorAction.repaint,
   'S' => MonitorAction.stop,
   'X' => MonitorAction.kill,
   'O' => MonitorAction.console,
   'g' || 'G' => MonitorAction.consolesGrid,
-  'n' => MonitorAction.newInstance,
+  'n' || '+' => MonitorAction.newInstance,
+  'p' => MonitorAction.projects,
+  '!' => MonitorAction.attention,
   'b' => MonitorAction.buildMenu,
   'w' => MonitorAction.workspaceCard,
   'u' => MonitorAction.update,

@@ -22,7 +22,6 @@ enum MonitorHitKind {
 const String serverHitPrefix = 'server:';
 
 const String serverCheckHitPrefix = 'check:';
-const String groupNewHitPrefix = 'group:new:';
 const String primaryHitPrefix = 'primary:';
 const String selectAllHitId = 'selection:all';
 const String clearSelectionHitId = 'selection:clear';
@@ -35,12 +34,15 @@ const String bulkDeleteHitId = 'bulk:delete';
 /// panel's badge — clicking it cycles the chart window, exactly as `r` does.
 const String rangeHitId = 'range';
 
-/// The clickable `TAB REMOTE` / `TAB LOCAL` label in the header. It switches
-/// providers through the same route as the Tab key.
+/// The inactive provider label switches views just like the Tab key.
 const String viewSwitchHitId = 'view:switch';
+const String serverListHitId = 'view:server-list';
 
 /// Opens the current provider's workspace card without switching views.
 const String workspaceHeaderHitId = 'workspace:open';
+const commandsHitId = 'app:commands';
+const shortcutsHitId = 'app:shortcuts';
+const failureHitId = 'app:failure';
 const String updateHitId = 'app:update';
 
 /// The selection action bar's button ids: what the chips over the selected
@@ -48,7 +50,6 @@ const String updateHitId = 'app:update';
 /// `monitor_screen.dart` dispatches on them, so — like [serverHitPrefix] —
 /// emitter and dispatcher name every one of them from here and cannot drift
 /// apart on a spelling.
-const String actStartHitId = 'act:start';
 const String actStopHitId = 'act:stop';
 const String actRestartHitId = 'act:restart';
 const String actConsoleHitId = 'act:console';
@@ -77,7 +78,6 @@ const List<String> monitorBarHitIds = <String>[
   viewSwitchHitId,
   workspaceHeaderHitId,
   updateHitId,
-  actStartHitId,
   actStopHitId,
   actRestartHitId,
   actConsoleHitId,
@@ -97,7 +97,7 @@ const List<String> monitorBarHitIds = <String>[
   wsMoreHitId,
 ];
 
-/// A single clickable region within a rendered frame: terminal row [row],
+/// A clickable region centered on its label [row] with [height] rows and
 /// half-open column range `[colStart, colEnd)` (both 0-based), identified by
 /// [id] and typed by [kind] so a caller can dispatch on what was clicked
 /// without string-matching the id.
@@ -108,10 +108,13 @@ class MonitorHitbox {
     required this.colStart,
     required this.colEnd,
     required this.kind,
+    this.height = 1,
   });
 
   final String id;
   final int row;
+  final int height;
+  int get top => row - height ~/ 2;
   final int colStart;
   final int colEnd;
   final MonitorHitKind kind;
@@ -126,8 +129,7 @@ class MonitorFrame {
   final List<MonitorHitbox> hitboxes;
 }
 
-/// The id of the topmost hitbox in [hitboxes] whose [MonitorHitbox.row]
-/// equals [row] and whose column range `[colStart, colEnd)` contains [col].
+/// The id of the topmost hitbox containing the given cell.
 ///
 /// [hitboxes] is searched last-to-first, so when two hitboxes overlap the
 /// one added later — the one drawn on top — wins, mirroring how overlapping
@@ -139,7 +141,10 @@ String? hitTest(
 }) {
   for (int index = hitboxes.length - 1; index >= 0; index--) {
     final MonitorHitbox box = hitboxes[index];
-    if (box.row == row && col >= box.colStart && col < box.colEnd) {
+    if (row >= box.top &&
+        row < box.top + box.height &&
+        col >= box.colStart &&
+        col < box.colEnd) {
       return box.id;
     }
   }

@@ -4,6 +4,8 @@ import '../../utils/native_directory_picker.dart';
 import '../../utils/terminal/ansi.dart';
 import '../../utils/terminal/button.dart';
 import '../../utils/terminal/frame_patch.dart';
+import '../../utils/terminal/nebula.dart';
+import '../../utils/prompt/prompt_layer.dart';
 import '../../utils/terminal/panel.dart';
 import '../../utils/terminal/term_events.dart';
 import '../../utils/terminal/term_io.dart';
@@ -121,6 +123,7 @@ class ProjectDestinationEditor {
   int _pendingSelection = -1;
   String? _pressed;
   String? _previousFrame;
+  final _motion = Stopwatch();
   int _lastWidth = 0;
   int _lastHeight = 0;
   bool _active = false;
@@ -205,6 +208,7 @@ class ProjectDestinationEditor {
     _previousFrame = null;
     try {
       _terminal.activate();
+      _motion.start();
       while (_active) {
         _render();
         TermEvent? event = _terminal.readEventTimeout(
@@ -217,6 +221,7 @@ class ProjectDestinationEditor {
       _active = false;
     } finally {
       _active = false;
+      _motion.stop();
       _terminal.restore();
     }
     return _result;
@@ -485,8 +490,9 @@ class ProjectDestinationEditor {
     }
     _terminal.restore();
     try {
-      ProjectRemotePick? picked = await pick(
-        _connection.isEmpty ? null : _connection,
+      ProjectRemotePick? picked = await PromptLayer.over(
+        _previousFrame?.split('\n') ?? const [],
+        () => pick(_connection.isEmpty ? null : _connection),
       );
       if (picked != null) {
         _connection = picked.connection;
@@ -773,7 +779,7 @@ class ProjectDestinationEditor {
     List<String> lines = <String>[
       _theme.paint(
         'MULTIPLEXOR / DESTINATIONS',
-        '${_theme.bold}${_theme.textStrong}',
+        '${_theme.bold}${_theme.accent}',
       ),
     ];
     if (width < 48 || height < 14) {
@@ -797,12 +803,27 @@ class ProjectDestinationEditor {
       int formOffset = lateral ? savedWidth + 1 : 0;
       int formWidth = width - formOffset;
       List<_DestinationField> formFields = _formFields;
-      List<String> form = renderPanel(
+      final spacious = height >= 20 && _theme.panel.isNotEmpty;
+      final stride = spacious
+          ? ((height - 10) ~/ formFields.length).clamp(1, 3)
+          : 1;
+      final fields = <String>[];
+      for (final field in formFields) {
+        for (int i = 0; i < stride; i++) {
+          final line = i == (stride - 1) ~/ 2
+              ? _fieldLine(field, formWidth - 4)
+              : '';
+          fields.add(
+            _focus == field
+                ? _theme.surface(_fit(line, formWidth - 4), _theme.selectionBar)
+                : line,
+          );
+        }
+      }
+      List<String> form = renderSection(
         title: _selected < 0 ? 'NEW LOCATION' : 'EDIT LOCATION',
         badge: _dirty ? 'unsaved' : null,
-        content: formFields
-            .map((_DestinationField field) => _fieldLine(field, formWidth - 4))
-            .toList(growable: false),
+        content: fields,
         width: formWidth,
         theme: _theme,
         emphasis: PanelEmphasis.active,
@@ -810,7 +831,7 @@ class ProjectDestinationEditor {
       for (int index = 0; index < formFields.length; index++) {
         _DestinationField field = formFields[index];
         if (!_fields.contains(field)) continue;
-        _hits[index + 3] = <ButtonSpan>[
+        final spans = <ButtonSpan>[
           ButtonSpan(
             id: 'field:${field.name}',
             colStart: formOffset + 2,
@@ -823,10 +844,16 @@ class ProjectDestinationEditor {
           if (field == _DestinationField.address && _kind == 'directory')
             ButtonSpan(id: 'browse', colStart: width - 10, colEnd: width - 3),
         ];
+        for (int i = 0; i < stride; i++) {
+          _hits[index * stride + 3 + i] = List.of(spans);
+        }
       }
       if (lateral) {
+        final savedStride = _destinations.length * stride <= fields.length
+            ? stride
+            : 1;
         int capacity = math.min(
-          math.max(5, height - 9),
+          math.max(1, (height - (spacious ? 10 : 9)) ~/ savedStride),
           math.max(5, _destinations.length),
         );
         int start = math.max(0, _selected - capacity + 1);
@@ -837,27 +864,37 @@ class ProjectDestinationEditor {
           index++
         ) {
           String name = projectText(_destinations[index]['name']);
-          saved.add(
-            _theme.paint(
-              '${index == _selected ? '>' : ' '} $name',
-              index == _selected ? _theme.accent : _theme.text,
-            ),
+          final label = _theme.paint(
+            '${index == _selected ? '>' : ' '} $name',
+            index == _selected ? _theme.accent : _theme.text,
           );
-          _hits
-              .putIfAbsent(saved.length + 2, () => <ButtonSpan>[])
-              .add(
-                ButtonSpan(
-                  id: 'saved:$index',
-                  colStart: 2,
-                  colEnd: savedWidth - 2,
-                ),
-              );
+          for (int i = 0; i < savedStride; i++) {
+            final line = i == (savedStride - 1) ~/ 2 ? label : '';
+            saved.add(
+              index == _selected
+                  ? _theme.surface(
+                      _fit(line, savedWidth - 4),
+                      _theme.selectionBar,
+                    )
+                  : line,
+            );
+            _hits
+                .putIfAbsent(saved.length + 2, () => <ButtonSpan>[])
+                .add(
+                  ButtonSpan(
+                    id: 'saved:$index',
+                    colStart: 2,
+                    colEnd: savedWidth - 2,
+                  ),
+                );
+          }
         }
         if (saved.isEmpty) saved.add('No saved locations.');
-        while (saved.length < 5) {
+        while (saved.length < math.max(5, fields.length)) {
           saved.add('');
         }
-        List<String> savedPanel = renderPanel(
+        List<String> savedPanel = renderSection(
+          shaded: true,
           title: 'SAVED / ${_destinations.length}',
           content: saved,
           width: savedWidth,
@@ -875,6 +912,11 @@ class ProjectDestinationEditor {
         }
       } else {
         lines.addAll(form);
+      }
+      if (spacious) {
+        while (lines.length < height - 6) {
+          lines.add('');
+        }
       }
       String message = _pending == _DestinationPending.remove
           ? 'Remove $_name? Destination files stay unchanged. y/n'
@@ -941,33 +983,36 @@ class ProjectDestinationEditor {
                 enabled: _deliverEnabled,
               ),
             ];
-      ButtonRowRender actions = layoutButtonRow(
+      final actions = layoutActions(
+        primaryId: _pending == null ? 'save' : 'keep',
+        tall: spacious,
         buttons: buttons,
         width: width,
         theme: _theme,
         showShortcuts: width >= 64,
         pressedId: _pressed,
-        indent: 0,
       );
-      _hits[lines.length] = actions.spans;
-      lines.add(actions.row);
-      // Key hints go first when a tall form leaves no room for them.
-      for (String hint in <String>[
-        _kind == 'directory'
-            ? 'Tab field  Enter edit  f / [...]: choose folder'
-            : 'Tab: field  Enter: edit  left/right: cycle',
-        'a New  s Save  r Remove  d Deliver  q Back',
-      ]) {
-        if (lines.length < height) lines.add(hint);
+      for (final row in actions) {
+        _hits[lines.length] = row.spans;
+        lines.add(row.row);
+      }
+      if (lines.length < height && _pending == null) {
+        final hint = _kind == 'directory'
+            ? 'Tab field   Enter edit   f choose folder'
+            : 'Tab field   Enter edit   ← → cycle';
+        lines.add(_theme.paint(hint, _theme.muted));
       }
     }
     while (lines.length < height) {
       lines.add('');
     }
-    String next = lines
+    final rows = lines
         .take(height)
-        .map((String line) => _fit(line, width))
-        .join('\n');
+        .map((String line) => _theme.surface(_fit(line, width), _theme.canvas))
+        .toList(growable: false);
+    final tick =
+        _motion.elapsedMilliseconds ~/ NebulaLayer.interval.inMilliseconds;
+    final next = NebulaLayer(rows, width, _theme).rowsAt(tick).join('\n');
     String patch = renderTerminalPatch(
       previous: _previousFrame,
       next: next,

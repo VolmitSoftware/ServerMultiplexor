@@ -229,12 +229,26 @@ class ProjectDeployment {
       }
     }
     if (configured['kind'] == 'remote') {
-      return _gates
-          .putIfAbsent(
-            'remote:${configured['connection']}:${configured['server']}',
-            AsyncGate.new,
-          )
-          .run(() => _deployRemote(runId, configured, targets, preview));
+      // The panel server identifier is independent of destination and
+      // connection aliases. Share this lock with concurrent CLI deliveries.
+      final server = configured['server'] as String;
+      return _gates.putIfAbsent('remote:$server', AsyncGate.new).run(() async {
+        if (preview) return _deployRemote(runId, configured, targets, true);
+        final lockPath = p.join(
+          store.directory.path,
+          'deployment-locks',
+          '${projectDigest(server)}.lock',
+        );
+        _regularFileOrMissing(lockPath);
+        File(lockPath).parent.createSync(recursive: true);
+        final lock = File(lockPath).openSync(mode: FileMode.append);
+        try {
+          await lock.lock(FileLock.blockingExclusive);
+          return await _deployRemote(runId, configured, targets, false);
+        } finally {
+          lock.closeSync();
+        }
+      });
     }
     Map<String, Object?> resolved = await _resolve(
       configured,
@@ -254,7 +268,7 @@ class ProjectDeployment {
       bool locked = false;
       bool preserveStage = false;
       try {
-        await lock.lock(FileLock.exclusive);
+        await lock.lock(FileLock.blockingExclusive);
         locked = true;
         resolved = await _resolve(configured, checkRuntime: true);
         if (resolved['path'] != directory) {

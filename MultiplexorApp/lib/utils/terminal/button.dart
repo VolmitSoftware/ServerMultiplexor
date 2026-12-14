@@ -189,3 +189,151 @@ ButtonRowRender layoutButtonRow({
   );
   return ButtonRowRender(row: row, spans: spans);
 }
+
+/// A three-row dashboard control. All three rows share the same hit area.
+List<String> renderActionButton({
+  required ButtonSpec button,
+  required String key,
+  required String text,
+  required int width,
+  required MonitorTheme theme,
+  required bool primary,
+  required bool active,
+}) {
+  final glyphs = theme.glyphs;
+  final paint = theme.paint;
+  final slot = width;
+  if (slot < 3) return List.filled(3, ' ' * slot);
+  final fill = primary && button.enabled && theme.primaryButton.isNotEmpty;
+  final ink = !button.enabled
+      ? theme.faint
+      : button.danger
+      ? theme.danger
+      : active
+      ? theme.accent
+      : theme.frame;
+  final useKey = key.isNotEmpty && key.length + text.length + 3 <= slot;
+  final keyGap = key.length + text.length + 4 <= slot ? '  ' : ' ';
+  final label =
+      (useKey
+          ? paint(
+              '$key$keyGap',
+              button.enabled ? '${theme.bold}${theme.accent}' : ink,
+            )
+          : '') +
+      paint(text, !button.enabled || button.danger ? ink : theme.textStrong);
+  final centered = Ansi.padVisible(
+    Ansi.ellipsize(
+      ' ' * ((slot - 2 - Ansi.visibleLength(label)) ~/ 2).clamp(0, slot) +
+          label,
+      slot - 2,
+      glyphs.ellipsis,
+    ),
+    slot - 2,
+  );
+  final corners = glyphs.isAscii ? '++++' : '╭╮╰╯';
+  final edge = glyphs.frameH * (slot - 2);
+  final outline = [
+    paint('${corners[0]}$edge${corners[1]}', ink),
+    paint(glyphs.frameV, ink) + centered + paint(glyphs.frameV, ink),
+    paint('${corners[2]}$edge${corners[3]}', ink),
+  ];
+
+  return List.generate(3, (j) {
+    return fill
+        ? paint(
+            j == 1 ? ' ${Ansi.strip(centered)} ' : ' ' * slot,
+            '${theme.bold}${active ? theme.selectionBar : theme.primaryButton}',
+          )
+        : active && button.enabled
+        ? theme.surface(outline[j], theme.selectionBar)
+        : outline[j];
+  });
+}
+
+/// Lays out actions in a compact strip or spreads the available space
+/// between full-height buttons, keeping the shortcut and its label together.
+List<ButtonRowRender> layoutActions({
+  required List<ButtonSpec> buttons,
+  required int width,
+  required MonitorTheme theme,
+  required bool tall,
+  required bool showShortcuts,
+  required String primaryId,
+  String? pressedId,
+}) {
+  if (!tall) {
+    return [
+      layoutButtonRow(
+        buttons: buttons,
+        width: width,
+        theme: theme,
+        showShortcuts: showShortcuts,
+        pressedId: pressedId,
+        indent: 0,
+      ),
+    ];
+  }
+  int minimum(ButtonSpec button) =>
+      Ansi.visibleLength(button.labelFor(showShortcut: showShortcuts)) + 4;
+  int spare = width + 1;
+  final shown = <ButtonSpec>[];
+  for (final button in buttons) {
+    if (minimum(button) + 1 > spare) break;
+    spare -= minimum(button) + 1;
+    shown.add(button);
+  }
+  final gap = spare >= 2 * shown.length ? 3 : 1;
+  spare -= (gap - 1) * (shown.length - 1);
+  final spans = <ButtonSpan>[];
+  final rows = List.filled(3, '');
+  int x = 0;
+  for (final button in shown) {
+    final slot = minimum(button) + (spare ~/ shown.length).clamp(0, 12);
+    final cells = renderActionButton(
+      button: button,
+      key: showShortcuts ? button.shortcut ?? '' : '',
+      text: button.label,
+      width: slot,
+      theme: theme,
+      primary: button.id == primaryId,
+      active: pressedId == button.id,
+    );
+    for (int i = 0; i < rows.length; i++) {
+      rows[i] = Ansi.padVisible(rows[i], x) + cells[i];
+    }
+    if (button.enabled) {
+      spans.add(ButtonSpan(id: button.id, colStart: x, colEnd: x + slot));
+    }
+    x += slot + gap;
+  }
+  return [
+    for (final row in rows)
+      ButtonRowRender(row: Ansi.padVisible(row, width), spans: spans),
+  ];
+}
+
+/// Shared disclosure for project branches and dashboard groups.
+List<String> renderTreeToggle({
+  required bool expanded,
+  required bool pressed,
+  required bool tall,
+  required MonitorTheme theme,
+}) {
+  final ascii = theme.glyphs.isAscii;
+  final sign = expanded ? (ascii ? '-' : '−') : '+';
+  final rows = theme.panel.isEmpty
+      ? [' $sign ']
+      : !tall
+      ? ['( $sign )']
+      : ascii
+      ? ['+---+', '| $sign |', '+---+']
+      : ['╭───╮', '│ $sign │', '╰───╯'];
+  return [
+    for (final row in rows)
+      theme.paint(
+        row,
+        pressed ? theme.primaryButton : '${theme.bold}${theme.accent}',
+      ),
+  ];
+}

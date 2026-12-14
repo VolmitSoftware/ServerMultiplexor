@@ -1,5 +1,7 @@
+import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
 import 'package:path/path.dart' as p;
 
 import '../../utils/delete_path.dart';
@@ -85,6 +87,7 @@ class ProjectWorkspace {
           'fetch',
           '-q',
           '--prune',
+          '--prune-tags',
           '--tags',
           '--force',
           'origin',
@@ -117,12 +120,9 @@ class ProjectWorkspace {
     }
   }
 
-  Future<void> recordBuild() async {
-    writeState(
-      builtAt: DateTime.now().toUtc(),
-      sizeBytes: await projectDiskUsage(root.path),
-    );
-  }
+  // Refresh the size during eviction. A directory walk here would hold the
+  // target's allocation after Gradle has already exited.
+  void recordBuild() => writeState(builtAt: DateTime.now().toUtc());
 
   void writeState({
     DateTime? builtAt,
@@ -135,7 +135,7 @@ class ProjectWorkspace {
       'project': project,
       'target': target,
       'builtAt': builtAt?.toIso8601String() ?? state['builtAt'],
-      'sizeBytes': sizeBytes ?? state['sizeBytes'],
+      'sizeBytes': sizeBytes ?? (builtAt == null ? state['sizeBytes'] : null),
       'trees': trees ?? state['trees'] ?? <String, Object?>{},
     });
   }
@@ -229,9 +229,12 @@ Future<List<String>> evictProjectWorkspaces(
   Future<int?> Function(String path) freeBytes = projectFreeBytes,
 }) async {
   Directory root = store.workspacesDirectory;
-  if (!root.existsSync()) return <String>[];
+  if (!store.workDirectory.existsSync()) return <String>[];
   List<_WorkspaceUsage> usage = <_WorkspaceUsage>[];
-  for (Directory folder in root.listSync().whereType<Directory>()) {
+  for (Directory folder
+      in root.existsSync()
+          ? root.listSync().whereType<Directory>()
+          : <Directory>[]) {
     (String, String) owner = projectSourceFolderParts(p.basename(folder.path));
     for (Directory target in folder.listSync().whereType<Directory>()) {
       ProjectWorkspace workspace = ProjectWorkspace(
@@ -243,13 +246,50 @@ Future<List<String>> evictProjectWorkspaces(
       Map<String, Object?> state = workspace.readState();
       Object? built = state['builtAt'];
       Object? size = state['sizeBytes'];
+      if (size is! int) {
+        size = await projectDiskUsage(target.path);
+        if (workspace.readState()['builtAt'] == built && target.existsSync()) {
+          workspace.writeState(sizeBytes: size);
+        }
+      }
       usage.add(
         _WorkspaceUsage(
           '${workspace.folder}/${workspace.target}',
           target,
           (built is String ? DateTime.tryParse(built) : null) ??
               DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
-          size is int ? size : await projectDiskUsage(target.path),
+          size,
+        ),
+      );
+    }
+  }
+  final checkouts = store.checkoutsDirectory;
+  if (checkouts.existsSync()) {
+    for (final checkout in checkouts.listSync().whereType<Directory>()) {
+      final folder = p.basename(checkout.path);
+      final stateFile = File(p.join(checkout.path, 'state.json'));
+      Map<String, Object?> state = {};
+      if (stateFile.existsSync()) {
+        try {
+          state = projectReadJson(stateFile);
+        } on FormatException {
+          // An interrupted checkout can still be measured and evicted.
+        }
+      }
+      var size = state['sizeBytes'];
+      if (size is! int) {
+        size = await projectDiskUsage(checkout.path);
+        if (state.isNotEmpty) {
+          projectAtomicJson(stateFile, {...state, 'sizeBytes': size});
+        }
+      }
+      usage.add(
+        _WorkspaceUsage(
+          'checkouts/$folder',
+          checkout,
+          DateTime.tryParse('${state['checkedOutAt']}') ??
+              checkout.statSync().modified,
+          size,
         ),
       );
     }
@@ -258,11 +298,15 @@ Future<List<String>> evictProjectWorkspaces(
     (_WorkspaceUsage a, _WorkspaceUsage b) => a.builtAt.compareTo(b.builtAt),
   );
   int total = usage.fold(0, (int sum, _WorkspaceUsage item) => sum + item.size);
-  int? free = await freeBytes(root.path);
+  int? free = await freeBytes(store.workDirectory.path);
   List<String> evicted = <String>[];
   for (_WorkspaceUsage item in usage) {
     if (total <= capBytes && (free == null || free >= floorBytes)) break;
     if (inUse.contains(item.key)) continue;
+    if (item.key.startsWith('checkouts/') &&
+        inUse.any((key) => key.startsWith('${p.basename(item.key)}/'))) {
+      continue;
+    }
     store.discard(item.directory);
     total -= item.size;
     if (free != null) free += item.size;
@@ -295,7 +339,18 @@ Future<int> projectDiskUsage(String path) async {
 
 /// Free bytes on the volume holding [path], or null where `df` is missing.
 Future<int?> projectFreeBytes(String path) async {
-  if (Platform.isWindows) return null;
+  if (Platform.isWindows) {
+    final directory = p.absolute(path).toNativeUtf16(allocator: calloc);
+    final available = calloc<Uint64>();
+    try {
+      return _windowsFreeDisk(directory, available, nullptr, nullptr) == 0
+          ? null
+          : available.value;
+    } finally {
+      calloc.free(directory);
+      calloc.free(available);
+    }
+  }
   ProjectToolResult? result = await runProjectTool('df', <String>['-Pk', path]);
   if (result == null || result.exitCode != 0) return null;
   List<String> lines = result.output.trim().split('\n');
@@ -304,3 +359,19 @@ Future<int?> projectFreeBytes(String path) async {
   int? kib = columns.length >= 4 ? int.tryParse(columns[3]) : null;
   return kib == null ? null : kib * 1024;
 }
+
+final _windowsFreeDisk = DynamicLibrary.open('kernel32.dll')
+    .lookupFunction<
+      Int32 Function(
+        Pointer<Utf16>,
+        Pointer<Uint64>,
+        Pointer<Uint64>,
+        Pointer<Uint64>,
+      ),
+      int Function(
+        Pointer<Utf16>,
+        Pointer<Uint64>,
+        Pointer<Uint64>,
+        Pointer<Uint64>,
+      )
+    >('GetDiskFreeSpaceExW');

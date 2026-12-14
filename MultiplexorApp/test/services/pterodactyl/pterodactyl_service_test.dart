@@ -294,6 +294,40 @@ void main() {
     });
     tearDown(() => temporary.deleteSync(recursive: true));
 
+    test(
+      'testing a draft uses read-only requests and leaves session and profiles alone',
+      () async {
+        final original = PterodactylCredential('ptlc_original');
+        credentials.putForSession(
+          candidate,
+          PterodactylCredentialRole.client,
+          original,
+        );
+        transports.add(
+          _ServiceTransport([
+            _ServiceReply(200, _serverListResponse(empty: true)),
+            _ServiceReply(200, _serverListResponse(empty: true)),
+          ]),
+        );
+        await service.testConnection(
+          candidate,
+          clientCredential: PterodactylCredential('ptlc_draft'),
+          applicationCredential: PterodactylCredential('ptla_draft'),
+        );
+        expect(transports.single.requests.map((r) => r.method), ['GET', 'GET']);
+        expect(transports.single.requests.map((r) => r.uri.path), [
+          '/api/client',
+          '/api/application/servers',
+        ]);
+        expect(profiles.loadAll(), isEmpty);
+        expect(service.activeProfile(), isNull);
+        expect(
+          await credentials.read(candidate, PterodactylCredentialRole.client),
+          same(original),
+        );
+      },
+    );
+
     test('a rejected key leaves no profile and no stored key', () async {
       transports.add(
         _ServiceTransport(<_ServiceReply>[const _ServiceReply(401, '')]),

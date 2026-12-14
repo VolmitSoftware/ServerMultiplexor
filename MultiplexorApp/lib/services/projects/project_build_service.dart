@@ -9,6 +9,8 @@ import 'project_build_limits.dart';
 import 'project_deployment.dart';
 import 'project_files.dart';
 import 'project_initializer.dart';
+import 'project_host.dart';
+import 'project_governor.dart';
 import 'project_model.dart';
 import 'project_process.dart';
 import 'project_source.dart';
@@ -150,12 +152,41 @@ class ProjectBuildService {
         )
         .toList();
     return <String, Object?>{
+      'allocation': ?_allocation(worker),
       'runs': runs,
       'activeRunId':
           (active
               .where((Map<String, Object?> run) => run['status'] != 'queued')
               .firstOrNull ??
           active.lastOrNull)?['id'],
+    };
+  }
+
+  Map<String, Object?>? _allocation(bool alive) {
+    if (!alive) return null;
+    try {
+      return projectReadJson(store.workerFile)['allocation']
+          as Map<String, Object?>?;
+    } on FileSystemException {
+      return null; // Worker exited between the heartbeat check and the read.
+    }
+  }
+
+  Future<Map<String, Object?>> _idleAllocation(
+    ProjectBuildLimits limits,
+  ) async {
+    final host = await ProjectHostProbe().sample({});
+    final governor = ProjectGovernor()..decide(host, limits, Duration.zero);
+    return {
+      ...governor.snapshot,
+      'thermal': host.thermal,
+      'running': 0,
+      'ready': 0,
+      'workersUsed': 0,
+      'workers': min(host.cores, limits.workers),
+      'memoryAvailableMiB': host.availableMiB,
+      'memoryPressure': host.pressure,
+      'waiting': <String, int>{},
     };
   }
 
@@ -179,10 +210,19 @@ class ProjectBuildService {
           return 0;
         case 'limits':
           ProjectBuildLimits configured = await _configureLimits(args);
-          _emit(configured.toJson(), args, output);
+          _emit(
+            {
+              ...configured.toJson(),
+              'allocation':
+                  _allocation(store.workerAlive()) ??
+                  await _idleAllocation(configured),
+            },
+            args,
+            output,
+          );
           return 0;
         case 'scan':
-          List<BuildProject> projects = await store.locked(
+          List<BuildProject> projects = await store.withDiscoveryOwnership(
             () => store.scan(
               args.requiredPosition(0),
               args.flag('json') ? error : output,
@@ -288,6 +328,7 @@ class ProjectBuildService {
               throw StateError('This build is not active');
             }
             store.cancelFile(id).writeAsStringSync('cancel\n', flush: true);
+            store.signalQueue();
           }
           output('Cancellation requested for $id');
           return 0;
@@ -388,23 +429,37 @@ class ProjectBuildService {
   }
 
   Future<ProjectBuildLimits> _configureLimits(ProjectArguments args) async {
-    if (<String>[
+    bool numeric = [
       'jobs',
       'memory',
       'workers',
-      'cache-size',
-    ].every((String name) => args.option(name) == null)) {
+    ].any((key) => args.option(key) != null);
+    final mode = args.option('mode');
+    final auto = args.flag('auto') || mode == 'auto';
+    if (auto && numeric) {
+      throw const FormatException(
+        'Choose automatic scheduling or explicit numeric limits.',
+      );
+    }
+    if (!auto &&
+        !numeric &&
+        mode == null &&
+        args.option('cache-size') == null) {
       return limits();
     }
     return store.locked(() async {
-      ProjectBuildLimits current = limits();
-      ProjectBuildLimits configured = ProjectBuildLimits(
-        jobs: args.integer('jobs', current.jobs),
-        memoryMiB: args.integer('memory', current.memoryMiB),
-        workers: args.integer('workers', current.workers),
-        cacheGiB: args.integer('cache-size', current.cacheGiB),
+      final saved = limits();
+      final base = auto ? ProjectBuildLimits.defaults() : saved;
+      final configured = ProjectBuildLimits(
+        auto: !numeric && base.auto,
+        mode: mode == null ? base.mode : ProjectMode.parse(mode),
+        jobs: args.integer('jobs', base.jobs),
+        memoryMiB: args.integer('memory', base.memoryMiB),
+        workers: args.integer('workers', base.workers),
+        cacheGiB: args.integer('cache-size', saved.cacheGiB),
       );
-      projectAtomicJson(store.limitsFile, configured.toJson());
+      projectAtomicJson(store.limitsFile, configured.toSettings());
+      store.signalQueue();
       return configured;
     });
   }
@@ -622,16 +677,29 @@ class ProjectBuildService {
     Map<String, ProjectSource> sources = const <String, ProjectSource>{},
   }) => store.locked(() async {
     await _recoverInterrupted();
-    ProjectBuildLimits configured = previous == null
-        ? limits()
+    ProjectBuildLimits saved = limits();
+    ProjectBuildLimits configured =
+        previous == null || saved.auto || previous['auto'] == true
+        ? saved
         : ProjectBuildLimits(
             jobs: previous['jobsLimit'] as int,
             memoryMiB: previous['memoryMiB'] as int,
             workers: previous['workers'] as int,
           );
-    int jobs = args.integer('jobs', configured.jobs);
-    int memory = args.integer('memory', configured.memoryMiB);
-    int workers = args.integer('workers', configured.workers);
+    final ceilings = <String, int>{
+      if (!configured.auto)
+        if (previous?['ceilings'] case Map<String, Object?> prior)
+          for (final entry in prior.entries)
+            if (entry.value is int) entry.key: entry.value as int,
+      for (final key in ['jobs', 'memory', 'workers'])
+        if (args.option(key) != null) key: args.integer(key, 1),
+    };
+    int jobs = ceilings['jobs'] ?? configured.jobs;
+    int memory = min(
+      saved.memoryMiB,
+      ceilings['memory'] ?? configured.memoryMiB,
+    );
+    int workers = ceilings['workers'] ?? configured.workers;
     String packaging =
         args.option('packaging') ??
         previous?['packaging'] as String? ??
@@ -668,6 +736,9 @@ class ProjectBuildService {
           .toList(),
       'targets': plan.keys,
       'jobs': jobsState,
+      'auto': configured.auto,
+      if (ceilings.isNotEmpty) 'ceilings': ceilings,
+      if (ceilings.containsKey('workers')) 'explicitWorkerCeiling': true,
       'jobsLimit': jobs,
       'memoryMiB': memory,
       'workers': workers,
@@ -676,6 +747,7 @@ class ProjectBuildService {
       'retryOf': ?previous?['id'],
     };
     projectAtomicJson(store.runFile(id), run);
+    store.signalQueue();
     try {
       await _startWorker(id);
     } catch (failure) {
@@ -703,9 +775,7 @@ class ProjectBuildService {
     includeParentEnvironment: false,
   );
 
-  /// Kills run [id] without waiting for Gradle, then removes its record,
-  /// logs and scratch. The worker dies with a run it is building, so a new
-  /// one takes over any runs queued behind it.
+  /// Stops the selected run and its owned children before trashing its files.
   Future<void> _kill(String id) async {
     Map<String, Object?> run = projectReadJson(store.runFile(id));
     if (!<Object?>{
@@ -715,20 +785,21 @@ class ProjectBuildService {
       throw StateError('This build is not active');
     }
     store.cancelFile(id).writeAsStringSync('kill\n', flush: true);
-    Object? worker = run['workerPid'];
-    bool building = run['status'] == 'preparing' || run['status'] == 'running';
-    if (building && worker is int && store.workerAlive()) {
-      Object? owner;
-      try {
-        owner = projectReadJson(store.workerFile)['pid'];
-      } on FileSystemException {
-        owner = null;
+    store.signalQueue();
+    await _recoverInterrupted(cancelId: id, allowBusy: true);
+    // The workspace coordinator also owns independent runs. It acknowledges
+    // cancellation after its target processes and deliveries have settled.
+    final deadline = DateTime.now().add(const Duration(seconds: 45));
+    while (store.workerAlive() &&
+        projectActiveStates.contains(
+          projectReadJson(store.runFile(id))['status'],
+        )) {
+      if (DateTime.now().isAfter(deadline)) {
+        throw StateError(
+          'Cancellation requested; still waiting for $id to stop',
+        );
       }
-      if (owner == worker) {
-        Process.killPid(worker, ProcessSignal.sigkill);
-        await _awaitWorkerExit();
-        if (store.workerFile.existsSync()) store.workerFile.deleteSync();
-      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
     }
     for (Map<String, Object?> job in (run['jobs'] as List<Object?>).map(
       projectObject,
@@ -748,80 +819,24 @@ class ProjectBuildService {
     if (queued != null) await _startWorker(queued['id'] as String);
   }
 
-  /// The worker holds worker.lock for as long as it lives.
-  Future<void> _awaitWorkerExit() async {
-    RandomAccessFile ownership = File(
-      p.join(store.directory.path, 'worker.lock'),
-    ).openSync(mode: FileMode.append);
-    try {
-      DateTime deadline = DateTime.now().add(const Duration(seconds: 10));
-      while (true) {
-        try {
-          ownership.lockSync(FileLock.exclusive);
-          return;
-        } on FileSystemException {
-          if (DateTime.now().isAfter(deadline)) {
-            throw StateError('The build worker did not stop');
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-        }
-      }
-    } finally {
-      ownership.closeSync();
-    }
-  }
-
   /// Marks runs whose worker died as interrupted. A live worker owns the
   /// queue, so its runs are left alone.
-  Future<void> _recoverInterrupted({String? cancelId}) async {
+  Future<void> _recoverInterrupted({
+    String? cancelId,
+    bool allowBusy = false,
+  }) async {
     store.directory.createSync(recursive: true);
     RandomAccessFile ownership = File(
       p.join(store.directory.path, 'worker.lock'),
     ).openSync(mode: FileMode.append);
     try {
       if (!await _lockWorker(ownership)) {
-        if (cancelId != null) {
+        if (cancelId != null && !allowBusy) {
           throw StateError('A build worker still owns this workspace');
         }
         return;
       }
-      for (Map<String, Object?> stored in store.runs()) {
-        if (!projectActiveStates.contains(stored['status'])) continue;
-        String previousId = stored['id'] as String;
-        DateTime last = DateTime.parse(
-          (stored['heartbeatAt'] ?? stored['createdAt']) as String,
-        );
-        if (DateTime.now().difference(last) <= const Duration(seconds: 45)) {
-          continue;
-        }
-        // A fresh copy: the store's cached records must not change in place.
-        Map<String, Object?> previous = projectReadJson(
-          store.runFile(previousId),
-        );
-        for (Map<String, Object?> job
-            in (previous['jobs'] as List<Object?>).map(projectObject)) {
-          String? log = job['logPath'] as String?;
-          if (log != null) await stopRecordedProjectProcess(File(log));
-          if (projectActiveStates.contains(job['status'])) {
-            job['status'] = previousId == cancelId
-                ? 'cancelled'
-                : 'interrupted';
-          }
-          // The jar was built; only its delivery stopped with the worker.
-          if (job['deliveryStatus'] == 'running') {
-            job['deliveryStatus'] = 'failed';
-            job['deliveryWarning'] =
-                'Delivery was interrupted when the build worker stopped';
-            job['currentTask'] = 'Delivery failed';
-          }
-        }
-        previous['status'] = previousId == cancelId
-            ? 'cancelled'
-            : 'interrupted';
-        previous['finishedAt'] = DateTime.now().toUtc().toIso8601String();
-        previous['error'] = 'Build worker heartbeat expired';
-        projectAtomicJson(store.runFile(previousId), previous);
-      }
+      await store.recoverAbandonedRuns(cancelId: cancelId);
     } finally {
       ownership.closeSync();
     }
@@ -933,20 +948,21 @@ class ProjectArguments {
         values[key.substring(0, equals)] = key.substring(equals + 1);
         continue;
       }
-      if (<String>{
-        'all',
-        'all-targets',
-        'wait',
-        'json',
-        'follow',
-        'preview',
-        'dropins',
-        'changed',
-        'remove',
-        'apply',
-        'restart',
-        'working-tree',
-      }.contains(key)) {
+      if ((command == 'limits' && key == 'auto') ||
+          <String>{
+            'all',
+            'all-targets',
+            'wait',
+            'json',
+            'follow',
+            'preview',
+            'dropins',
+            'changed',
+            'remove',
+            'apply',
+            'restart',
+            'working-tree',
+          }.contains(key)) {
         values[key] = 'true';
       } else {
         if (++index >= arguments.length || arguments[index].startsWith('--')) {

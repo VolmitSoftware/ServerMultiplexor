@@ -5,9 +5,12 @@ import 'dart:math';
 
 import 'package:path/path.dart' as p;
 
+import '../../utils/async_work_pool.dart';
+import 'project_admission.dart';
 import 'project_build_limits.dart';
 import 'project_deployment.dart';
 import 'project_files.dart';
+import 'project_gradle_plugin.dart';
 import 'project_java_homes.dart';
 import 'project_model.dart';
 import 'project_process.dart';
@@ -19,11 +22,13 @@ import 'project_workspace.dart';
 
 class ProjectWorker {
   ProjectWorker(this.store, this.run, {ProjectRemote? remote})
-    : _remote = remote;
+    : _remote = remote,
+      _persisted = store.runFile(run['id'] as String).existsSync();
 
   final ProjectStore store;
   final Map<String, Object?> run;
   final ProjectRemote? _remote;
+  final bool _persisted;
   final Map<String, Future<void>> _running = <String, Future<void>>{};
   final Map<String, ProjectSourceTree> _trees = <String, ProjectSourceTree>{};
   final Map<String, ProjectSourceTree> _inputTrees =
@@ -31,6 +36,7 @@ class ProjectWorker {
   final Map<String, ProjectSourceOrigin> _origins =
       <String, ProjectSourceOrigin>{};
   final Map<String, String> _inputHashes = <String, String>{};
+  final Map<String, String?> _tagHashes = {};
   final Map<String, String> _sourceHashes = <String, String>{};
   final Map<String, String> _toolchain = <String, String>{};
   final Map<String, Object> _declarationFailures = <String, Object>{};
@@ -42,29 +48,100 @@ class ProjectWorker {
   String get id => run['id'] as String;
   bool get cancelled => store.cancelFile(id).existsSync();
 
-  /// Builds [run], then every run queued behind it. When another worker owns
-  /// the queue, that worker builds [run] instead.
+  static String _queuedSource(Map<String, Object?> record, String key) {
+    final job = (record['jobs'] as List)
+        .whereType<Map>()
+        .where((j) => j['key'] == key)
+        .firstOrNull;
+    final source = job?['source'];
+    return source is Map<String, Object?>
+        ? ProjectSource.fromJson(source).key
+        : '';
+  }
+
+  bool usesWorkspace(String key, String source) {
+    if (!projectStrings(run['targets']).contains(key)) return false;
+    final origin = _origins[key.split(':').first];
+    return (origin?.source.key ?? _queuedSource(run, key)) == source;
+  }
+
+  late _ProjectCoordinator _coordinator;
+  bool _prepared = false;
+  ProjectBuildLimits get _limits => ProjectBuildLimits(
+    auto: run['auto'] == true,
+    jobs: run['jobsLimit'] as int,
+    memoryMiB: run['memoryMiB'] as int,
+    workers: run['workers'] as int,
+  );
+
+  /// Own the workspace queue until every submitted run has settled.
   Future<int> execute() async {
     int result = 1;
-    Set<String> processed = <String>{};
+    final processed = <String>{};
     while (true) {
-      RandomAccessFile? lock = await _lockQueue();
+      final lock = await _lockQueue();
       if (lock == null) return result;
-      Timer beat = Timer.periodic(const Duration(seconds: 2), (_) => _beat());
-      try {
+      _coordinator = _ProjectCoordinator(store);
+      final beat = Timer.periodic(const Duration(seconds: 2), (_) {
         _beat();
+        _coordinator.notify();
+      });
+      void start(ProjectWorker worker) {
+        processed.add(worker.id);
+        worker._coordinator = _coordinator;
+        _coordinator.runs.add(worker);
+        unawaited(
+          worker
+              ._process()
+              .then((code) {
+                if (worker == this) result = code;
+              })
+              .whenComplete(() {
+                _coordinator.runs.remove(worker);
+                _coordinator.admission.wake();
+                _coordinator.notify();
+              }),
+        );
+      }
+
+      StreamSubscription<FileSystemEvent>? signals;
+      try {
+        await store.recoverAbandonedRuns();
+        _beat();
+        store.queueSignal.createSync();
+        try {
+          signals = store.queueSignal.watch().listen((_) {
+            _coordinator.notify();
+            _coordinator.admission.wake();
+          }, onError: (Object _) {});
+        } on FileSystemException {
+          // The periodic scan also covers filesystems without watcher support.
+        }
         await _guard('Emptying the build trash', store.emptyTrash);
-        if (processed.add(id)) result = await _process();
-        for (
-          Map<String, Object?>? next = _nextQueued(processed);
-          next != null;
-          next = _nextQueued(processed)
-        ) {
-          processed.add(next['id'] as String);
-          await _guard(
-            'Queued run ${next['id']}',
-            () => ProjectWorker(store, next!, remote: _remote)._process(),
-          );
+        if (!processed.contains(id)) start(this);
+        while (true) {
+          _coordinator.blockedQueued = 0;
+          for (final next in store.runs().reversed) {
+            if (next['status'] != 'queued' || processed.contains(next['id'])) {
+              continue;
+            }
+            final targets = projectStrings(next['targets']);
+            // If every target shares an earlier run's workspace, leave the
+            // run queued. A mixed run can still start its independent targets.
+            if (!store.cancelFile(next['id'] as String).existsSync() &&
+                targets.isNotEmpty &&
+                targets.every(
+                  (key) => _coordinator.runs.any(
+                    (r) => r.usesWorkspace(key, _queuedSource(next, key)),
+                  ),
+                )) {
+              _coordinator.blockedQueued += targets.length;
+              continue;
+            }
+            start(ProjectWorker(store, next, remote: _remote));
+          }
+          if (_coordinator.runs.isEmpty) break;
+          await _coordinator.changed.future;
         }
         await _guard('Pruning old runs', () {
           store.discardLegacyCaches();
@@ -72,11 +149,11 @@ class ProjectWorker {
         });
         await _guard('Emptying the build trash', store.emptyTrash);
       } finally {
+        await signals?.cancel();
         beat.cancel();
         if (store.workerFile.existsSync()) store.workerFile.deleteSync();
         lock.closeSync();
       }
-      // A build queued while the lock was being released has no other worker.
       if (_nextQueued(processed) == null) return result;
     }
   }
@@ -92,7 +169,7 @@ class ProjectWorker {
         lock.lockSync(FileLock.exclusive);
         return lock;
       } on FileSystemException {
-        if (DateTime.now().isAfter(deadline)) {
+        if (DateTime.now().isAfter(deadline) && store.workerAlive()) {
           lock.closeSync();
           return null;
         }
@@ -105,6 +182,7 @@ class ProjectWorker {
     projectAtomicJson(store.workerFile, <String, Object?>{
       'pid': pid,
       'heartbeatAt': DateTime.now().toUtc().toIso8601String(),
+      'allocation': _coordinator.snapshot,
     });
   }
 
@@ -119,6 +197,7 @@ class ProjectWorker {
 
   Future<int> _process() async {
     try {
+      if (_persisted && !store.runFile(id).existsSync()) return 1;
       if (store.runFile(id).existsSync() &&
           projectReadJson(store.runFile(id))['status'] != 'queued') {
         return 1;
@@ -143,8 +222,12 @@ class ProjectWorker {
       run['workerPid'] = pid;
       _save();
       heartbeat = Timer.periodic(const Duration(seconds: 2), (_) => _save());
-      _javaHomes = await ProjectJavaHomes.discover();
-      await _capture();
+      await _coordinator.capture.run(() async {
+        _javaHomes = await ProjectJavaHomes.discover();
+        await _capture();
+        _prepared = true;
+        await _guard('Workspace eviction', _evict);
+      });
       await _inspectTools();
       if (cancelled) {
         for (Map<String, Object?> job in jobs) {
@@ -156,7 +239,6 @@ class ProjectWorker {
         run['status'] = 'running';
         budgetInit = File(p.join(work.path, 'budget.init.gradle'))
           ..writeAsStringSync(projectBudgetInit);
-        await _guard('Workspace eviction', _evict);
         await _schedule();
       }
       run['status'] = cancelled
@@ -239,11 +321,15 @@ class ProjectWorker {
       capBytes: limits.cacheGiB << 30,
       floorBytes: projectFreeSpaceFloorGiB << 30,
       inUse: <String>{
+        ..._coordinator.protectedWorkspaces,
+        for (final folder in _coordinator.protectedCheckouts)
+          "checkouts/$folder",
         for (String key in plan.keys)
           '${_folder(plan.projectFor(key).id)}/${plan.targetFor(key).id}',
       },
     );
     pruneProjectCheckouts(store, <String>{
+      ..._coordinator.protectedCheckouts,
       for (String id in _origins.keys) _folder(id),
     });
     if (evicted.isEmpty) return;
@@ -280,6 +366,9 @@ class ProjectWorker {
             source.source ?? ProjectSourceState(store).selection(source.id),
           );
           _origins[sourceId] = origin;
+          _tagHashes[sourceId] = await projectTagFingerprint(
+            origin.gitDirectory,
+          );
           ProjectSourceTree tree = await indexProjectSources(
             origin.directory,
             boundary: origin.boundary,
@@ -360,23 +449,58 @@ class ProjectWorker {
       ProjectSourceOrigin? origin = _origins[job['project']];
       if (origin != null) job['source'] = origin.source.toJson();
     }
-    Map<String, ProjectSourceInput> inputs = <String, ProjectSourceInput>{
-      for (String key in plan.keys)
-        for (ProjectSourceInput input in plan.inputsFor(
-          plan.projectFor(key).id,
-        ))
-          input.key: input,
-    };
-    for (ProjectSourceInput input in inputs.values) {
-      if (cancelled) return;
-      ProjectSourceTree tree = await indexProjectSources(
-        input.key,
-        boundary: input.sourceRoot,
-        filterSources: false,
-        cache: store.sourceIndex(input.key),
-      );
-      _inputTrees[input.key] = tree;
-      _inputHashes[input.key] = tree.hash;
+    final inputPaths = <String, String>{};
+    for (final owner in projects.values) {
+      final origin = _origins[owner.id];
+      if (origin == null || owner.sourceInputs.isEmpty) continue;
+      ProjectRepository? repository;
+      if (!origin.source.isWorkingTree) {
+        repository = await ProjectRepository.open(owner.directory);
+        // A branch can declare different inputs from the catalog.
+        if (previousHashes.containsKey(owner.id) &&
+            origin.source.kind == projectSourceBranch &&
+            repository != null) {
+          await checkoutProjectBranch(
+            store,
+            owner.id,
+            origin.source,
+            repository,
+            inputs: [
+              for (final path in owner.sourceInputs)
+                if (p.isWithin(repository.top, p.join(owner.sourceRoot, path)))
+                  p.relative(
+                    p.join(owner.sourceRoot, path),
+                    from: repository.top,
+                  ),
+            ],
+          );
+        }
+      }
+      for (final relative in owner.sourceInputs) {
+        final input = ProjectSourceInput(owner.sourceRoot, relative);
+        String path = input.key;
+        String boundary = input.sourceRoot;
+        if (repository != null && p.isWithin(repository.top, path)) {
+          boundary = origin.boundary;
+          path = p.join(boundary, p.relative(path, from: repository.top));
+        }
+        if (inputPaths.containsKey(input.key)) {
+          if (inputPaths[input.key] != path) {
+            throw FormatException('Conflicting sources for input $relative');
+          }
+          continue;
+        }
+        if (cancelled) return;
+        inputPaths[input.key] = path;
+        final tree = await indexProjectSources(
+          path,
+          boundary: boundary,
+          filterSources: false,
+          cache: store.sourceIndex(path),
+        );
+        _inputTrees[input.key] = tree;
+        _inputHashes[input.key] = tree.hash;
+      }
     }
     await _snapshot();
     run['inputHashes'] = _inputHashes;
@@ -399,15 +523,17 @@ class ProjectWorker {
         source: _sourceKey(project.id),
       );
       Map<String, Map<String, String>> installed = workspace.installedTrees();
+      final overlap = _coordinator.olderUses(this, key);
       void need(Set<String> wanted, ProjectSourceTree tree, String path) {
         Map<String, String> record = installed[path] ?? <String, String>{};
         for (MapEntry<String, ProjectSourceFile> file in tree.files.entries) {
           if (!wanted.contains(file.key) &&
-              !projectInstalledCurrent(
-                p.join(workspace.tree, path, file.key),
-                file.value,
-                record[file.key],
-              )) {
+              (overlap ||
+                  !projectInstalledCurrent(
+                    p.join(workspace.tree, path, file.key),
+                    file.value,
+                    record[file.key],
+                  ))) {
             wanted.add(file.key);
           }
         }
@@ -461,20 +587,30 @@ class ProjectWorker {
     }
     File init = File(p.join(declarations.path, 'metadata.init.gradle'));
     if (!init.existsSync()) init.writeAsStringSync(projectMetadataInit);
-    BuildProject declared = await readProjectDeclaration(
-      sources: sources,
-      relativePath: source.relativePath,
-      sourceRoot: source.sourceRoot,
-      init: init,
-      log: _declarationLog(source.id),
-      sourceHashes: <String, String>{
-        for (String id in _sourceHashes.keys)
-          Directory(
-            p.join(sources, projects[id]!.relativePath),
-          ).resolveSymbolicLinksSync(): _sourceHashes[id]!,
-      },
+    BuildProject declared = await _coordinator.admission.run(
+      run: id,
+      key: 'metadata:${source.id}',
+      ceiling: _limits,
+      auto: _limits.auto,
+      memory: min(_limits.memoryMiB, projectWorkerMemoryMiB),
+      workers: 1,
       cancelled: () => cancelled,
-      javaEnvironment: _javaHomes.gradleEnvironment,
+      build: (allocation) => readProjectDeclaration(
+        allocation: allocation,
+        sources: sources,
+        relativePath: source.relativePath,
+        sourceRoot: source.sourceRoot,
+        init: init,
+        log: _declarationLog(source.id),
+        sourceHashes: <String, String>{
+          for (String id in _sourceHashes.keys)
+            Directory(
+              p.join(sources, projects[id]!.relativePath),
+            ).resolveSymbolicLinksSync(): _sourceHashes[id]!,
+        },
+        cancelled: () => cancelled,
+        javaEnvironment: _javaHomes.gradleEnvironment,
+      ),
     );
     if (declared.id != source.id) {
       throw StateError(
@@ -590,6 +726,7 @@ class ProjectWorker {
                     'JAVA_HOME',
                     'JAVA_EXECUTABLE',
                     'GRADLE_OPTS',
+                    'GRADLE_USER_HOME',
                     'JAVA_TOOL_OPTIONS',
                     'JDK_JAVA_OPTIONS',
                     '_JAVA_OPTIONS',
@@ -608,6 +745,34 @@ class ProjectWorker {
             )
             .toList()
           ..sort();
+    final gradleHome =
+        Platform.environment['GRADLE_USER_HOME'] ??
+        p.join(
+          Platform.environment['HOME'] ??
+              Platform.environment['USERPROFILE'] ??
+              '',
+          '.gradle',
+        );
+    final init = Directory(p.join(gradleHome, 'init.d'));
+    final settings = [
+      for (final name in [
+        'gradle.properties',
+        'init.gradle',
+        'init.gradle.kts',
+      ])
+        File(p.join(gradleHome, name)),
+      if (init.existsSync())
+        ...init.listSync().whereType<File>().where(
+          (file) =>
+              file.path.endsWith('.gradle') ||
+              file.path.endsWith('.gradle.kts'),
+        ),
+    ]..sort((a, b) => a.path.compareTo(b.path));
+    _toolchain['gradleSettings'] = projectDigest({
+      for (final file in settings)
+        if (file.existsSync())
+          p.relative(file.path, from: gradleHome): await projectFileHash(file),
+    });
     _toolchain['environment'] = projectDigest(<String, String?>{
       for (String key in environmentKeys) key: Platform.environment[key],
     });
@@ -615,12 +780,6 @@ class ProjectWorker {
   }
 
   Future<void> _schedule() async {
-    ProjectBuildLimits budget = ProjectBuildLimits(
-      jobs: run['jobsLimit'] as int,
-      memoryMiB: run['memoryMiB'] as int,
-      workers: run['workers'] as int,
-    );
-    int memory = budget.memoryMiB;
     Map<String, Map<String, Object?>> byKey = <String, Map<String, Object?>>{
       for (Map<String, Object?> job in jobs) job['key'] as String: job,
     };
@@ -629,7 +788,25 @@ class ProjectWorker {
       plan.keys,
     );
     Map<String, Duration> priorities = projectCriticalPaths(plan, estimates);
-    Map<String, DateTime> started = <String, DateTime>{};
+    final history = <String, int>{};
+    for (final previous in store.runs()) {
+      for (final item in (previous['jobs'] as List? ?? []).whereType<Map>()) {
+        final key = item['key'] as String;
+        if (history.containsKey(key)) continue;
+        // Resident memory at an exhausted JVM heap understates demand.
+        // Learn from the last failed grant until a successful sample replaces it.
+        final granted = item['allocation']?['memoryMiB'];
+        if (_limits.auto &&
+            item['status'] == 'failed' &&
+            granted is int &&
+            '${item['error']}'.contains('Java heap space') &&
+            2 * granted <= _limits.memoryMiB) {
+          history[key] = 2 * granted;
+        } else if (item['peakMemoryMiB'] case int peak when peak > 0) {
+          history[key] = peak;
+        }
+      }
+    }
     while (_running.isNotEmpty ||
         jobs.any(
           (Map<String, Object?> job) =>
@@ -642,10 +819,12 @@ class ProjectWorker {
           job['status'] = 'cancelled';
         }
       }
-      DateTime now = DateTime.now();
-      List<ProjectScheduleEntry> ready = <ProjectScheduleEntry>[];
       for (Map<String, Object?> job in jobs) {
-        if (job['status'] != 'queued' || cancelled) continue;
+        if (job['status'] != 'queued' ||
+            cancelled ||
+            _running.containsKey(job['key'])) {
+          continue;
+        }
         String key = job['key'] as String;
         ProjectTarget target = plan.targetFor(key);
         Set<String> dependencies = <String>{
@@ -657,6 +836,8 @@ class ProjectWorker {
             'failed',
             'blocked',
             'cancelled',
+            'skipped',
+            'interrupted',
           }.contains(byKey[key]!['status']),
         )) {
           job['status'] = 'blocked';
@@ -666,41 +847,49 @@ class ProjectWorker {
         if (dependencies.any(
           (String key) => byKey[key]!['status'] != 'succeeded',
         )) {
+          job['waitReason'] = 'dependency';
           continue;
         }
-        if (target.memoryMiB > memory) {
-          job['status'] = 'failed';
-          job['error'] =
-              'Target reserves ${target.memoryMiB} MiB; run budget is $memory MiB';
-          continue;
-        }
-        ready.add(_scheduleEntry(key, estimates[key]!, priorities[key]!));
-      }
-      List<ProjectScheduleEntry> running = <ProjectScheduleEntry>[
-        for (String key in _running.keys)
-          _scheduleEntry(
-            key,
-            _remaining(estimates[key]!, now.difference(started[key]!)),
-            Duration.zero,
-          ),
-      ];
-      for (String key in projectScheduleStarts(
-        budget: budget,
-        running: running,
-        ready: ready,
-      )) {
-        Map<String, Object?> job = byKey[key]!;
-        ProjectTarget target = plan.targetFor(key);
-        job['status'] = 'preparing';
-        started[key] = now;
-        _running[key] =
-            _build(
-              job,
-              plan.projectFor(key),
-              target,
-              min(target.workers, budget.workers),
-              byKey,
-            ).whenComplete(() {
+        final requiredMemory = max(target.memoryMiB, history[key] ?? 0);
+        final resource = '${_folder(plan.projectFor(key).id)}/${target.id}';
+        job.remove('waitReason');
+        _running[key] = _coordinator.admission
+            .run<void>(
+              run: id,
+              key: resource,
+              ceiling: _limits,
+              auto: _limits.auto,
+              workers: target.workers,
+              memory: requiredMemory,
+              priority: priorities[key]!,
+              blocked: () => _coordinator.olderUses(this, key),
+              onWait: (reason) => job['waitReason'] = reason,
+              elastic:
+                  _limits.auto &&
+                  run['explicitWorkerCeiling'] != true &&
+                  _limits.workers >= Platform.numberOfProcessors,
+              cancelled: () => cancelled,
+              build: (allocation) async {
+                job.remove('waitReason');
+                job['status'] = 'preparing';
+                job['allocation'] = allocation.toJson();
+                await _build(
+                  job,
+                  plan.projectFor(key),
+                  target,
+                  allocation,
+                  byKey,
+                );
+                if (allocation.peakMemoryMiB > 0) {
+                  job['peakMemoryMiB'] = allocation.peakMemoryMiB;
+                }
+              },
+            )
+            .catchError((Object error) {
+              job['status'] = cancelled ? 'cancelled' : 'failed';
+              job['error'] = projectErrorText(error);
+            })
+            .whenComplete(() {
               _running.remove(key);
             });
       }
@@ -715,29 +904,11 @@ class ProjectWorker {
     }
   }
 
-  ProjectScheduleEntry _scheduleEntry(
-    String key,
-    Duration duration,
-    Duration priority,
-  ) {
-    ProjectTarget target = plan.targetFor(key);
-    return ProjectScheduleEntry(
-      key: key,
-      memoryMiB: target.memoryMiB,
-      workers: min(target.workers, run['workers'] as int),
-      duration: duration,
-      priority: priority,
-    );
-  }
-
-  Duration _remaining(Duration estimate, Duration elapsed) =>
-      elapsed >= estimate ? Duration.zero : estimate - elapsed;
-
   Future<void> _build(
     Map<String, Object?> job,
     BuildProject project,
     ProjectTarget target,
-    int workers,
+    ProjectAllocation allocation,
     Map<String, Map<String, Object?>> byKey,
   ) async {
     File log = File(p.join(work.path, 'logs', project.id, '${target.id}.log'));
@@ -762,6 +933,8 @@ class ProjectWorker {
           for (String source in sources)
             source: <String, Object?>{
               'hash': _sourceHashes[source]!,
+              'commit': ?_origins[source]?.gitHead,
+              'tags': ?_tagHashes[source],
               'path': plan.projects[source]!.relativePath,
             },
         },
@@ -824,12 +997,13 @@ class ProjectWorker {
         for (MapEntry<String, String> property
             in projectBuildProperties.entries)
           '-P${property.key}=${property.value}',
-        ...target.arguments,
+        for (final argument in target.arguments)
+          if (!argument.startsWith('-Dorg.gradle.jvmargs=')) argument,
         '--no-daemon',
         '--build-cache',
         '-PcompactRelease=${packaging == 'compact'}',
         '--console=plain',
-        '--max-workers=$workers',
+        ...allocation.gradleArguments(directory, target.arguments),
         '--init-script',
         budgetInit.path,
         ...localSourceArguments(workspace.tree),
@@ -862,8 +1036,11 @@ class ProjectWorker {
         return;
       }
       job['status'] = 'running';
+      job['currentTask'] = 'Starting Gradle';
       _save();
+      _beat();
       ProjectProcessResult result = await runProjectProcess(
+        background: true,
         executable: p.join(
           directory,
           Platform.isWindows ? 'gradlew.bat' : 'gradlew',
@@ -874,7 +1051,8 @@ class ProjectWorker {
         cancelled: () => cancelled,
         environment: <String, String>{
           ..._javaHomes.gradleEnvironmentFor(target.java),
-          'MULTIPLEXOR_TEST_FORKS': '$workers',
+          ...allocation.environment,
+          'MULTIPLEXOR_GOVERNOR': store.workerFile.absolute.path,
           'MULTIPLEXOR_SOURCE_HASHES': jsonEncode(<String, String>{
             for (String source in sources)
               Directory(
@@ -882,14 +1060,25 @@ class ProjectWorker {
               ).resolveSymbolicLinksSync(): _sourceHashes[source]!,
           }),
         },
+        onStart: (pid) => allocation.pid = pid,
         onLine: (String line) {
-          if (line.startsWith('> Task ')) {
+          const wait = 'MULTIPLEXOR_WAIT ';
+          const resume = 'MULTIPLEXOR_RESUME ';
+          if (line.startsWith(wait)) {
+            allocation.waitingTasks.add(line.substring(wait.length));
+          } else if (line.startsWith(resume)) {
+            allocation.waitingTasks.remove(line.substring(resume.length));
+          } else if (line.startsWith('Daemon will be stopped') ||
+              line.startsWith('> Configure project')) {
+            job['currentTask'] = 'Configuring Gradle';
+          } else if (line.startsWith('> Task ')) {
             job['currentTask'] = line.substring(7);
           }
         },
       );
+      allocation.pid = null;
       job['exitCode'] = result.exitCode;
-      await _guard('Recording workspace size', workspace.recordBuild);
+      workspace.recordBuild();
       if (cancelled || result.exitCode == 130) {
         job['status'] = 'cancelled';
         return;
@@ -897,7 +1086,7 @@ class ProjectWorker {
       if (result.exitCode != 0) {
         job['status'] = 'failed';
         job['error'] =
-            projectGradleFailure(result.lines) ??
+            result.gradleFailure ??
             'Gradle exited ${result.exitCode}; see ${log.path}';
         return;
       }
@@ -1059,5 +1248,59 @@ class ProjectWorker {
       'Reused verified artifacts from ${record['runId']}\n',
     );
     return true;
+  }
+}
+
+class _ProjectCoordinator {
+  _ProjectCoordinator(ProjectStore store)
+    : admission = ProjectAdmission(
+        () => store.limitsFile.existsSync()
+            ? ProjectBuildLimits.fromJson(projectReadJson(store.limitsFile))
+            : ProjectBuildLimits.defaults(),
+        freeDiskBytes: () => projectFreeBytes(store.workDirectory.path),
+        serverTps: store.recentServerTps,
+      );
+  final ProjectAdmission admission;
+  int blockedQueued = 0;
+  final capture = AsyncGate();
+  final runs = <ProjectWorker>[];
+  Completer<void> changed = Completer<void>();
+  void notify() {
+    changed.complete();
+    changed = Completer<void>();
+  }
+
+  bool olderUses(ProjectWorker worker, String key) => runs
+      .takeWhile((r) => r != worker)
+      .any(
+        (r) => r.usesWorkspace(key, worker._sourceKey(key.split(':').first)),
+      );
+  Set<String> get protectedWorkspaces => {
+    for (final r in runs.where((r) => r._prepared))
+      for (final key in r.plan.keys)
+        '${r._folder(r.plan.projectFor(key).id)}/${r.plan.targetFor(key).id}',
+  };
+  Set<String> get protectedCheckouts => {
+    for (final r in runs)
+      for (final id in r._origins.keys) r._folder(id),
+  };
+  Map<String, Object?> get snapshot {
+    admission.dependencies = runs
+        .where((r) => r._prepared)
+        .expand((r) => r.jobs)
+        .where(
+          (j) => j['status'] == 'queued' && j['waitReason'] == 'dependency',
+        )
+        .length;
+    final snapshot = admission.snapshot;
+    if (blockedQueued > 0) {
+      final reasons = snapshot['waiting'] as Map<String, int>;
+      reasons.update(
+        'workspace in use',
+        (n) => n + blockedQueued,
+        ifAbsent: () => blockedQueued,
+      );
+    }
+    return snapshot;
   }
 }
