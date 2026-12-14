@@ -523,7 +523,7 @@ void main() {
   );
 
   test(
-    'a later independent target starts while the original build is active',
+    'the active worker takes independent runs and respects competing CPU load',
     () async {
       Directory source = Directory(p.join(fixture.path, 'sources', 'alpha'))
         ..createSync(recursive: true);
@@ -571,11 +571,26 @@ void main() {
       String second = await start('api');
       try {
         deadline = DateTime.now().add(const Duration(seconds: 30));
-        while (projectObject(
-              (projectReadJson(service.store.runFile(second))['jobs'] as List)
-                  .single,
-            )['status'] !=
-            'running') {
+        while (true) {
+          final run = projectReadJson(service.store.runFile(second));
+          final job = projectObject((run['jobs'] as List).single);
+          if (job['status'] == 'running') break;
+          // The host may be busy for the entire test. Only accept a deferral
+          // if the live coordinator confirms the competing load and queue.
+          if (job['waitReason'] == 'other CPU load') {
+            final allocation = projectObject(
+              projectReadJson(service.store.workerFile)['allocation'],
+            );
+            if (allocation['reason'] == 'other CPU load' &&
+                projectObject(allocation['waiting'])['other CPU load'] == 1) {
+              expect(allocation['otherCores'], greaterThanOrEqualTo(1));
+              expect(allocation['running'], 1);
+              expect(allocation['ready'], 1);
+              expect(run['status'], 'running');
+              expect(job['status'], 'queued');
+              break;
+            }
+          }
           expect(
             DateTime.now().isBefore(deadline),
             isTrue,

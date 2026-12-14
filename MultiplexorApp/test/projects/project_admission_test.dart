@@ -286,6 +286,56 @@ void main() {
     },
   );
 
+  test(
+    'a later automatic run borrows idle cores before the first finishes',
+    () async {
+      final admission = ProjectAdmission(
+        () => limits,
+        probe: (_) async => const ProjectHostSample(
+          4,
+          16384,
+          14000,
+          false,
+          0,
+          {},
+          buildCores: 0,
+        ),
+      );
+      final started = Completer<void>();
+      final release = Completer<void>();
+      Future<void> submit(String id) => admission.run<void>(
+        run: id,
+        key: 'alpha/$id',
+        ceiling: limits,
+        auto: true,
+        elastic: true,
+        workers: 1,
+        memory: 512,
+        build: (allocation) async {
+          if (id == 'plugin') {
+            started.complete();
+            await release.future;
+          } else {
+            expect(admission.snapshot['running'], 2);
+            expect(allocation.workers, greaterThan(0));
+          }
+        },
+      );
+      final first = submit('plugin');
+      try {
+        await started.future;
+        expect(
+          admission.snapshot['workersUsed'],
+          admission.snapshot['workers'],
+        );
+        await submit('api').timeout(const Duration(seconds: 15));
+      } finally {
+        release.complete();
+        await first;
+      }
+    },
+  );
+
   test('a saved worker ceiling stays hard while the host is idle', () async {
     final ceiling = ProjectBuildLimits(workers: 1, jobs: 8, memoryMiB: 4096);
     final admission = ProjectAdmission(
