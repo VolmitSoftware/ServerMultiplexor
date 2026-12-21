@@ -9,6 +9,7 @@ import 'package:multiplexor/cli/local_command.dart';
 import 'package:path/path.dart' as p;
 
 import '../models/build_cache.dart';
+import '../models/build_version_catalog.dart';
 import '../models/consumer_profile.dart';
 import '../models/neoforge_version.dart';
 import '../models/gameplay_swarm.dart';
@@ -3543,6 +3544,94 @@ class NativeCommandService {
     return jar;
   }
 
+  InstalledServerSoftware? installedServerSoftware(
+    ConsumerProfile profile,
+    String instance,
+  ) {
+    final name = _validateSimpleName(instance, label: 'instance');
+    final source = _serverSource(profile, name);
+    final type = source['type'];
+    if (type == null || !_allBuildTypes.contains(type)) return null;
+    final jar = p.basename(source['installer'] ?? source['jar'] ?? '');
+    final mc = inferServerMinecraftVersion(
+      serverType: type,
+      minecraft: source['mc'],
+      jarPaths: [jar],
+    );
+    if (mc == null || !_isBuildLabel(mc)) return null;
+    return (
+      type: type,
+      name: name,
+      version: [mc, ?serverBuildLabel(type, mc, jar)].join(' '),
+    );
+  }
+
+  /// The picker asks the same resolver as a real download. No cache
+  /// changes or server operations are performed during a version check.
+  Future<BuildVersionCatalog> serverVersions(String type) async {
+    if (!_allBuildTypes.contains(type)) {
+      throw ArgumentError.value(type, 'type', 'Unknown server platform');
+    }
+    _ensureConsumerOwnsServerType(
+      _activeConsumer,
+      type,
+      command: 'build $type',
+    );
+    final cache = _cachedServerBuilds(_activeConsumer, type);
+    var versions = const <String>[];
+    // Some publishers list their builds in the version index itself.
+    final history = <String, List<String>>{};
+    try {
+      versions = await _resolveSupportedMcVersions(
+        type,
+        history: history,
+      ).timeout(const Duration(seconds: 12));
+      // A publisher may list a game release before a JAR exists. Do not
+      // advertise a Mojang fallback or use a cached build as "latest".
+      for (final mc in versions.reversed.take(3)) {
+        try {
+          final String name;
+          var recent = const <String>[];
+          if (type == 'spigot') {
+            final number = await _resolveSpigotBuildNumber(
+              mc,
+            ).timeout(const Duration(seconds: 8));
+            if (number == null) break;
+            name = 'spigot-$mc-$number.jar';
+          } else {
+            final build = await _resolveServerDownload(type, mc, {
+              if (type == 'neoforge' || type == 'forge')
+                'loader': ?history[mc]?.firstOrNull,
+            }).timeout(const Duration(seconds: 8));
+            name = build.name;
+            recent = history[mc] ?? build.recent;
+            if (type == 'forge') {
+              recent = await _recentForgeLoaders(mc, name, recent);
+            }
+          }
+          return BuildVersionCatalog(
+            type: type,
+            supported: versions,
+            latest: mc,
+            cache: cache,
+            latestJar: name,
+            recentBuilds: recent.where(_isBuildLabel).take(6).toList(),
+          );
+        } on _NoServerBuild {
+          versions = versions.where((version) => version != mc).toList();
+        }
+      }
+    } on Exception {
+      // Offline, rate-limited or malformed metadata. Preserve local choices.
+    }
+    return BuildVersionCatalog(
+      type: type,
+      supported: versions,
+      latest: null,
+      cache: cache,
+    );
+  }
+
   Future<String> _downloadServerJar(
     String directory,
     String normalized,
@@ -3550,43 +3639,41 @@ class NativeCommandService {
     Map<String, String> options,
     _NativeIoBuffer io,
   ) async {
-    switch (normalized) {
-      case 'paper':
-      case 'folia':
-        return _buildDownloadPaperLike(directory, normalized, mc, io);
-      case 'purpur':
-        return _buildDownloadPurpur(directory, mc, io);
-      case 'leaf':
-        return _buildDownloadLeaf(directory, mc, io);
-      case 'canvas':
-        return _buildDownloadCanvas(directory, mc, io);
-      case 'fabric':
-        return _buildDownloadFabric(
-          directory,
-          mc,
-          options['loader']?.trim(),
-          options['installer']?.trim(),
-          io,
+    final build = await _resolveServerDownload(normalized, mc, options);
+    final output = _serverDownloadPath(directory, build.name);
+    await _downloadToFile(build.url, output, io: io);
+    if (build.sha256 != null) {
+      final file = File(output);
+      if (file.lengthSync() == 0 || _sha256File(file) != build.sha256) {
+        file.deleteSyncSafe();
+        throw _NativeCommandException(
+          '${build.name} failed SHA-256 verification',
+          1,
         );
-      case 'forge':
-        return _buildDownloadForge(
-          directory,
-          mc,
-          options['loader']?.trim(),
-          io,
-        );
-      case 'mohist':
-        return _buildDownloadMohist(directory, mc, io);
-      case 'neoforge':
-        return _buildDownloadNeoForge(
-          directory,
-          mc,
-          options['loader']?.trim(),
-          io,
-        );
-      default:
-        throw _NativeCommandException('Unknown build target: $normalized', 2);
+      }
     }
+    io.write('[OK] Cached ${build.description}');
+    io.write('[INFO] Jar: $output');
+    return output;
+  }
+
+  Future<_ServerDownload> _resolveServerDownload(
+    String type,
+    String mc,
+    Map<String, String> options,
+  ) {
+    final loader = options['loader']?.trim();
+    return switch (type) {
+      'paper' || 'folia' => _paperLikeDownload(type, mc),
+      'purpur' => _purpurDownload(mc),
+      'leaf' => _leafDownload(mc),
+      'canvas' => _canvasDownload(mc),
+      'fabric' => _fabricDownload(mc, loader, options['installer']?.trim()),
+      'forge' => _forgeDownload(mc, loader),
+      'mohist' => _mohistDownload(mc),
+      'neoforge' => _neoForgeDownload(mc, loader),
+      _ => throw _NativeCommandException('Unknown build target: $type', 2),
+    };
   }
 
   String _serverDownloadPath(String directory, String name) {
@@ -3598,12 +3685,7 @@ class NativeCommandService {
     return p.join(directory, name);
   }
 
-  Future<String> _buildDownloadPaperLike(
-    String directory,
-    String type,
-    String mc,
-    _NativeIoBuffer io,
-  ) async {
+  Future<_ServerDownload> _paperLikeDownload(String type, String mc) async {
     final buildsUrl =
         'https://fill.papermc.io/v3/projects/$type/versions/$mc/builds';
     final buildsRaw = await _httpGetJsonList(buildsUrl);
@@ -3611,6 +3693,8 @@ class NativeCommandService {
     // Prefer the highest STABLE build, falling back to the highest build of any
     // channel when a freshly released Minecraft version only has experimental
     // builds. Fill v3 exposes the ready-to-use download URL directly.
+    final published = <int>[];
+    final stable = <int>[];
     var bestStableBuild = -1;
     String? stableDownloadUrl;
     var bestAnyBuild = -1;
@@ -3633,12 +3717,14 @@ class NativeCommandService {
         continue;
       }
       final buildNumber = build.toInt();
+      if (buildNumber > 0) published.add(buildNumber);
       if (buildNumber > bestAnyBuild) {
         bestAnyBuild = buildNumber;
         anyDownloadUrl = url.trim();
       }
       final isStable =
           raw['channel']?.toString().trim().toUpperCase() == 'STABLE';
+      if (isStable) stable.add(buildNumber);
       if (isStable && buildNumber > bestStableBuild) {
         bestStableBuild = buildNumber;
         stableDownloadUrl = url.trim();
@@ -3650,24 +3736,18 @@ class NativeCommandService {
         ? stableDownloadUrl
         : anyDownloadUrl;
     if (bestBuild <= 0 || downloadUrl == null) {
-      throw _NativeCommandException(
-        'No downloadable $type build found for mc=$mc',
-        1,
-      );
+      throw _NoServerBuild('No downloadable $type build found for mc=$mc');
     }
 
-    final output = _serverDownloadPath(directory, '$type-$mc-$bestBuild.jar');
-    await _downloadToFile(downloadUrl, output, io: io);
-    io.write('[OK] Cached $type build $bestBuild for mc=$mc');
-    io.write('[INFO] Jar: $output');
-    return output;
+    return _ServerDownload(
+      '$type-$mc-$bestBuild.jar',
+      downloadUrl,
+      '$type build $bestBuild for mc=$mc',
+      recent: _recentBuildNumbers(bestStableBuild > 0 ? stable : published),
+    );
   }
 
-  Future<String> _buildDownloadPurpur(
-    String directory,
-    String mc,
-    _NativeIoBuffer io,
-  ) async {
+  Future<_ServerDownload> _purpurDownload(String mc) async {
     final meta = await _httpGetJsonObject(
       'https://api.purpurmc.org/v2/purpur/$mc',
     );
@@ -3677,60 +3757,44 @@ class NativeCommandService {
       latestBuild = int.tryParse(builds['latest'].toString());
     }
     if (latestBuild == null || latestBuild <= 0) {
-      throw _NativeCommandException(
-        'Could not resolve latest Purpur build for mc=$mc',
-        1,
-      );
+      throw _NoServerBuild('Could not resolve latest Purpur build for mc=$mc');
     }
 
-    final downloadUrl =
-        'https://api.purpurmc.org/v2/purpur/$mc/$latestBuild/download';
-    final output = _serverDownloadPath(
-      directory,
+    final all = builds['all'];
+    return _ServerDownload(
       'purpur-$mc-$latestBuild.jar',
+      'https://api.purpurmc.org/v2/purpur/$mc/$latestBuild/download',
+      'purpur build $latestBuild for mc=$mc',
+      recent: all is List ? _recentBuildNumbers(all) : const [],
     );
-    await _downloadToFile(downloadUrl, output, io: io);
-    io.write('[OK] Cached purpur build $latestBuild for mc=$mc');
-    io.write('[INFO] Jar: $output');
-    return output;
   }
 
-  Future<String> _buildDownloadLeaf(
-    String directory,
-    String mc,
-    _NativeIoBuffer io,
-  ) async {
+  Future<_ServerDownload> _leafDownload(String mc) async {
     final release = await _httpGetJsonObject(
       '$_leafReleases/tags/ver-${Uri.encodeComponent(mc)}',
     );
     final asset = _leafJar(release, mc);
     if (asset == null) {
-      throw _NativeCommandException('No downloadable Leaf jar for mc=$mc', 1);
+      throw _NoServerBuild('No downloadable Leaf jar for mc=$mc');
     }
-    final output = _serverDownloadPath(directory, asset['name'] as String);
-    await _downloadToFile(
+    return _ServerDownload(
+      asset['name'] as String,
       asset['browser_download_url'] as String,
-      output,
-      io: io,
+      "${asset['name']} for mc=$mc",
     );
-    io.write('[OK] Cached ${asset['name']} for mc=$mc');
-    io.write('[INFO] Jar: $output');
-    return output;
   }
 
-  Future<String> _buildDownloadCanvas(
-    String directory,
-    String mc,
-    _NativeIoBuffer io,
-  ) async {
+  Future<_ServerDownload> _canvasDownload(String mc) async {
     final payload = await _httpGetJsonObject(
       'https://canvasmc.io/api/v2/builds/all?project=canvas&channel=$mc&experimental=true',
     );
     final builds = payload['builds'];
     if (builds is! List || builds.isEmpty) {
-      throw _NativeCommandException('No Canvas builds available for mc=$mc', 1);
+      throw _NoServerBuild('No Canvas builds available for mc=$mc');
     }
 
+    final published = <Object?>[];
+    final stable = <Object?>[];
     Map<String, dynamic>? selectedStable;
     Map<String, dynamic>? selectedAny;
     for (final raw in builds) {
@@ -3744,18 +3808,17 @@ class NativeCommandService {
       if (candidateUrl.isEmpty) {
         continue;
       }
+      published.add(candidate['buildNumber']);
       final experimental = candidate['isExperimental'] == true;
       if (!experimental) {
+        stable.add(candidate['buildNumber']);
         selectedStable = _newerCanvasBuild(selectedStable, candidate);
       }
       selectedAny = _newerCanvasBuild(selectedAny, candidate);
     }
     final selected = selectedStable ?? selectedAny;
     if (selected == null) {
-      throw _NativeCommandException(
-        'No downloadable Canvas build found for mc=$mc',
-        1,
-      );
+      throw _NoServerBuild('No downloadable Canvas build found for mc=$mc');
     }
 
     final downloadUrl = selected['downloadUrl'].toString().trim();
@@ -3764,14 +3827,12 @@ class NativeCommandService {
         selected['channelVersion']?.toString().trim().isNotEmpty == true
         ? selected['channelVersion'].toString().trim()
         : mc;
-    final output = _serverDownloadPath(
-      directory,
+    return _ServerDownload(
       'canvas-$channel-$buildNumber.jar',
+      downloadUrl,
+      'canvas build $buildNumber for mc=$channel',
+      recent: _recentBuildNumbers(selectedStable == null ? published : stable),
     );
-    await _downloadToFile(downloadUrl, output, io: io);
-    io.write('[OK] Cached canvas build $buildNumber for mc=$channel');
-    io.write('[INFO] Jar: $output');
-    return output;
   }
 
   Map<String, dynamic> _newerCanvasBuild(
@@ -3797,58 +3858,44 @@ class NativeCommandService {
     return current;
   }
 
-  Future<String> _buildDownloadFabric(
-    String directory,
+  Future<_ServerDownload> _fabricDownload(
     String mc,
     String? loaderInput,
     String? installerInput,
-    _NativeIoBuffer io,
   ) async {
-    final loader = loaderInput != null && loaderInput.isNotEmpty
-        ? loaderInput
-        : await _resolveLatestFabricLoader(mc);
+    final loaders = loaderInput != null && loaderInput.isNotEmpty
+        ? [loaderInput]
+        : await _fabricLoaders(mc);
+    final loader = loaders.last;
     final installer = installerInput != null && installerInput.isNotEmpty
         ? installerInput
         : await _resolveLatestFabricInstaller();
 
     final downloadUrl =
         'https://meta.fabricmc.net/v2/versions/loader/$mc/$loader/$installer/server/jar';
-    final output = _serverDownloadPath(
-      directory,
+    return _ServerDownload(
       'fabric-$mc-loader.$loader-installer.$installer.jar',
+      downloadUrl,
+      'fabric server launcher for mc=$mc loader=$loader installer=$installer',
+      recent: loaders.reversed.take(6).toList(),
     );
-    await _downloadToFile(downloadUrl, output, io: io);
-    io.write(
-      '[OK] Cached fabric server launcher for mc=$mc loader=$loader installer=$installer',
-    );
-    io.write('[INFO] Jar: $output');
-    return output;
   }
 
-  Future<String> _buildDownloadForge(
-    String directory,
-    String mc,
-    String? loaderInput,
-    _NativeIoBuffer io,
-  ) async {
+  Future<_ServerDownload> _forgeDownload(String mc, String? loaderInput) async {
     final loader = loaderInput != null && loaderInput.isNotEmpty
         ? loaderInput
         : await _resolveLatestForgeLoader(mc);
     final full = '$mc-$loader';
     final downloadUrl =
         'https://maven.minecraftforge.net/net/minecraftforge/forge/$full/forge-$full-installer.jar';
-    final output = _serverDownloadPath(directory, 'forge-$full-installer.jar');
-    await _downloadToFile(downloadUrl, output, io: io);
-    io.write('[OK] Cached forge installer for mc=$mc loader=$loader');
-    io.write('[INFO] Jar: $output');
-    return output;
+    return _ServerDownload(
+      'forge-$full-installer.jar',
+      downloadUrl,
+      'forge installer for mc=$mc loader=$loader',
+    );
   }
 
-  Future<String> _buildDownloadMohist(
-    String directory,
-    String mc,
-    _NativeIoBuffer io,
-  ) async {
+  Future<_ServerDownload> _mohistDownload(String mc) async {
     final base = '$_mohistProject/${Uri.encodeComponent(mc)}/builds';
     final latest = await _httpGetJsonObject('$base/latest');
     final latestBuild = latest['id'];
@@ -3863,49 +3910,28 @@ class NativeCommandService {
       );
     }
 
-    final String output = _serverDownloadPath(
-      directory,
+    return _ServerDownload(
       'mohist-$mc-$latestBuild.jar',
+      '$base/$latestBuild/download',
+      'Mohist build $latestBuild for mc=$mc',
+      sha256: expectedSha256,
     );
-    await _downloadToFile('$base/$latestBuild/download', output, io: io);
-    if (File(output).lengthSync() == 0) {
-      File(output).deleteSyncSafe();
-      throw _NativeCommandException(
-        'Mohist build $latestBuild returned an empty jar',
-        1,
-      );
-    }
-    if (_sha256File(File(output)) != expectedSha256) {
-      File(output).deleteSyncSafe();
-      throw _NativeCommandException(
-        'Mohist build $latestBuild failed SHA-256 verification',
-        1,
-      );
-    }
-    io.write('[OK] Cached Mohist build $latestBuild for mc=$mc');
-    io.write('[INFO] Jar: $output');
-    return output;
   }
 
-  Future<String> _buildDownloadNeoForge(
-    String directory,
+  Future<_ServerDownload> _neoForgeDownload(
     String mc,
     String? loaderInput,
-    _NativeIoBuffer io,
   ) async {
     final loader = loaderInput != null && loaderInput.isNotEmpty
         ? loaderInput
         : await _resolveLatestNeoForgeLoader(mc);
     final downloadUrl =
         'https://maven.neoforged.net/releases/net/neoforged/neoforge/$loader/neoforge-$loader-installer.jar';
-    final output = _serverDownloadPath(
-      directory,
+    return _ServerDownload(
       'neoforge-$loader-installer.jar',
+      downloadUrl,
+      'neoforge installer for loader=$loader',
     );
-    await _downloadToFile(downloadUrl, output, io: io);
-    io.write('[OK] Cached neoforge installer for loader=$loader');
-    io.write('[INFO] Jar: $output');
-    return output;
   }
 
   Future<String> _buildWithBuildTools(
@@ -4101,7 +4127,7 @@ class NativeCommandService {
     }
   }
 
-  Future<String> _resolveLatestFabricLoader(String mc) async {
+  Future<List<String>> _fabricLoaders(String mc) async {
     final payload = await _httpGetJsonList(
       'https://meta.fabricmc.net/v2/versions/loader/$mc',
     );
@@ -4121,12 +4147,9 @@ class NativeCommandService {
     }
     versions.sort(_compareDottedVersions);
     if (versions.isEmpty) {
-      throw _NativeCommandException(
-        'Could not resolve Fabric loader for mc=$mc',
-        1,
-      );
+      throw _NoServerBuild('Could not resolve Fabric loader for mc=$mc');
     }
-    return versions.last;
+    return versions;
   }
 
   Future<String> _resolveLatestFabricInstaller() async {
@@ -4150,23 +4173,47 @@ class NativeCommandService {
     return versions.last;
   }
 
+  // The promoted download remains authoritative if Maven history is
+  // unavailable or a newer loader has yet to be promoted.
+  Future<List<String>> _recentForgeLoaders(
+    String mc,
+    String jar,
+    List<String> promoted,
+  ) async {
+    try {
+      final loaders = await _forgeLoaders(
+        mc,
+      ).timeout(const Duration(seconds: 3));
+      final latest = serverBuildLabel('forge', mc, jar);
+      final selected = loaders.indexOf(latest ?? '');
+      if (selected >= 0) {
+        return loaders.sublist(0, selected + 1).reversed.toList();
+      }
+    } on Exception {
+      // Optional build history.
+    }
+    return promoted;
+  }
+
+  List<String> _promotedForgeLoaders(Map promos, String mc) => {
+    for (final key in ['$mc-latest', '$mc-recommended'])
+      if (promos[key] case final String value when value.trim().isNotEmpty)
+        value.trim(),
+  }.toList();
+
   Future<String> _resolveLatestForgeLoader(String mc) async {
     try {
-      final promotions = await _httpGetJsonObject(
-        'https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json',
-      );
-      final promosRaw = promotions['promos'];
-      if (promosRaw is Map) {
-        final promos = Map<String, dynamic>.from(promosRaw);
-        for (final key in <String>['$mc-latest', '$mc-recommended']) {
-          final value = promos[key]?.toString().trim() ?? '';
-          if (value.isNotEmpty) {
-            return value;
-          }
-        }
+      final promotions = await _httpGetJsonObject(_forgePromotions);
+      final promos = promotions['promos'];
+      if (promos is Map) {
+        final loaders = _promotedForgeLoaders(promos, mc);
+        if (loaders.isNotEmpty) return loaders.first;
       }
     } catch (_) {}
+    return (await _forgeLoaders(mc)).last;
+  }
 
+  Future<List<String>> _forgeLoaders(String mc) async {
     final metadata = await _httpGetText(
       'https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml',
     );
@@ -4186,17 +4233,11 @@ class NativeCommandService {
     final loaders =
         matches.map((full) => full.substring('$mc-'.length)).toList()
           ..sort(_compareDottedVersions);
-    return loaders.last;
+    return loaders;
   }
 
   Future<String> _resolveLatestNeoForgeLoader(String mc) async {
-    final metadata = await _httpGetText(
-      'https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml',
-    );
-    final versions = RegExp(r'<version>([^<]+)</version>')
-        .allMatches(metadata)
-        .map((m) => m.group(1)!.trim())
-        .toList(growable: false);
+    final versions = await _neoForgeReleases();
     final matches = versions
         .where(
           (String version) => minecraftVersionFromNeoForgeLoader(version) == mc,
@@ -4731,37 +4772,41 @@ class NativeCommandService {
       );
     }
     final types = target == 'all' ? _allBuildTypes : <String>[target];
-    final now = DateTime.now();
     for (final type in types) {
-      final dir = Directory(_buildDir(profile, type));
-      if (!dir.existsSync()) {
-        continue;
-      }
-      final jars =
-          dir
-              .listSync()
-              .whereType<File>()
-              .where((f) => f.path.endsWith('.jar'))
-              .where((f) => p.basename(f.path) != 'latest.jar')
-              .where(
-                (f) =>
-                    mcFilter == null ||
-                    mcFilter.isEmpty ||
-                    inferServerMinecraftVersion(
-                          serverType: type,
-                          jarPaths: <String>[f.path],
-                        ) ==
-                        mcFilter,
-              )
-              .toList(growable: false)
-            ..sort(
-              (a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()),
-            );
-      for (final jar in jars) {
-        final age = now.difference(jar.lastModifiedSync()).inSeconds;
-        io.write('$type\t${p.basename(jar.path)}\t${age < 0 ? 0 : age}');
+      for (final item in _cachedServerBuilds(profile, type)) {
+        if (mcFilter == null ||
+            mcFilter.isEmpty ||
+            item.matchesVersion(mcFilter)) {
+          io.write('$type\t${item.jarName}\t${item.age.inSeconds}');
+        }
       }
     }
+  }
+
+  List<BuildCacheEntry> _cachedServerBuilds(
+    ConsumerProfile profile,
+    String type,
+  ) {
+    // A read-only check must not initialize a consumer's directories.
+    final dir = Directory(
+      p.join(consumerService.rootFor(profile), 'builds', type),
+    );
+    if (!dir.existsSync()) return const [];
+    final now = DateTime.now();
+    return [
+      for (final file in dir.listSync().whereType<File>())
+        if (file.path.endsWith('.jar') && p.basename(file.path) != 'latest.jar')
+          BuildCacheEntry(
+            type: type,
+            jarName: p.basename(file.path),
+            age: Duration(
+              microseconds: max(
+                0,
+                now.difference(file.lastModifiedSync()).inMicroseconds,
+              ),
+            ),
+          ),
+    ]..sort((a, b) => a.age.compareTo(b.age));
   }
 
   Future<String> _resolveLatestMcVersion(String type) async {
@@ -4805,7 +4850,10 @@ class NativeCommandService {
     return const <String>[];
   }
 
-  Future<List<String>> _resolveSupportedMcVersions(String type) {
+  Future<List<String>> _resolveSupportedMcVersions(
+    String type, {
+    Map<String, List<String>>? history,
+  }) {
     switch (type) {
       case 'paper':
       case 'folia':
@@ -4819,11 +4867,11 @@ class NativeCommandService {
       case 'fabric':
         return _resolveFabricMcVersions();
       case 'forge':
-        return _resolveForgeMcVersions();
+        return _resolveForgeMcVersions(history: history);
       case 'mohist':
-        return _resolveMohistMcVersions();
+        return _resolveMohistMcVersions(history: history);
       case 'neoforge':
-        return _resolveNeoForgeMcVersions();
+        return _resolveNeoForgeMcVersions(history: history);
       case 'spigot':
         return _resolveSpigotMcVersions();
       default:
@@ -5063,10 +5111,13 @@ class NativeCommandService {
     return versions.isEmpty ? null : versions.last;
   }
 
-  Future<List<String>> _resolveForgeMcVersions() async {
-    final payload = await _httpGetJsonObject(
-      'https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json',
-    );
+  static const _forgePromotions =
+      'https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json';
+
+  Future<List<String>> _resolveForgeMcVersions({
+    Map<String, List<String>>? history,
+  }) async {
+    final payload = await _httpGetJsonObject(_forgePromotions);
     final promosRaw = payload['promos'];
     if (promosRaw is! Map) {
       return const <String>[];
@@ -5083,6 +5134,11 @@ class NativeCommandService {
         versions.add(version);
       }
     }
+    if (history != null) {
+      for (final mc in versions) {
+        history[mc] = _promotedForgeLoaders(promosRaw, mc);
+      }
+    }
     return _stableSortedMcVersions(versions);
   }
 
@@ -5093,7 +5149,9 @@ class NativeCommandService {
 
   static const _mohistProject = 'https://api.mohistmc.com/project/mohist';
 
-  Future<List<String>> _resolveMohistMcVersions() async {
+  Future<List<String>> _resolveMohistMcVersions({
+    Map<String, List<String>>? history,
+  }) async {
     final advertised = await _httpGetJsonList('$_mohistProject/versions');
     final downloadable = <String>[];
     for (final version in _stableSortedMcVersions(
@@ -5105,6 +5163,9 @@ class NativeCommandService {
         );
         if (builds.whereType<Map>().any((build) => build['id'] is int)) {
           downloadable.add(version);
+          history?[version] = _recentBuildNumbers(
+            builds.whereType<Map>().map((build) => build['id']),
+          );
         }
       } on _NativeCommandException {
         continue;
@@ -5118,16 +5179,30 @@ class NativeCommandService {
     return versions.isEmpty ? null : versions.last;
   }
 
-  Future<List<String>> _resolveNeoForgeMcVersions() async {
+  Future<Iterable<String>> _neoForgeReleases() async {
     final metadata = await _httpGetText(
       'https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml',
     );
-    final versions = RegExp(r'<version>([^<]+)</version>')
-        .allMatches(metadata)
-        .map((m) => m.group(1)?.trim() ?? '')
-        .map(minecraftVersionFromNeoForgeLoader)
-        .whereType<String>()
-        .toSet();
+    return RegExp(
+      r'<version>([^<]+)</version>',
+    ).allMatches(metadata).map((m) => m.group(1)!.trim());
+  }
+
+  Future<List<String>> _resolveNeoForgeMcVersions({
+    Map<String, List<String>>? history,
+  }) async {
+    final versions = <String>{};
+    for (final id in await _neoForgeReleases()) {
+      final mc = minecraftVersionFromNeoForgeLoader(id);
+      if (mc == null) continue;
+      versions.add(mc);
+      if (history != null) (history[mc] ??= []).add(id);
+    }
+    if (history != null && versions.isNotEmpty) {
+      for (final loaders in history.values) {
+        loaders.sort((a, b) => _compareDottedVersions(b, a));
+      }
+    }
     return _stableSortedMcVersions(versions);
   }
 
@@ -5965,7 +6040,7 @@ class NativeCommandService {
       final launchWorkingDir = _runtimeLaunchWorkingDir(profile, instance);
       String? log4jPath;
       if (!proxy && settings.consoleLogFormat == 'minimal') {
-        log4jPath = _ensureMinimalLog4jConfig(profile, instance);
+        log4jPath = _ensureMinimalLog4jConfig(profile, instance, launch);
       }
       final javaCommandParts = <String>[
         javaExecutable,
@@ -6197,7 +6272,7 @@ class NativeCommandService {
       String? log4jPath;
       final bool proxy = _instanceIsVelocity(profile, instance);
       if (!proxy && settings.consoleLogFormat == 'minimal') {
-        log4jPath = _ensureMinimalLog4jConfig(profile, instance);
+        log4jPath = _ensureMinimalLog4jConfig(profile, instance, launch);
       }
       server = await Process.start(
         await _runtimeJavaPreflight(profile, instance),
@@ -7804,55 +7879,6 @@ class NativeCommandService {
     return fresh;
   }
 
-  String _runtimeLogTail(
-    ConsumerProfile profile,
-    String instance, {
-    int maxBytes = 65536,
-  }) {
-    final file = File(_runtimeLogFile(profile, instance));
-    if (!file.existsSync()) {
-      return '';
-    }
-    final RandomAccessFile raf = file.openSync();
-    try {
-      final int length = raf.lengthSync();
-      final int start = length > maxBytes ? length - maxBytes : 0;
-      raf.setPositionSync(start);
-      final List<int> bytes = raf.readSync(length - start);
-      return utf8.decode(bytes, allowMalformed: true);
-    } catch (_) {
-      return '';
-    } finally {
-      raf.closeSync();
-    }
-  }
-
-  /// Whether the startup "Done" marker appears in the head of the log, where
-  /// it lives even after it has scrolled out of the tail window read by
-  /// [classifyRuntimeLogTail]. Used as a fallback so long-running or busy
-  /// servers are not stuck reporting "starting".
-  bool _runtimeLogHasReadyMarker(
-    ConsumerProfile profile,
-    String instance, {
-    int maxBytes = 131072,
-  }) {
-    final file = File(_runtimeLogFile(profile, instance));
-    if (!file.existsSync()) {
-      return false;
-    }
-    final RandomAccessFile raf = file.openSync();
-    try {
-      final int length = raf.lengthSync();
-      final int count = length > maxBytes ? maxBytes : length;
-      final List<int> bytes = raf.readSync(count);
-      return logContainsReadyMarker(utf8.decode(bytes, allowMalformed: true));
-    } catch (_) {
-      return false;
-    } finally {
-      raf.closeSync();
-    }
-  }
-
   Future<RuntimeState> _runtimeStateOf(
     ConsumerProfile profile,
     String instance,
@@ -7861,14 +7887,11 @@ class NativeCommandService {
     if (!await _runtimeRunning(profile, instance)) {
       return restartPending ? RuntimeState.restarting : RuntimeState.stopped;
     }
-    final RuntimeState fromLog = classifyRuntimeLogTail(
-      _runtimeLogTail(profile, instance),
+    final RuntimeState fromLog = readRuntimeLogState(
+      File(_runtimeLogFile(profile, instance)),
+      File(p.join(_instanceDir(profile, instance), 'logs', 'latest.log')),
     );
-    // The "Done" marker can scroll out of the tail window on a busy or
-    // long-running server, so a marker anywhere in the log head also counts.
-    if (fromLog == RuntimeState.running ||
-        (fromLog == RuntimeState.starting &&
-            _runtimeLogHasReadyMarker(profile, instance))) {
+    if (fromLog == RuntimeState.running) {
       // Restart completed; any leftover marker is stale.
       File(_runtimeRestartPendingFile(profile, instance)).deleteSyncSafe();
       return RuntimeState.running;
@@ -8339,11 +8362,16 @@ class NativeCommandService {
   /// schemes, and it targets only `RCON Client` thread lifecycle lines so real
   /// RCON warnings and errors still surface. It applies to both the console and
   /// `logs/latest.log`, so the spam is gone from the file too.
-  String _ensureMinimalLog4jConfig(ConsumerProfile profile, String instance) {
+  String _ensureMinimalLog4jConfig(
+    ConsumerProfile profile,
+    String instance,
+    _LaunchTarget launch,
+  ) {
     final dir = _instanceDir(profile, instance);
     final path = p.join(dir, '.multiplexor-log4j2.xml');
     final String body = buildMinimalLog4jConfig(
       _instanceSourceType(profile, instance),
+      jarPath: launch.kind == _LaunchKind.jar ? launch.path : null,
     );
     final file = File(path);
     if (!file.existsSync() || file.readAsStringSync() != body) {
@@ -11785,6 +11813,37 @@ class _TmuxSnapshot {
   final DateTime takenAt;
   final Map<String, _TmuxSession> sessions;
   final String? error;
+}
+
+class _NoServerBuild extends _NativeCommandException {
+  _NoServerBuild(String message) : super(message, 1);
+}
+
+class _ServerDownload {
+  const _ServerDownload(
+    this.name,
+    this.url,
+    this.description, {
+    this.sha256,
+    this.recent = const [],
+  });
+  final String name, url, description;
+  final String? sha256;
+  final List<String> recent;
+}
+
+bool _isBuildLabel(String value) => RegExp(r'^#?[\w.-]+$').hasMatch(value);
+
+List<String> _recentBuildNumbers(Iterable<dynamic> builds) {
+  final ids =
+      builds
+          .map((id) => int.tryParse('$id'))
+          .whereType<int>()
+          .where((id) => id > 0)
+          .toSet()
+          .toList()
+        ..sort((a, b) => b.compareTo(a));
+  return ids.take(6).map((id) => '#$id').toList();
 }
 
 class _NativeCommandException implements Exception {

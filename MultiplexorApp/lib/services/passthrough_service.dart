@@ -1,3 +1,4 @@
+import '../models/build_version_catalog.dart';
 import '../models/consumer_profile.dart';
 import '../models/backup_summary.dart';
 import '../utils/process_runner.dart';
@@ -47,6 +48,14 @@ class PassthroughService {
   Future<CapturedResult> capture(List<String> args) async {
     return _native.execute(args, stream: false);
   }
+
+  InstalledServerSoftware? installedServerSoftware(
+    ConsumerProfile profile,
+    String instance,
+  ) => _native.installedServerSoftware(profile, instance);
+
+  Future<BuildVersionCatalog> serverVersions(String type) =>
+      _native.serverVersions(type);
 
   List<BackupSummary> listBackups(String instance) =>
       _native.listBackups(instance);

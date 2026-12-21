@@ -34,7 +34,9 @@ class ProjectDashboard {
   ProjectDashboard({
     required ProjectBuildService service,
     String? initialTarget,
+    SpaceBackground? space,
   }) : this.withCallbacks(
+         space: space,
          initialTarget: initialTarget,
          loadCatalog: service.catalog,
          loadStatus: service.status,
@@ -51,6 +53,7 @@ class ProjectDashboard {
 
   ProjectDashboard.withCallbacks({
     this.initialTarget,
+    SpaceBackground? space,
     required List<Map<String, Object?>> Function() loadCatalog,
     required Map<String, Object?> Function() loadStatus,
     required ProjectDashboardCommand command,
@@ -68,7 +71,8 @@ class ProjectDashboard {
     Future<List<String>> Function(String, int)? logReader,
     Duration refreshInterval = const Duration(seconds: 1),
     Duration yieldInterval = const Duration(milliseconds: 10),
-  }) : _loadCatalog = loadCatalog,
+  }) : _space = space ?? SpaceBackground(),
+       _loadCatalog = loadCatalog,
        _loadStatus = loadStatus,
        _loadLimits = loadLimits ?? ProjectBuildLimits.defaults,
        _loadDestinations = loadDestinations ?? (() => <Map<String, Object?>>[]),
@@ -94,6 +98,7 @@ class ProjectDashboard {
        _yieldInterval = yieldInterval;
 
   final String? initialTarget;
+  final SpaceBackground _space;
   Map<String, Object?> _allocation = {};
   final List<Map<String, Object?>> Function() _loadCatalog;
   final Map<String, Object?> Function() _loadStatus;
@@ -733,6 +738,10 @@ class ProjectDashboard {
         _notice = 'Selection changed · choose the command again';
         return;
       }
+      if (key == SpaceBackground.id) {
+        _space.toggle();
+        return;
+      }
       event = TermEvent(TermEventKind.char, char: key);
     }
     if (event.kind == TermEventKind.ctrlK ||
@@ -757,6 +766,8 @@ class ProjectDashboard {
           ],
           if (_lastFailure != null) const PaletteEntry('f', 'Last error', 'f'),
           ..._commands,
+          if (!help && NebulaLayer.supported(_theme))
+            PaletteEntry(SpaceBackground.id, _space.commandLabel),
           if (!help) const PaletteEntry('?', 'Keyboard shortcuts', '?'),
         ],
         title: help ? 'Project shortcuts' : 'Project commands',
@@ -866,6 +877,8 @@ class ProjectDashboard {
         if (event.button == 0 && button != null && button == _buttonAt(event)) {
           if (button == 'back') {
             _active = false;
+          } else if (button == SpaceBackground.id) {
+            _space.toggle();
           } else {
             await _action(ProjectDashboardAction.values.byName(button));
           }
@@ -953,6 +966,7 @@ class ProjectDashboard {
         () => _prompt(
           action,
           ProjectDashboardSelection(
+            spaceEnabled: _space.enabled,
             row: _nodes.isEmpty ? null : _nodes[_selected].target,
             node: _nodes.isEmpty ? null : _nodes[_selected],
             rows: _rows,
@@ -1095,6 +1109,7 @@ class ProjectDashboard {
     _lastColumns = columns;
     _lastLines = lines;
     _frame = renderProjectDashboard(
+      space: _space,
       columns: columns,
       lines: lines,
       nodes: _nodes,
@@ -1119,7 +1134,7 @@ class ProjectDashboard {
       summary: _showOutput ? _summary : null,
     );
     _logOffset = _frame!.logView?.offset ?? _logOffset;
-    _background = NebulaLayer.supported(_theme)
+    _background = _space.active(_theme)
         ? NebulaLayer(_frame!.lines, columns, _theme)
         : null;
     _paint(now, tick);

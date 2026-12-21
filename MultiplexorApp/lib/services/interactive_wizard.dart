@@ -772,8 +772,11 @@ class InteractiveWizard {
   MonitorView _monitorView = MonitorView.local;
   final _monitorLayout = MonitorLayout();
   final _localOperations = MonitorOperations();
+  late final _downloads = ServerDownloads(_downloadServerBuild);
+
   final _remoteOperations = <String?, MonitorOperations>{};
   bool _operationsBusy() =>
+      _downloads.busy ||
       _localOperations.busy ||
       _remoteOperations.values.any((group) => group.busy);
 
@@ -841,6 +844,7 @@ class InteractiveWizard {
     } finally {
       await Future.wait([
         _localOperations.settle(),
+        _downloads.settle(),
         for (final group in _remoteOperations.values) group.settle(),
       ]);
       passthrough.disposeRcon();
@@ -4750,6 +4754,12 @@ class InteractiveWizard {
         ),
     ],
     loadAges: _platformAges,
+    downloads: _downloads,
+    installedVersion: (id) {
+      final target = localMonitorTarget(id);
+      if (target == null) return null;
+      return passthrough.installedServerSoftware(target.$1, target.$2);
+    },
     loadVersions: (type) => _loadCatalog(type, localServerPlatforms[type]!),
     validName: _isValidInstanceName,
     validVersion: _looksLikeMinecraftVersion,
@@ -4762,6 +4772,16 @@ class InteractiveWizard {
       );
     },
   );
+
+  Future<bool> _downloadServerBuild(String type, String version) async {
+    final source = _commandsForConsumer(localServerPlatforms[type]!);
+    try {
+      final result = await source.capture(['build', type, '--mc', version]);
+      return result.success;
+    } finally {
+      source.disposeRcon();
+    }
+  }
 
   Future<Map<String, Duration?>> _platformAges() async {
     final entries = await Future.wait(
@@ -4792,6 +4812,7 @@ class InteractiveWizard {
       version: version,
       cachedAge: newestCachedAge(draft.catalog.cache, version: version),
       offline: draft.catalog.metadataUnavailable,
+      newBuild: draft.catalog.needsNewBuild(version),
     );
     final bool isMohist = type == 'mohist';
     final bool isolated = !draft.shared && !draft.plugins;
@@ -5160,26 +5181,13 @@ class InteractiveWizard {
     type ??= 'custom';
     final String currentType = type;
 
-    final bool confirmedRisk = await Ui.confirm(
-      'Back up $name, test the update on a staging copy, then apply it? '
+    Future<bool> confirmUpdate(String version) => Ui.confirm(
+      'Back up $name, test $version on a staging copy, then apply it? '
       'A failed startup restores the backup.',
     );
-    if (!confirmedRisk) {
-      return;
-    }
 
-    if (!const <String>{
-      'paper',
-      'purpur',
-      'folia',
-      'canvas',
-      'leaf',
-      'spigot',
-      'forge',
-      'mohist',
-      'fabric',
-      'neoforge',
-    }.contains(currentType)) {
+    if (!localServerPlatforms.containsKey(currentType)) {
+      if (!await confirmUpdate('the update')) return;
       final String jar = await Ui.input(
         'Replacement server jar',
         validator: (String path) =>
@@ -5207,12 +5215,18 @@ class InteractiveWizard {
       return;
     }
 
-    final _BuildVersionChoice choice = await _pickSupportedVersion(currentType);
+    final choice = await _pickSupportedVersion(currentType);
+    if (!await confirmUpdate(
+      '${_serverTypeLabel(currentType)} ${choice.version}',
+    )) {
+      return;
+    }
     final bool refresh = _announceRefreshPlan(
       type: currentType,
       version: choice.version,
       cachedAge: choice.cachedAge,
       offline: choice.offline,
+      newBuild: choice.newBuild,
     );
 
     Ui.doing(
@@ -5304,6 +5318,7 @@ class InteractiveWizard {
   // ─── Build & tuning ──────────────────────────────────────────────────
 
   Future<void> _projectsDashboard({String? initialTarget}) => ProjectDashboard(
+    space: _monitorLayout.space,
     initialTarget: initialTarget,
     service: ProjectBuildService(rootDirectory: passthrough.context.rootDir),
   ).run();
@@ -5586,17 +5601,7 @@ class InteractiveWizard {
   ) async {
     final scoped = _commandsForConsumer(profile);
     try {
-      final (supported, latest, cache) = await (
-        _resolveSupportedVersions(type, source: scoped),
-        _resolveLatestVersion(type, source: scoped),
-        _cachedBuilds(type, source: scoped),
-      ).wait;
-      return BuildVersionCatalog(
-        type: type,
-        supported: supported,
-        latest: latest,
-        cache: cache,
-      );
+      return await scoped.serverVersions(type);
     } finally {
       scoped.disposeRcon();
     }
@@ -5604,92 +5609,79 @@ class InteractiveWizard {
 
   Future<_BuildVersionChoice> _pickSupportedVersion(String type) async {
     final String label = _serverTypeLabel(type);
-    final catalog = await Ui.spin(
-      'Fetching $label versions',
-      () => _loadCatalog(type, _activeConsumer()),
-    );
-    final supported = catalog.supported;
-    final latest = catalog.latest;
-    final cache = catalog.cache;
-    Future<_BuildVersionChoice> manualEntry() async {
-      final String manual = await Ui.input(
-        '$label Minecraft version',
-        defaultValue: latest,
-        validator: _looksLikeMinecraftVersion,
-        validationMessage: 'Use a version like 1.21.11 or 26.1.2.',
+    while (true) {
+      final catalog = await Ui.spin(
+        'Checking $label versions',
+        () => _loadCatalog(type, _activeConsumer()),
       );
-      final String trimmed = manual.trim();
+      final visible = catalog.versions.take(30).toList();
+      String? versionDetail(String version) {
+        final cached = catalog.cachedFor(version);
+        final parts = [
+          if (version == catalog.latest)
+            Ui.theme.paint(
+              ['latest', ?catalog.latestBuild].join(' '),
+              Ui.theme.accent,
+            ),
+          if (cached != null)
+            Ui.theme.paint(
+              [
+                'cached',
+                ?serverBuildLabel(type, version, cached.jarName),
+                formatBuildAge(cached.age),
+              ].join(' '),
+              catalog.needsNewBuild(version) ? Ui.theme.warn : Ui.theme.ok,
+            ),
+        ];
+        return parts.isEmpty
+            ? null
+            : parts.join(Ui.theme.paint(' · ', Ui.theme.muted));
+      }
+
+      final selected = await menuSelect<String>(
+        '$label version',
+        [
+          const MenuEntry<String>(
+            'Refresh latest',
+            value: 'refresh',
+            shortcut: 'r',
+          ),
+          for (final version in visible)
+            MenuEntry<String>(
+              'Minecraft $version',
+              value: version,
+              detail: versionDetail(version),
+            ),
+          const MenuEntry<String>('Enter another version', value: ''),
+        ],
+        initialIndex: visible.isEmpty
+            ? 0
+            : 1 +
+                  visible
+                      .indexOf(catalog.latest ?? '')
+                      .clamp(0, visible.length - 1),
+        footer: catalog.metadataUnavailable
+            ? 'Latest unavailable · choose a cached version or press r to retry'
+            : catalog.recentBuilds.isNotEmpty
+            ? 'Recent ${catalog.latest} builds   ${catalog.recentBuilds.join('  ')}'
+            : '${catalog.supported.length} supported versions · r Refresh latest',
+      );
+      if (selected == 'refresh') continue;
+      final version = selected.isNotEmpty
+          ? selected
+          : (await Ui.input(
+              '$label Minecraft version',
+              defaultValue: catalog.latest,
+              validator: _looksLikeMinecraftVersion,
+              validationMessage: 'Use a version like 1.21.11 or 26.1.2.',
+            )).trim();
       return _BuildVersionChoice(
-        version: trimmed,
-        isLatest: trimmed == latest,
-        cachedAge: newestCachedAge(cache, version: trimmed),
+        version: version,
+        newBuild: catalog.needsNewBuild(version),
+        cachedAge: catalog.cachedFor(version)?.age,
         offline: catalog.metadataUnavailable,
       );
     }
-
-    final List<String> visible = catalog.versions.take(30).toList();
-
-    String? versionDetail(String version) {
-      final List<String> parts = <String>[
-        if (version == latest) Ui.theme.paint('latest', Ui.theme.accent),
-      ];
-      final Duration? age = newestCachedAge(cache, version: version);
-      if (age != null) {
-        parts.add(
-          Ui.theme.paint(
-            'cached ${formatBuildAge(age)}',
-            age <= BuildCachePolicy.ttl ? Ui.theme.ok : Ui.theme.warn,
-          ),
-        );
-      }
-      return parts.isEmpty
-          ? null
-          : parts.join(Ui.theme.paint(' · ', Ui.theme.muted));
-    }
-
-    final Duration? newestAny = newestCachedAge(cache);
-    final String footer = Ui.theme.paint(
-      catalog.metadataUnavailable
-          ? 'Upstream metadata unavailable · cached versions remain usable · retry or enter a version'
-          : newestAny == null
-          ? '$label builds: none cached · create fetches fresh from upstream'
-          : '$label builds updated ${formatBuildAge(newestAny)} · auto-refresh after ${BuildCachePolicy.ttl.inHours}h',
-      Ui.theme.muted,
-    );
-
-    final List<MenuEntry<String>> entries = <MenuEntry<String>>[
-      for (final String version in visible)
-        MenuEntry<String>(
-          'Minecraft $version',
-          value: version,
-          detail: versionDetail(version),
-        ),
-      MenuEntry<String>(
-        'Enter another version',
-        value: '',
-        detail: supported.length > visible.length
-            ? '${supported.length - visible.length} older not shown'
-            : null,
-      ),
-      if (catalog.metadataUnavailable)
-        const MenuEntry<String>('Retry upstream metadata', value: 'retry'),
-    ];
-
-    final String selected = await menuSelect<String>(
-      '$label version${catalog.metadataUnavailable ? ' (metadata unavailable)' : ' (${supported.length} supported)'}',
-      entries,
-      footer: footer,
-    );
-    if (selected == 'retry') return _pickSupportedVersion(type);
-    if (selected.isEmpty) {
-      return manualEntry();
-    }
-    return _BuildVersionChoice(
-      version: selected,
-      isLatest: selected == latest,
-      cachedAge: newestCachedAge(cache, version: selected),
-      offline: catalog.metadataUnavailable,
-    );
   }
 
   /// Decides whether a create/update pulls a fresh build and says so;
@@ -5698,14 +5690,19 @@ class InteractiveWizard {
     required String type,
     required String version,
     required Duration? cachedAge,
+    required bool newBuild,
     bool offline = false,
   }) {
     final String label = _serverTypeLabel(type);
     if (offline && cachedAge != null) {
       Ui.note(
-        'Using cached $label $version; upstream metadata is unavailable.',
+        'Using cached $label $version. Upstream metadata is unavailable.',
       );
       return false;
+    }
+    if (newBuild && cachedAge != null) {
+      Ui.info('A newer $label $version build is available. Fetching it now.');
+      return true;
     }
     final bool refresh = BuildCachePolicy.shouldRefresh(
       type: type,
@@ -5913,75 +5910,6 @@ class InteractiveWizard {
     );
   }
 
-  Future<String?> _resolveLatestVersion(
-    String type, {
-    PassthroughService? source,
-  }) async {
-    final CapturedResult result = await (source ?? passthrough).capture(
-      <String>['build', 'latest', type],
-    );
-    if (!result.success) {
-      return null;
-    }
-    final List<String> lines = '${result.stdout}\n${result.stderr}'
-        .split('\n')
-        .map((String line) => line.trim())
-        .where((String line) => line.isNotEmpty)
-        .toList(growable: false);
-    for (final String line in lines.reversed) {
-      if (RegExp(r'^\d+\.\d+(\.\d+)?$').hasMatch(line)) {
-        return line;
-      }
-    }
-    return null;
-  }
-
-  Future<List<String>> _resolveSupportedVersions(
-    String type, {
-    PassthroughService? source,
-  }) async {
-    final CapturedResult result = await (source ?? passthrough).capture(
-      <String>['build', 'versions', type],
-    );
-    if (!result.success) {
-      return const <String>[];
-    }
-    final List<String> versions =
-        '${result.stdout}\n${result.stderr}'
-            .split('\n')
-            .map(
-              (String line) => RegExp(
-                r'^\s*-\s*(\d+\.\d+(?:\.\d+)?)\s*$',
-              ).firstMatch(line)?.group(1),
-            )
-            .whereType<String>()
-            .toSet()
-            .toList(growable: false)
-          ..sort(_compareMinecraftVersions);
-    return versions;
-  }
-
-  int _compareMinecraftVersions(String a, String b) {
-    final List<int> av = _versionParts(a);
-    final List<int> bv = _versionParts(b);
-    final int length = av.length > bv.length ? av.length : bv.length;
-    for (int i = 0; i < length; i++) {
-      final int left = i < av.length ? av[i] : 0;
-      final int right = i < bv.length ? bv[i] : 0;
-      if (left != right) {
-        return left.compareTo(right);
-      }
-    }
-    return a.compareTo(b);
-  }
-
-  List<int> _versionParts(String value) {
-    return value
-        .split('.')
-        .map((String part) => int.tryParse(part) ?? 0)
-        .toList(growable: false);
-  }
-
   bool _looksLikeMinecraftVersion(String input) {
     return RegExp(r'^\d+\.\d+(\.\d+)?$').hasMatch(input.trim());
   }
@@ -6079,13 +6007,13 @@ class _RuntimeSettings {
 class _BuildVersionChoice {
   const _BuildVersionChoice({
     required this.version,
-    required this.isLatest,
+    required this.newBuild,
     this.cachedAge,
     this.offline = false,
   });
 
   final String version;
-  final bool isLatest;
+  final bool newBuild;
   final bool offline;
 
   /// Age of the newest cached jar matching [version]; null when nothing is

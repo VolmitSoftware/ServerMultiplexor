@@ -1,9 +1,76 @@
 import 'package:multiplexor/services/projects/project_build_limits.dart';
 import 'package:multiplexor/services/projects/project_model.dart';
 import 'package:multiplexor/services/projects/project_schedule.dart';
+import 'package:multiplexor/services/projects/project_store.dart';
+import 'package:multiplexor/services/projects/project_worker.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test(
+    'reuse across environments requires a matching successful build and outputs',
+    () {
+      final file = {'file': 'app.jar', 'sha256': 'abc', 'size': 123};
+      final retained = {
+        'fingerprint': 'terminal',
+        'runId': 'latest',
+        'artifacts': [file],
+      };
+      final earlier = <String, Object?>{
+        'key': 'app:jar',
+        'status': 'succeeded',
+        'fingerprint': 'dashboard',
+        'artifacts': [
+          {...file},
+        ],
+      };
+      String? reuse(String input, Map<String, Object?> job) => projectReuseRun(
+        key: 'app:jar',
+        fingerprint: input,
+        retained: retained,
+        history: [
+          {
+            'id': 'first',
+            'jobs': [job],
+          },
+        ],
+      );
+      expect(reuse('terminal', earlier), 'latest');
+      expect(reuse('dashboard', earlier), 'first');
+      expect(reuse('edited', earlier), isNull);
+      expect(reuse('dashboard', {...earlier, 'status': 'failed'}), isNull);
+      expect(reuse('dashboard', {...earlier, 'key': 'other:jar'}), isNull);
+      for (final field in ['sha256', 'file', 'size']) {
+        expect(
+          reuse('dashboard', {
+            ...earlier,
+            'artifacts': [
+              {...file, field: 'changed'},
+            ],
+          }),
+          isNull,
+        );
+      }
+    },
+  );
+
+  test('a failed target can retry while unrelated jobs are still active', () {
+    final failed = <String, Object?>{'key': 'iris:bukkit', 'status': 'failed'};
+    final worker = ProjectWorker(ProjectStore('..'), {
+      'id': 'queue-test',
+      'targets': ['iris:bukkit', 'other:api', 'other:build'],
+      'jobs': [
+        failed,
+        {'key': 'other:api', 'status': 'succeeded', 'finishedAt': 'done'},
+        {'key': 'other:build', 'status': 'running'},
+      ],
+    });
+    expect(worker.usesWorkspace('iris:bukkit', ''), isTrue);
+    failed['finishedAt'] = 'done';
+    expect(worker.usesWorkspace('iris:bukkit', ''), isFalse);
+    expect(worker.usesWorkspace('other:build', ''), isTrue);
+    expect(worker.usesWorkspace('other:api', ''), isTrue);
+  });
+
   ProjectScheduleEntry entry(
     String key, {
     int memoryMiB = 1024,

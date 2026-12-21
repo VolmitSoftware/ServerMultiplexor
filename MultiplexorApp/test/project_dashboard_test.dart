@@ -5,11 +5,48 @@ import 'dart:collection';
 import 'package:multiplexor/services/projects/project_build_limits.dart';
 import 'package:multiplexor/services/projects/project_dashboard.dart';
 import 'package:multiplexor/services/projects/project_dashboard_prompts.dart';
+import 'package:multiplexor/utils/terminal/nebula.dart';
 import 'package:multiplexor/utils/terminal/term_events.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test(
+    'SPACE in Projects updates the shared background and editor setting',
+    () async {
+      final terminal = _Terminal();
+      final space = SpaceBackground()..toggle();
+      final selections = <ProjectDashboardSelection>[];
+      final running = _start(
+        _screen(
+          terminal,
+          space: space,
+          theme: MonitorTheme.detect(
+            env: {'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
+            isTty: true,
+          ),
+          prompt: (action, selection) async {
+            selections.add(selection);
+            return null;
+          },
+        ),
+        terminal,
+      );
+      expect(terminal.output, contains('[ ] SPACE'));
+      for (final enabled in [true, false]) {
+        final result = await _capture(terminal, selections, [
+          const TermEvent(TermEventKind.mouseDown, row: 1, col: 90),
+          const TermEvent(TermEventKind.mouseUp, row: 1, col: 98),
+        ]);
+        expect(space.enabled, enabled);
+        expect(result.spaceEnabled, enabled);
+        expect(result.checkedTargets, isEmpty);
+      }
+      terminal.input.add(const TermEvent(TermEventKind.escape));
+      await running;
+    },
+  );
+
   test(
     'navigation and detach work while a command is being submitted',
     () async {
@@ -1966,6 +2003,7 @@ void main() {
 
 ProjectDashboard _screen(
   _Terminal terminal, {
+  SpaceBackground? space,
   MonitorTheme? theme,
   ProjectDashboardCommand? command,
   ProjectDashboardPrompt? prompt,
@@ -1976,6 +2014,7 @@ ProjectDashboard _screen(
   Map<String, Object?> Function()? loadState,
   void Function(Map<String, Object?>)? saveState,
 }) => ProjectDashboard.withCallbacks(
+  space: space,
   loadCatalog: loadCatalog ?? () => _catalog,
   loadLimits:
       loadLimits ??

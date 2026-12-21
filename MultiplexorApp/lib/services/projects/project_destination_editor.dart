@@ -55,6 +55,7 @@ class ProjectDestinationEditor {
     required List<Map<String, Object?>> destinations,
     bool canDeliver = false,
     bool newDestination = false,
+    this.spaceEnabled = true,
     ProjectTerminal? terminal,
     MonitorTheme? theme,
     ProjectDirectoryPicker? directoryPicker,
@@ -90,6 +91,7 @@ class ProjectDestinationEditor {
 
   final List<Map<String, Object?>> _destinations;
   final bool _canDeliver;
+  final bool spaceEnabled;
   final ProjectTerminal _terminal;
   final MonitorTheme _theme;
   final ProjectDirectoryPicker _directoryPicker;
@@ -208,7 +210,7 @@ class ProjectDestinationEditor {
     _previousFrame = null;
     try {
       _terminal.activate();
-      _motion.start();
+      if (spaceEnabled) _motion.start();
       while (_active) {
         _render();
         TermEvent? event = _terminal.readEventTimeout(
@@ -1012,7 +1014,9 @@ class ProjectDestinationEditor {
         .toList(growable: false);
     final tick =
         _motion.elapsedMilliseconds ~/ NebulaLayer.interval.inMilliseconds;
-    final next = NebulaLayer(rows, width, _theme).rowsAt(tick).join('\n');
+    final next =
+        (spaceEnabled ? NebulaLayer(rows, width, _theme).rowsAt(tick) : rows)
+            .join('\n');
     String patch = renderTerminalPatch(
       previous: _previousFrame,
       next: next,

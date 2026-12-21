@@ -734,7 +734,7 @@ class MonitorScreen {
           );
     final base =
         content is! NebulaFrame &&
-            NebulaLayer.supported(theme) &&
+            _layout.space.active(theme) &&
             columns >= 30 &&
             lines >= 10
         ? NebulaFrame(
@@ -1104,6 +1104,11 @@ class MonitorScreen {
     }
     _clampSelection();
     if (_modal == null) {
+      if (!_detailMode &&
+          event.kind == TermEventKind.char &&
+          event.char == 'V') {
+        return _activateBase(serverVersionsHitId);
+      }
       if (event.kind == TermEventKind.ctrlK ||
           event.kind == TermEventKind.char && event.char == '?') {
         _openPalette(help: event.kind != TermEventKind.ctrlK);
@@ -1417,9 +1422,17 @@ class MonitorScreen {
         _range = nextRange(_range);
       case viewSwitchHitId:
         return const MonitorSwitchView();
+      case serverVersionsHitId:
+        if (_snapshot.view == MonitorView.local && newServerDialog != null) {
+          _clearPointer();
+          _newServer = newServerDialog!(_markDirty)
+            ..showSoftware(_actionTarget());
+        }
       case serverListHitId:
         _layout.toggleList();
         _clearPointer();
+      case SpaceBackground.id:
+        _layout.space.toggle();
     }
     return null;
   }
@@ -1827,6 +1840,12 @@ class MonitorScreen {
         const PaletteEntry(failureHitId, 'Last error', 'f'),
       if (!_detailMode) ...[
         const PaletteEntry(wsNewHitId, 'New server', '+ / n'),
+        if (!remote && newServerDialog != null)
+          const PaletteEntry(
+            serverVersionsHitId,
+            'Refresh server software versions',
+            'V',
+          ),
         if (fitsStackedDashboard(_lastColumns, _lastLines) &&
             _snapshot.instances.isNotEmpty)
           PaletteEntry(
@@ -1841,10 +1860,12 @@ class MonitorScreen {
         if (checked && !help)
           const PaletteEntry('checked', 'Selected actions', 'b'),
         if (update != null)
-          const PaletteEntry(updateHitId, 'Check for updates', 'u'),
+          const PaletteEntry(updateHitId, 'Check for Multiplexor updates', 'u'),
       ],
       const PaletteEntry(wsProjectsHitId, 'Projects', 'p'),
       const PaletteEntry(rangeHitId, 'Cycle chart range', 'r'),
+      if (!help && NebulaLayer.supported(theme))
+        PaletteEntry(SpaceBackground.id, _layout.space.commandLabel),
       PaletteEntry(
         viewSwitchHitId,
         remote ? 'Local servers' : 'Remote servers',

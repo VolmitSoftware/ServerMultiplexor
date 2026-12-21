@@ -36,6 +36,7 @@ const String rangeHitId = 'range';
 
 /// The inactive provider label switches views just like the Tab key.
 const String viewSwitchHitId = 'view:switch';
+const String serverVersionsHitId = 'view:server-versions';
 const String serverListHitId = 'view:server-list';
 
 /// Opens the current provider's workspace card without switching views.

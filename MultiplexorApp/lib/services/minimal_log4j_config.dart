@@ -1,3 +1,5 @@
+import 'package:archive/archive.dart';
+
 const Set<String> _paperConsoleServerTypes = <String>{
   'paper',
   'purpur',
@@ -13,31 +15,49 @@ const Set<String> _paperConsoleServerTypes = <String>{
 bool usesPaperTerminalConsole(String serverType) =>
     _paperConsoleServerTypes.contains(serverType.trim().toLowerCase());
 
-/// Builds Multiplexor's compact Log4j configuration for [serverType].
-///
-/// Paper-family servers retain their `TerminalConsole` appender so replacing
-/// the log pattern does not silently disable JLine input and Tab completion.
-/// Other server families keep the core Log4j console appender because they do
-/// not all ship Paper's custom appender plugin.
-String buildMinimalLog4jConfig(String serverType) {
-  final String consoleAppender = usesPaperTerminalConsole(serverType)
-      ? '''
-        <TerminalConsole name="MinimalConsole">
-            <PatternLayout>
-                <Pattern>%msg%n%xEx</Pattern>
-            </PatternLayout>
-        </TerminalConsole>'''
-      : '''
-        <Console name="MinimalConsole" target="SYSTEM_OUT">
-            <PatternLayout>
-                <Pattern>%msg%n%xEx</Pattern>
-            </PatternLayout>
-        </Console>''';
+// Paperclip bundles the Log4j plugin before the first launch. Check the
+// actual jar since forks can adopt Pearl at different builds, and extracted
+// libraries can remain on disk after a downgrade.
+bool _bundlesPearl(String jarPath) {
+  InputFileStream? input;
+  try {
+    input = InputFileStream(jarPath);
+    final directory = ZipDirectory()..read(input);
+    return directory.fileHeaders.any(
+      (entry) =>
+          entry.filename.startsWith(
+            'META-INF/libraries/io/papermc/pearl/pearl-console-log4j/',
+          ) &&
+          entry.filename.endsWith('.jar'),
+    );
+  } catch (_) {
+    // Unrecognized launchers retain the legacy Paper configuration.
+    return false;
+  } finally {
+    input?.closeSync();
+  }
+}
+
+/// Retain the server's terminal appender for interactive input and completion.
+String buildMinimalLog4jConfig(String serverType, {String? jarPath}) {
+  final paper = usesPaperTerminalConsole(serverType);
+  final pearl = paper && jarPath != null && _bundlesPearl(jarPath);
+  final appender = pearl
+      ? 'PearlConsole'
+      : paper
+      ? 'TerminalConsole'
+      : 'Console';
+  final target = paper ? '' : ' target="SYSTEM_OUT"';
+  final shutdownHook = pearl ? ' shutdownHook="disable"' : '';
   return '''
 <?xml version="1.0" encoding="UTF-8"?>
-<Configuration status="WARN" monitorInterval="30">
+<Configuration status="WARN" monitorInterval="30"$shutdownHook>
     <Appenders>
-$consoleAppender
+        <$appender name="MinimalConsole"$target>
+            <PatternLayout>
+                <Pattern>%msg%n%xEx</Pattern>
+            </PatternLayout>
+        </$appender>
         <RollingRandomAccessFile name="File"
                                  fileName="logs/latest.log"
                                  filePattern="logs/%d{yyyy-MM-dd}-%i.log.gz">

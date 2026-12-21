@@ -146,20 +146,24 @@ void main() {
     final governor = ProjectGovernor();
     for (final second in [0, 15, 29, 30, 40]) {
       governor.decide(pressure, limits(), Duration(seconds: second));
+      expect(governor.canLend, isFalse);
       expect(governor.nextWorkers, 0);
       expect(governor.taskSlots, second < 30 ? 0 : 1);
     }
     governor.decide(normal, limits(), const Duration(seconds: 41));
     expect(governor.nextWorkers, 1);
     expect(governor.reason, 'recovering');
+    expect(governor.canLend, isFalse);
   });
 
   test('hold only stops new targets, quiet limits subsequent tasks', () {
     final governor = ProjectGovernor();
     governor.decide(normal, limits(ProjectMode.hold), Duration.zero);
+    expect(governor.canLend, isFalse);
     expect(governor.nextWorkers, 0);
     expect(governor.taskSlots, 2);
     governor.decide(normal, limits(ProjectMode.quiet), Duration.zero);
+    expect(governor.canLend, isFalse);
     expect(governor.nextWorkers, 1);
     expect(governor.taskSlots, 1);
   });
@@ -167,6 +171,7 @@ void main() {
   test('slow servers use hysteresis, missing readings expire', () {
     final g = ProjectGovernor();
     g.decide(normal, limits(), Duration.zero, serverTps: 18.9);
+    expect(g.canLend, isFalse);
     expect(g.taskSlots, 1);
     g.decide(normal, limits(), const Duration(seconds: 5), serverTps: 19.2);
     expect(g.reason, 'low server TPS');

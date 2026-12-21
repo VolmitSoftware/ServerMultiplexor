@@ -4,6 +4,7 @@ import '../../utils/charts/meter.dart';
 import '../../utils/terminal/ansi.dart';
 import '../../utils/terminal/button.dart';
 import '../../utils/terminal/char_width.dart';
+import '../../utils/terminal/nebula.dart';
 import '../../utils/terminal/panel.dart';
 import '../../utils/terminal/theme.dart';
 import 'project_build_limits.dart';
@@ -192,6 +193,7 @@ ProjectDashboardFrame renderProjectDashboard({
       const <String, ProjectDashboardSource>{},
   Map<String, Object?> allocation = const {},
   bool reuse = false,
+  SpaceBackground? space,
   String? pressedButton,
   String? pressedDisclosure,
   bool showOutput = true,
@@ -214,6 +216,16 @@ ProjectDashboardFrame renderProjectDashboard({
   int? selectAllRow;
   ProjectLogView? logView;
   Map<int, List<ButtonSpan>> buttons = <int, List<ButtonSpan>>{};
+  final button =
+      space?.button(theme, hot: pressedButton == SpaceBackground.id) ?? '';
+  final end = width - gutter.length;
+  final start = end - Ansi.visibleLength(button);
+  if (button.isNotEmpty && start > Ansi.visibleLength(frame.first)) {
+    frame[0] = Ansi.padVisible(frame.first, start) + button;
+    buttons[0] = [
+      ButtonSpan(id: SpaceBackground.id, colStart: start, colEnd: end),
+    ];
+  }
   Map<int, ButtonSpan> checkboxes = <int, ButtonSpan>{};
   Map<int, ButtonSpan> disclosures = <int, ButtonSpan>{};
   bool activeRun(Map<String, Object?> run) => const {

@@ -4,6 +4,29 @@ import 'dart:typed_data';
 import 'ansi.dart';
 import 'theme.dart';
 
+/// Shared by the dashboards for the lifetime of one interactive session.
+final class SpaceBackground {
+  static const id = 'app:space';
+  bool enabled = true;
+
+  void toggle() => enabled = !enabled;
+  bool active(MonitorTheme theme) => enabled && NebulaLayer.supported(theme);
+  String get commandLabel =>
+      enabled ? 'Hide space background' : 'Show space background';
+
+  String button(MonitorTheme theme, {required bool hot}) {
+    if (!NebulaLayer.supported(theme)) return '';
+    return theme.paint(
+      enabled ? '[x] SPACE' : '[ ] SPACE',
+      hot
+          ? theme.bold + theme.textStrong
+          : enabled
+          ? theme.accent
+          : theme.muted,
+    );
+  }
+}
+
 typedef _Gap = ({int start, int end, int column, String restore});
 
 /// A terminal cell can only display one glyph. Keep the original ANSI row

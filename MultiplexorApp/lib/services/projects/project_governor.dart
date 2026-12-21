@@ -16,6 +16,9 @@ class ProjectGovernor {
   String? reason;
   double? otherCores;
   bool get constrained => reason != null;
+  // Competing applications are already accounted for in nextWorkers.
+  // Pressure, quiet mode and recovery must still stop extra launches.
+  bool get canLend => !constrained || reason == 'other CPU load';
 
   void observe(ProjectHostSample host) {
     final load = host.cpuPercent;

@@ -246,20 +246,17 @@ class ProjectAdmission {
       _governor.observe(_host!);
       _diskBytes = await freeDiskBytes?.call();
       _sampledAt = DateTime.now();
-      // A single Gradle invocation cannot change its worker cap after launch.
-      // Lend idle cores only after two low-utilization samples and only to
-      // another unrestricted auto run. Never lend more than once per sample.
+      // Gradle cannot return unused workers after launch. Require sustained
+      // spare CPU, leaving a core free for interactive work.
       final load = _host!.cpuPercent;
+      final spare = load == null
+          ? 0
+          : (_host!.cores * (1 - load / 100)).floor() - 1;
       _idleSamples =
-          load != null &&
-              _host!.buildCores != null &&
-              load < 75 &&
-              _active.isNotEmpty
+          spare > 0 && _host!.buildCores != null && _active.isNotEmpty
           ? _idleSamples + 1
           : 0;
-      _borrowable = _idleSamples >= 2
-          ? (_host!.cores * (1 - load! / 100)).floor()
-          : 0;
+      _borrowable = _idleSamples >= 2 ? spare : 0;
       for (final a in _active.values) {
         a.peakMemoryMiB = max(a.peakMemoryMiB, _host!.residentMiB[a.pid] ?? 0);
       }
@@ -310,17 +307,16 @@ class ProjectAdmission {
       final canBorrow =
           fixedSlots == 0 &&
           r.elastic &&
+          budget.auto &&
           !global.hasCeilings &&
-          !_governor.constrained &&
+          _governor.canLend &&
           _active.keys.every((a) => a.elastic) &&
-          _active.keys.any((a) => a.run != r.run) &&
-          usedWorkers < _workerCapacity * 2;
-      final slots = min(
-        canBorrow
-            ? min(_borrowable, 2 * _workerCapacity - usedWorkers)
-            : fixedSlots,
-        budget.workers - runWorkers,
-      );
+          _borrowable > 0 &&
+          h.buildCores != null &&
+          h.buildCores! < capacity;
+      final slots = canBorrow
+          ? min(_borrowable, capacity - h.buildCores!.ceil())
+          : min(fixedSlots, budget.workers - runWorkers);
       final available = min(
         global.memoryMiB - reservedMemory,
         budget.memoryMiB - runMemory,

@@ -20,12 +20,41 @@ import 'project_source.dart';
 import 'project_store.dart';
 import 'project_workspace.dart';
 
+/// Switching between build environments can change the fingerprint without
+/// changing the output. Only accept a previous success for these exact inputs
+/// and the same retained files. The caller still verifies each file on disk.
+String? projectReuseRun({
+  required String key,
+  required String fingerprint,
+  required Map<String, Object?> retained,
+  required Iterable<Map<String, Object?>> history,
+}) {
+  if (retained['fingerprint'] == fingerprint) {
+    return retained['runId'] as String?;
+  }
+  final artifacts = retained['artifacts'];
+  if (artifacts is! List || artifacts.isEmpty) return null;
+  final outputs = jsonEncode(artifacts);
+  for (final run in history) {
+    for (final job in (run['jobs'] as List? ?? []).whereType<Map>()) {
+      if (job['key'] == key &&
+          job['status'] == 'succeeded' &&
+          job['fingerprint'] == fingerprint &&
+          jsonEncode(job['artifacts']) == outputs) {
+        return run['id'] as String;
+      }
+    }
+  }
+  return null;
+}
+
 class ProjectWorker {
   ProjectWorker(this.store, this.run, {ProjectRemote? remote})
     : _remote = remote,
       _persisted = store.runFile(run['id'] as String).existsSync();
 
   final ProjectStore store;
+  late final _history = store.runs();
   final Map<String, Object?> run;
   final ProjectRemote? _remote;
   final bool _persisted;
@@ -61,6 +90,17 @@ class ProjectWorker {
 
   bool usesWorkspace(String key, String source) {
     if (!projectStrings(run['targets']).contains(key)) return false;
+    // A failed job has no artifact for a dependent to read. Let a retry
+    // start once the process and its final bookkeeping have both finished.
+    if (!_running.containsKey(key) &&
+        (run['jobs'] as List).whereType<Map>().any(
+          (job) =>
+              job['key'] == key &&
+              job['status'] == 'failed' &&
+              job['finishedAt'] != null,
+        )) {
+      return false;
+    }
     final origin = _origins[key.split(':').first];
     return (origin?.source.key ?? _queuedSource(run, key)) == source;
   }
@@ -207,6 +247,7 @@ class ProjectWorker {
     }
     work = store.runWork(id)..createSync(recursive: true);
     Timer? heartbeat;
+    Future<void>? eviction;
     try {
       Map<String, BuildProject> projects = <String, BuildProject>{
         for (Object? item in run['projects'] as List<Object?>)
@@ -226,8 +267,16 @@ class ProjectWorker {
         _javaHomes = await ProjectJavaHomes.discover();
         await _capture();
         _prepared = true;
-        await _guard('Workspace eviction', _evict);
       });
+      // Keep eviction serialized with source capture, but let Gradle use
+      // protected workspaces while we measure and prune the other trees.
+      final free = await projectFreeBytes(store.workDirectory.path);
+      eviction = _coordinator.capture.run(
+        () => _guard('Workspace eviction', _evict),
+      );
+      if (free == null || free < (projectFreeSpaceFloorGiB << 30)) {
+        await eviction;
+      }
       await _inspectTools();
       if (cancelled) {
         for (Map<String, Object?> job in jobs) {
@@ -273,6 +322,7 @@ class ProjectWorker {
       }
       return 1;
     } finally {
+      await eviction;
       await _guard(
         'Discarding source snapshots',
         () => store.discard(store.runSnapshots(id)),
@@ -784,12 +834,12 @@ class ProjectWorker {
       for (Map<String, Object?> job in jobs) job['key'] as String: job,
     };
     Map<String, Duration> estimates = projectDurationEstimates(
-      store.runs(),
+      _history,
       plan.keys,
     );
     Map<String, Duration> priorities = projectCriticalPaths(plan, estimates);
     final history = <String, int>{};
-    for (final previous in store.runs()) {
+    for (final previous in _history) {
       for (final item in (previous['jobs'] as List? ?? []).whereType<Map>()) {
         final key = item['key'] as String;
         if (history.containsKey(key)) continue;
@@ -891,6 +941,10 @@ class ProjectWorker {
             })
             .whenComplete(() {
               _running.remove(key);
+              if (job['status'] == 'failed') {
+                _coordinator.admission.wake();
+                _coordinator.notify();
+              }
             });
       }
       _save();
@@ -1040,7 +1094,11 @@ class ProjectWorker {
       _save();
       _beat();
       ProjectProcessResult result = await runProjectProcess(
-        background: true,
+        // On macOS nice(5) can starve even a single admitted test JVM.
+        // The governor already reserves CPU for competing applications.
+        background:
+            !Platform.isMacOS ||
+            _coordinator.admission.limits().mode != ProjectMode.auto,
         executable: p.join(
           directory,
           Platform.isWindows ? 'gradlew.bat' : 'gradlew',
@@ -1223,7 +1281,14 @@ class ProjectWorker {
       target,
       source: source,
     );
-    if (record == null || record['fingerprint'] != fingerprint) return false;
+    if (record == null) return false;
+    final previous = projectReuseRun(
+      key: job['key'] as String,
+      fingerprint: fingerprint,
+      retained: record,
+      history: _history,
+    );
+    if (previous == null) return false;
     String retained = store
         .artifactDirectory(project, target, source: source)
         .path;
@@ -1242,11 +1307,9 @@ class ProjectWorker {
     }
     job['status'] = 'succeeded';
     job['artifacts'] = artifacts;
-    job['reusedFrom'] = record['runId'];
+    job['reusedFrom'] = previous;
     log.parent.createSync(recursive: true);
-    log.writeAsStringSync(
-      'Reused verified artifacts from ${record['runId']}\n',
-    );
+    log.writeAsStringSync('Reused verified artifacts from $previous\n');
     return true;
   }
 }

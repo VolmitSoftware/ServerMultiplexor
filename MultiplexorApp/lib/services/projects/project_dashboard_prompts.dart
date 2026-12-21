@@ -48,6 +48,7 @@ class ProjectDashboardSelection {
     this.checkedTargets = const <String>[],
     this.destinations = const <Map<String, Object?>>[],
     this.pinned = false,
+    this.spaceEnabled = true,
     this.options,
   });
 
@@ -66,6 +67,7 @@ class ProjectDashboardSelection {
   final List<String> checkedTargets;
   final List<Map<String, Object?>> destinations;
   final bool pinned;
+  final bool spaceEnabled;
 
   /// The dashboard's remembered build switches.
   final ProjectBuildOptions? options;
@@ -752,6 +754,7 @@ class ProjectDashboardPrompts {
           'Remote connections unavailable: ${projectRemoteFailure(error)}';
     }
     ProjectDestinationEditor editor = ProjectDestinationEditor(
+      spaceEnabled: selection.spaceEnabled,
       destinations: selection.destinations,
       canDeliver: selection.rows.any(
         (ProjectDashboardRow row) => row.deliverable,

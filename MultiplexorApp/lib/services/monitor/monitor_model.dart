@@ -33,6 +33,7 @@ bool fitsStackedDashboard(int columns, int lines) =>
 
 /// A manual choice lasts across resizes and Local/Remote session changes.
 final class MonitorLayout {
+  final space = SpaceBackground();
   bool listHidden = false;
   void toggleList() => listHidden = !listHidden;
 }
@@ -217,6 +218,7 @@ MonitorFrame buildMonitorFrame({
       lines >= 5 &&
       (columns < monitorMinColumns || lines < monitorMinLines)) {
     return _compactHome(
+      interactive: interactive,
       snapshot: snapshot,
       selectedIndex: selectedIndex,
       columns: columns,
@@ -276,6 +278,7 @@ MonitorFrame buildMonitorFrame({
       columns,
       lines,
       listHidden: monitorLayout?.listHidden ?? false,
+      space: monitorLayout?.space ?? SpaceBackground(),
       selected: selectedInstance,
       checked: checked,
       hovered: hoveredId,
@@ -345,6 +348,16 @@ MonitorFrame buildMonitorFrame({
   final List<MonitorHitbox> hitboxes = <MonitorHitbox>[
     ..._headerActionHitboxes(header, snapshot.view),
   ];
+  if (interactive && snapshot.groupedLocal) {
+    _compactVersions(
+      rows,
+      hitboxes,
+      snapshot,
+      theme,
+      columns,
+      framed: layout.headerRows == _headerRows,
+    );
+  }
 
   if (selectedInstance != null) {
     final String? operationBlockReason = snapshot.operationBlockReasonFor(
@@ -600,8 +613,60 @@ String _homeTitle(MonitorSnapshot snapshot, MonitorTheme theme, int columns) {
       theme.paint(' · ${monitorPlainText(summary)}', theme.text);
 }
 
+// Keep the software check discoverable when the stacked header no longer fits.
+void _compactVersions(
+  List<String> rows,
+  List<MonitorHitbox> hits,
+  MonitorSnapshot snapshot,
+  MonitorTheme theme,
+  int columns, {
+  bool framed = false,
+}) {
+  const label = 'V Versions';
+  final button = theme.paint(label, theme.bold + theme.accent);
+  final int start;
+  if (framed || hits.isNotEmpty) {
+    const nav = 'W WORKSPACES · REMOTE · ';
+    final prefix =
+        columns >= 8 + 'MULTIPLEXOR'.length + nav.length + label.length
+        ? nav
+        : '';
+    rows[0] = renderPanel(
+      title: 'MULTIPLEXOR',
+      badge: '$prefix$label',
+      styledBadge: theme.paint(prefix, theme.muted) + button,
+      content: const [],
+      width: columns,
+      theme: theme,
+    ).first;
+    hits
+      ..clear()
+      ..addAll(_headerActionHitboxes(rows, MonitorView.local));
+    start = columns - label.length - 3;
+  } else {
+    start = columns - label.length - 1;
+    final title = _homeTitle(snapshot, theme, columns);
+    rows[0] =
+        Ansi.padVisible(
+          Ansi.ellipsize(title, start - 2, theme.glyphs.ellipsis),
+          start,
+        ) +
+        button;
+  }
+  hits.add(
+    MonitorHitbox(
+      id: serverVersionsHitId,
+      row: 0,
+      colStart: start - 1,
+      colEnd: start + label.length + 1,
+      kind: MonitorHitKind.button,
+    ),
+  );
+}
+
 /// A scrolling view of the same focus targets as the full dashboard.
 MonitorFrame _compactHome({
+  required bool interactive,
   required MonitorSnapshot snapshot,
   required int selectedIndex,
   required Set<String> checked,
@@ -632,6 +697,9 @@ MonitorFrame _compactHome({
   );
   final rows = [_homeTitle(snapshot, theme, columns)];
   final hits = <MonitorHitbox>[];
+  if (interactive && columns >= 38 && lines >= 10) {
+    _compactVersions(rows, hits, snapshot, theme, columns);
+  }
   for (final id in targets.skip(start).take(count)) {
     final name = id.substring(serverHitPrefix.length);
     final focused = id == selected;

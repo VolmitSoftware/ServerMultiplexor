@@ -94,6 +94,47 @@ MonitorFrame dashboard({
 }
 
 void main() {
+  test(
+    'Versions is clickable across the Local header at every dashboard width',
+    () {
+      for (final columns in [56, 61, 62, 65, 71, 72, 76, 79, 80, 120]) {
+        for (final count in [0, 3]) {
+          for (final lines in [18, 36]) {
+            final frame = dashboard(
+              columns: columns,
+              lines: lines,
+              count: count,
+            );
+            final row = lines >= 30 ? 1 : 0;
+            final header = Ansi.strip(frame.rows[row]);
+            expect(header, contains('Local    Remote'));
+            expect(header, contains('V Versions'));
+            if (count > 0) {
+              expect(header, contains('h Hide'));
+              expect(header, contains('+ New'));
+            }
+            final x = header.indexOf('V Versions');
+            for (int y = 0; y <= row * 2; y++) {
+              for (int i = x; i < x + 'V Versions'.length; i++) {
+                expect(
+                  hitTest(frame.hitboxes, row: y, col: i),
+                  serverVersionsHitId,
+                  reason: header,
+                );
+              }
+            }
+          }
+        }
+        final remote = dashboard(columns: columns, remote: true);
+        expect(Ansi.strip(remote.rows.join()), isNot(contains('V Versions')));
+        expect(
+          remote.hitboxes.map((b) => b.id),
+          isNot(contains(serverVersionsHitId)),
+        );
+      }
+    },
+  );
+
   test('pending state follows identities, with no conflicting buttons', () {
     for (final remote in [false, true]) {
       for (final (columns, lines) in [(120, 36), (56, 18), (48, 16)]) {
@@ -146,6 +187,18 @@ void main() {
       contains(clearSelectionHitId),
     );
   });
+  test('a short Local header keeps the Versions shortcut available', () {
+    for (final (w, h) in [(38, 10), (41, 12), (48, 16), (55, 20)]) {
+      final frame = dashboard(columns: w, lines: h);
+      final header = Ansi.strip(frame.rows.first);
+      expect(header, contains('V Versions'), reason: header);
+      expect(
+        hitTest(frame.hitboxes, row: 0, col: header.indexOf('Versions')),
+        serverVersionsHitId,
+      );
+    }
+  });
+
   test('tiny inventory keeps the action on its own row', () {
     for (final width in [24, 34, 48]) {
       final frame = dashboard(
@@ -344,6 +397,48 @@ void main() {
       }
     }
   });
+  test('SPACE switches between animated and flat across views and sizes', () {
+    final layout = MonitorLayout();
+    for (final enabled in [true, false, true]) {
+      for (final remote in [false, true]) {
+        for (final (w, h) in [(56, 18), (120, 36)]) {
+          final frame = dashboard(
+            columns: w,
+            lines: h,
+            remote: remote,
+            layout: layout,
+            count: remote ? 0 : 3,
+          );
+          expect(frame is NebulaFrame, enabled);
+          final hit = frame.hitboxes.singleWhere(
+            (b) => b.id == SpaceBackground.id,
+          );
+          final row = Ansi.strip(frame.rows[hit.row]);
+          expect(
+            row.substring(hit.colStart, hit.colEnd),
+            enabled ? '[x] SPACE' : '[ ] SPACE',
+          );
+          for (var col = hit.colStart; col < hit.colEnd; col++) {
+            expect(
+              hitTest(frame.hitboxes, row: hit.row, col: col),
+              SpaceBackground.id,
+            );
+          }
+          expect(
+            hitTest(frame.hitboxes, row: hit.row, col: row.indexOf('u CHECK')),
+            updateHitId,
+          );
+          expect(frame.rows.map(Ansi.visibleLength).toSet(), {w});
+        }
+      }
+      layout.space.toggle();
+    }
+    expect(
+      dashboard(theme: MonitorTheme.plainAscii()).hitboxes.map((b) => b.id),
+      isNot(contains(SpaceBackground.id)),
+    );
+  });
+
   test(
     'motion preserves every label and chart cell on local and remote screens',
     () {
@@ -714,7 +809,10 @@ void main() {
       expect(compact.rows, hasLength(export.rows.length));
       final actions = compact.hitboxes.where((box) => box.id == actMoreHitId);
       for (var i = 0; i < compact.rows.length; i++) {
-        if (actions.any((box) => box.row == i)) {
+        if (i == 0 && w >= 38 && h >= 10) {
+          expect(Ansi.strip(compact.rows[i]), contains('V Versions'));
+          expect(Ansi.strip(export.rows[i]), isNot(contains('V Versions')));
+        } else if (actions.any((box) => box.row == i)) {
           expect(Ansi.strip(compact.rows[i]), contains('ACTIONS'));
           expect(Ansi.strip(export.rows[i]), contains('MORE'));
         } else {

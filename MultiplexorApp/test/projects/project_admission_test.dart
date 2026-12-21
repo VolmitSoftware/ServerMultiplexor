@@ -336,6 +336,57 @@ void main() {
     },
   );
 
+  test('a busy host lends unused workers within one automatic run', () async {
+    final host = ProjectBuildLimits(
+      auto: true,
+      jobs: 16,
+      workers: 16,
+      memoryMiB: 65536,
+    );
+    final admission = ProjectAdmission(
+      () => host,
+      probe: (_) async => const ProjectHostSample(
+        16,
+        65536,
+        60000,
+        false,
+        75,
+        {},
+        buildCores: 1,
+      ),
+    );
+    final started = Completer<void>();
+    final release = Completer<void>();
+    Future<int> submit(String key) => admission.run<int>(
+      run: 'batch',
+      key: key,
+      ceiling: host,
+      auto: true,
+      elastic: true,
+      workers: 1,
+      memory: 512,
+      build: (grant) async {
+        if (key == 'first') {
+          started.complete();
+          await release.future;
+        }
+        return grant.workers;
+      },
+    );
+    final first = submit('first');
+    try {
+      await started.future;
+      expect(admission.snapshot['workersUsed'], 16);
+      final workers = await submit('next').timeout(const Duration(seconds: 15));
+      // Four cores idle, one reserved for interactive work.
+      expect(workers, 3);
+      expect(admission.snapshot['taskSlots'], 4);
+    } finally {
+      release.complete();
+      await first;
+    }
+  });
+
   test('a saved worker ceiling stays hard while the host is idle', () async {
     final ceiling = ProjectBuildLimits(workers: 1, jobs: 8, memoryMiB: 4096);
     final admission = ProjectAdmission(

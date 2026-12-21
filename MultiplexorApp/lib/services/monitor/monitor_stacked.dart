@@ -9,6 +9,7 @@ final class _StackedDashboard {
     this.columns,
     this.lines, {
     required this.listHidden,
+    required this.space,
     required this.selected,
     required this.checked,
     required this.hovered,
@@ -19,6 +20,7 @@ final class _StackedDashboard {
   final MonitorTheme theme;
   final int columns, lines;
   final bool listHidden;
+  final SpaceBackground space;
   final String? selected, hovered, pressed;
   final Set<String> checked;
   final hits = <MonitorHitbox>[];
@@ -97,21 +99,30 @@ final class _StackedDashboard {
             ? 'Network topology stale'
             : snapshot.projectSummary ?? '');
     final label = Ansi.ellipsize(update ?? '', columns ~/ 3, glyphs.ellipsis);
-    if (label.isNotEmpty && !checking) {
+    final button = space.button(theme, hot: hot(SpaceBackground.id));
+    final right = columns - inset;
+    final buttonWidth = Ansi.visibleLength(button);
+    if (button.isNotEmpty) {
       hit(
-        updateHitId,
+        SpaceBackground.id,
         body.length,
-        columns - inset - Ansi.visibleLength(label),
-        Ansi.visibleLength(label),
+        right - buttonWidth,
+        buttonWidth,
+        MonitorHitKind.checkbox,
       );
     }
+    final suffix = [
+      if (label.isNotEmpty)
+        paint(label, hot(updateHitId) ? strong : theme.faint),
+      if (button.isNotEmpty) button,
+    ].join('  ');
+    final controlsStart = right - Ansi.visibleLength(suffix);
+    final updateWidth = Ansi.visibleLength(label);
+    if (label.isNotEmpty && !checking) {
+      hit(updateHitId, body.length, controlsStart, updateWidth);
+    }
     if (notice?.startsWith('Failed · ') == true) {
-      hit(
-        failureHitId,
-        body.length,
-        inset,
-        width - Ansi.visibleLength(label) - 2,
-      );
+      hit(failureHitId, body.length, inset, controlsStart - inset - 2);
     }
     final status = pair(
       paint(
@@ -124,8 +135,8 @@ final class _StackedDashboard {
             ? theme.warn
             : theme.muted,
       ),
-      paint('  $label', hot(updateHitId) ? strong : theme.faint),
-      columns - inset * 2,
+      '  $suffix',
+      width,
     );
     for (final row in [
       status,
@@ -134,7 +145,7 @@ final class _StackedDashboard {
     ]) {
       rows.add(theme.surface(' ' * inset + row + ' ' * inset, theme.canvas));
     }
-    if (NebulaLayer.supported(theme)) {
+    if (space.active(theme)) {
       return NebulaFrame(
         NebulaLayer(
           rows,
@@ -193,19 +204,31 @@ final class _StackedDashboard {
     final height = lines >= 30 ? 3 : 1;
     final row = height ~/ 2;
     final accent = '${theme.bold}${theme.accent}';
-    final brand = paint(columns < 64 ? 'MUX   ' : 'MULTIPLEXOR    ', accent);
+    final brand = paint(columns < 80 ? 'MUX   ' : 'MULTIPLEXOR    ', accent);
     final inactive = hot(viewSwitchHitId) ? theme.accent : theme.muted;
     final local = paint('Local', remote ? inactive : strong);
     final panel = paint('Remote', remote ? strong : inactive);
     final tabs = '$brand$local    $panel';
     final populated = snapshot.instances.isNotEmpty;
-    final toggle = listHidden ? 'Show list' : 'Hide list';
-    final button =
-        paint('h ', accent) +
-        paint(toggle, hot(serverListHitId) ? strong : theme.muted);
+    String control(String key, String label, String id, String tone) =>
+        paint('$key ', accent) + paint('$label  ', hot(id) ? strong : tone);
+    final toggle = listHidden ? 'Show' : 'Hide';
+    final list = populated
+        ? control(
+            'h',
+            columns < 62 ? toggle : '$toggle list',
+            serverListHitId,
+            theme.muted,
+          )
+        : '';
+    final versions = remote
+        ? ''
+        : control('V', 'Versions', serverVersionsHitId, theme.text);
     final add = columns < 72 ? 'New' : 'New server';
-    final addWidth = add.length + 6;
+    final addWidth = populated ? add.length + 6 : 0;
     final addX = inset + width - addWidth;
+    final listX = addX - Ansi.visibleLength(list);
+    final versionsX = listX - Ansi.visibleLength(versions);
     final players = rollup.anyPlayers && columns >= 100
         ? '    ${rollup.players} ${rollup.players == 1 ? 'player' : 'players'}'
         : '';
@@ -213,8 +236,8 @@ final class _StackedDashboard {
       '   ${rollup.up}/${rollup.total} up$players    ',
       theme.muted,
     );
-    final navWidth = populated ? width - addWidth : width;
-    final suffix = populated ? '$button  ' : '';
+    final navWidth = width - addWidth;
+    final suffix = versions + list;
     final summary =
         populated && Ansi.visibleLength(tabs + totals + suffix) <= navWidth
         ? totals
@@ -231,6 +254,9 @@ final class _StackedDashboard {
     }
     for (int y = 0; y < height; y++) {
       hit(viewSwitchHitId, y, tabX + (remote ? -1 : 8), remote ? 7 : 8);
+      if (!remote) {
+        hit(serverVersionsHitId, y, versionsX - 1, listX - versionsX);
+      }
       if (populated) {
         if (y == row) {
           final style = hot(wsNewHitId)
@@ -238,7 +264,7 @@ final class _StackedDashboard {
               : theme.primaryButton;
           body[y] += paint('  + $add  ', theme.bold + style);
         }
-        hit(serverListHitId, y, addX - 14, 13);
+        hit(serverListHitId, y, listX - 1, addX - listX);
         hit(wsNewHitId, y, addX, addWidth);
       }
     }

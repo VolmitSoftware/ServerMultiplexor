@@ -1,7 +1,32 @@
+import 'dart:io';
+
 import 'package:multiplexor/services/runtime_state.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('recovers missing console output only from the current run', () {
+    final dir = Directory.systemTemp.createTempSync('multiplexor-log-state-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final console = File('${dir.path}/console.log')
+      ..writeAsStringSync('Starting');
+    final latest = File('${dir.path}/latest.log');
+    final launch = DateTime.utc(2026, 12, 16);
+    latest.writeAsStringSync('[Server thread/INFO]: Done (16.978s)!\n');
+    latest.setLastModifiedSync(launch.add(const Duration(minutes: 1)));
+    expect(readRuntimeLogState(console, latest), RuntimeState.starting);
+    console.writeAsStringSync(
+      '2026-12-16T00:00:06.920679Z ServerMain ERROR Unable to locate appender "MinimalConsole" for logger config "root"\r\n',
+    );
+    expect(readRuntimeLogState(console, latest), RuntimeState.running);
+    latest.setLastModifiedSync(launch);
+    expect(readRuntimeLogState(console, latest), RuntimeState.starting);
+    latest.writeAsStringSync('Stopping server', mode: FileMode.append);
+    latest.setLastModifiedSync(launch.add(const Duration(minutes: 2)));
+    expect(readRuntimeLogState(console, latest), RuntimeState.stopping);
+    latest.deleteSync();
+    expect(readRuntimeLogState(console, latest), RuntimeState.starting);
+  });
+
   group('classifyRuntimeLogTail', () {
     test('returns starting when no markers are present', () {
       const String log = '''
