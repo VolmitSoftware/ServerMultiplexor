@@ -3,111 +3,116 @@ import 'dart:math';
 import 'project_build_limits.dart';
 import 'project_host.dart';
 
-/// The next launch and task budgets are independent of already running JVMs.
+typedef _Reading = ({Duration at, double other, double idle});
+
+/// Decides how many cores builds may use together. Readings are averaged
+/// over [window], so a short burst changes nothing.
 class ProjectGovernor {
-  int? _capacity;
-  Duration? _healthySince;
-  Duration? _pressureSince;
-  int _busySamples = 0;
-  int? _competingLimit;
-  bool _serverSlow = false;
-  int nextWorkers = 0;
-  int taskSlots = 0;
-  String? reason;
+  static const Duration window = Duration(seconds: 10);
+
+  /// Slow servers hold builds back this long before builds stop being blamed.
+  static const Duration serverPatience = Duration(minutes: 1);
+
+  final List<_Reading> _readings = <_Reading>[];
+  bool _serversSlow = false;
+  bool _serversIgnored = false;
+  Duration? _slowSince;
+
+  /// The cores builds may use together, always at least one.
+  int cores = 1;
+
+  /// Cores nobody used, or null until a whole [window] was measured.
+  double? idleCores;
+
+  /// Cores used by programs other than builds.
   double? otherCores;
-  bool get constrained => reason != null;
-  // Competing applications are already accounted for in nextWorkers.
-  // Pressure, quiet mode and recovery must still stop extra launches.
-  bool get canLend => !constrained || reason == 'other CPU load';
 
-  void observe(ProjectHostSample host) {
-    final load = host.cpuPercent;
-    final build = host.buildCores;
-    if (load == null || build == null) {
-      otherCores = null;
-      _busySamples = 0;
-      return;
-    }
-    final other = max(0.0, host.cores * load / 100 - build);
-    otherCores = other;
-    // Leave one logical core for interactive work when there is competition.
-    if (other >= 1) {
-      if (++_busySamples >= 2) {
-        _competingLimit = max(1, (host.cores - other - 1).floor());
-      }
-    } else {
-      _busySamples = 0;
-      _competingLimit = null;
-    }
-  }
+  /// Why no further build may start.
+  String? reason;
 
-  void decide(
+  /// Whether not even a first build may start.
+  bool halted = false;
+
+  /// Whether open builds should make room, newest first.
+  bool strained = false;
+
+  void observe(
     ProjectHostSample host,
     ProjectBuildLimits limits,
     Duration now, {
     double? serverTps,
   }) {
-    final ceiling = min(host.cores, limits.workers);
-    if (serverTps == null || serverTps >= 19.5) {
-      _serverSlow = false;
-    } else if (serverTps < 19) {
-      _serverSlow = true;
+    if (host.cpuPercent case final double percent) {
+      final double busy = host.cores * percent / 100;
+      _readings.add((
+        at: now,
+        other: max(0, busy - (host.buildCores ?? 0)),
+        idle: max(0, host.cores - busy),
+      ));
     }
-    final pressure = host.pressure || host.thermal >= 3;
-    if (pressure) {
-      _pressureSince ??= now;
-    } else {
-      _pressureSince = null;
-    }
-    int desired = ceiling;
-    reason = null;
-    if (pressure ||
-        host.thermal >= 2 ||
-        _serverSlow ||
-        limits.mode == ProjectMode.quiet) {
-      desired = 1;
-      reason = host.pressure
-          ? 'memory pressure'
-          : host.thermal >= 2
-          ? 'thermal pressure'
-          : _serverSlow
-          ? 'low server TPS'
-          : 'quiet';
-    } else if ((_competingLimit ?? ceiling) < ceiling) {
-      desired = _competingLimit!;
-      reason = 'other CPU load';
-    }
-    int capacity = _capacity ?? desired;
-    if (capacity >= desired) {
-      capacity = desired;
-      _healthySince = null;
-    } else {
-      _healthySince ??= now;
-      // Recover half the available headroom after a healthy sample
-      // interval. Short bursts must not pin a many-core host to one worker.
-      if (now - _healthySince! >= const Duration(seconds: 2)) {
-        capacity += (desired - capacity + 1) ~/ 2;
-        _healthySince = capacity == desired ? null : now;
-      }
-      if (capacity < desired) reason ??= 'recovering';
-    }
-    _capacity = capacity;
-    nextWorkers = pressure ? 0 : capacity;
-    // After a bounded pause let one task drain. A parked daemon may itself
-    // own the memory that the host is waiting to reclaim.
-    taskSlots = pressure && now - _pressureSince! < const Duration(seconds: 30)
-        ? 0
-        : capacity;
-    if (limits.mode == ProjectMode.hold) {
-      nextWorkers = 0;
-      reason = 'new builds on hold';
-    }
+    _readings.removeWhere((_Reading reading) => now - reading.at > window);
+    otherCores = _average((_Reading reading) => reading.other);
+    idleCores =
+        _readings.isNotEmpty &&
+            now - _readings.first.at >= window - const Duration(seconds: 2)
+        ? _average((_Reading reading) => reading.idle)
+        : null;
+    _watchServers(serverTps, now);
+    decide(host, limits);
   }
 
-  Map<String, Object?> get snapshot => {
-    'nextWorkers': nextWorkers,
-    'taskSlots': taskSlots,
-    if (reason != null) 'reason': reason,
-    if (otherCores != null) 'otherCores': otherCores,
+  /// Applies [limits] to the readings so far.
+  void decide(ProjectHostSample host, ProjectBuildLimits limits) {
+    reason = switch (limits.mode) {
+      ProjectMode.hold => 'new builds on hold',
+      _ when host.pressure => 'memory pressure',
+      _ when host.thermal >= 2 => 'thermal pressure',
+      _ when _serversSlow && !_serversIgnored => 'low server TPS',
+      ProjectMode.quiet => 'quiet',
+      ProjectMode.auto => null,
+    };
+    strained =
+        host.pressure ||
+        host.thermal >= 2 ||
+        (_serversSlow && !_serversIgnored);
+    halted =
+        limits.mode == ProjectMode.hold || host.pressure || host.thermal >= 3;
+    // One core stays free for whoever sits at the machine.
+    cores = limits.mode == ProjectMode.quiet
+        ? 1
+        : max(
+            1,
+            min(limits.workers, (host.cores - (otherCores ?? 0) - 1).round()),
+          );
+  }
+
+  double? _average(double Function(_Reading) value) => _readings.isEmpty
+      ? null
+      : _readings.fold(
+              0.0,
+              (double sum, _Reading reading) => sum + value(reading),
+            ) /
+            _readings.length;
+
+  void _watchServers(double? tps, Duration now) {
+    if (tps == null || tps >= 19.5) {
+      _serversSlow = false;
+      _serversIgnored = false;
+    } else if (tps < 19) {
+      _serversSlow = true;
+    }
+    if (!_serversSlow) {
+      _slowSince = null;
+      return;
+    }
+    _slowSince ??= now;
+    if (now - _slowSince! >= serverPatience) _serversIgnored = true;
+  }
+
+  Map<String, Object?> get snapshot => <String, Object?>{
+    'cores': cores,
+    'reason': ?reason,
+    'otherCores': ?otherCores,
+    'idleCores': ?idleCores,
   };
 }

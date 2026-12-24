@@ -4,17 +4,17 @@ import 'dart:io';
 import '../../utils/user_prompt.dart';
 import 'project_build_limits.dart';
 import 'project_dashboard_model.dart';
+import 'project_dashboard_selection.dart';
 import 'project_dashboard_sources.dart';
 import 'project_dashboard_summary.dart';
-import 'project_dashboard_tree.dart';
 import 'project_destination_editor.dart';
 import 'project_model.dart';
 import 'project_remote.dart';
 import 'project_terminal.dart';
 
 enum ProjectDashboardAction {
-  actions,
   build,
+  buildMenu,
   scan,
   setup,
   history,
@@ -25,8 +25,12 @@ enum ProjectDashboardAction {
   logs,
   limits,
   locations,
-  reuse,
-  source,
+  source;
+
+  /// Whether the action may ask something. The others answer at once, so the
+  /// dashboard keeps the terminal.
+  bool get asks =>
+      !const <ProjectDashboardAction>{build, retry, logs}.contains(this);
 }
 
 typedef ProjectDashboardCommand =
@@ -36,51 +40,10 @@ typedef ProjectDashboardCommand =
       required void Function(String) error,
     });
 
-class ProjectDashboardSelection {
-  const ProjectDashboardSelection({
-    required this.row,
-    required this.run,
-    required this.runs,
-    required this.catalog,
-    required this.limits,
-    this.node,
-    this.rows = const <ProjectDashboardRow>[],
-    this.checkedTargets = const <String>[],
-    this.destinations = const <Map<String, Object?>>[],
-    this.pinned = false,
-    this.spaceEnabled = true,
-    this.options,
-  });
-
-  final ProjectDashboardRow? row;
-
-  /// The run in the header: a run picked from history when [pinned],
-  /// otherwise the newest.
-  final Map<String, Object?>? run;
-  final List<Map<String, Object?>> runs;
-  final List<Map<String, Object?>> catalog;
-  final ProjectBuildLimits limits;
-  final ProjectDashboardNode? node;
-
-  /// Every target row, each with its latest result.
-  final List<ProjectDashboardRow> rows;
-  final List<String> checkedTargets;
-  final List<Map<String, Object?>> destinations;
-  final bool pinned;
-  final bool spaceEnabled;
-
-  /// The dashboard's remembered build switches.
-  final ProjectBuildOptions? options;
-
-  String? get project => node?.project ?? row?.project;
-  String? get projectName => node?.name ?? row?.name;
-  bool get registered =>
-      node == null ? row?.registered ?? false : node!.buildKeys.isNotEmpty;
-}
-
 /// The prompts behind the dashboard's actions. Each returns the projects
 /// command to run, `['view', runId]` to show a run (empty for the latest
-/// results), `['notice', text]` for a footer message, or null.
+/// results), `['log']` to open the focused target's log, `['notice', text]`
+/// for a footer message, or null.
 class ProjectDashboardPrompts {
   ProjectDashboardPrompts(this.command, {this.remote, this.terminal});
 
@@ -100,10 +63,10 @@ class ProjectDashboardPrompts {
     ProjectDashboardSelection selection,
   ) async {
     switch (action) {
-      case ProjectDashboardAction.actions:
-        return _actions(selection);
       case ProjectDashboardAction.build:
         return _build(selection);
+      case ProjectDashboardAction.buildMenu:
+        return _buildMenu(selection);
       case ProjectDashboardAction.limits:
         return _limits(selection.limits);
       case ProjectDashboardAction.locations:
@@ -130,121 +93,8 @@ class ProjectDashboardPrompts {
           project: selection.registered ? selection.project : null,
           name: selection.projectName,
         );
-      case ProjectDashboardAction.reuse:
-        ProjectBuildOptions options = _options(selection);
-        options.reuse = !options.reuse;
-        return <String>['notice', _reuseDetail(options)];
     }
   }
-
-  Future<List<String>?> _actions(ProjectDashboardSelection selection) async {
-    Map<String, Object?>? active = _activeRun(selection);
-    List<MenuEntry<String>> entries = <MenuEntry<String>>[
-      if (selection.catalog.isNotEmpty)
-        MenuEntry<String>(
-          selection.checkedTargets.isNotEmpty
-              ? 'Build ${selection.checkedTargets.length} checked ${selection.checkedTargets.length == 1 ? 'target' : 'targets'}'
-              : 'Build targets',
-          value: 'build',
-          shortcut: 'b',
-        ),
-      const MenuEntry<String>(
-        'Scan source folder',
-        value: 'scan',
-        shortcut: 's',
-      ),
-      const MenuEntry<String>(
-        'Convert Gradle project',
-        value: 'setup',
-        shortcut: 'i',
-        detail: 'Add build targets',
-      ),
-      MenuEntry<String>(
-        'Reuse unchanged builds',
-        value: 'reuse',
-        detail: _options(selection).reuse ? 'On' : 'Off',
-        shortcut: 'u',
-      ),
-      MenuEntry<String>(
-        'Build limits',
-        value: 'limits',
-        detail: _limitsDetail(selection.limits),
-        shortcut: 'p',
-      ),
-      if (selection.registered)
-        MenuEntry<String>(
-          '${selection.projectName} source',
-          value: 'source',
-          shortcut: 'g',
-        ),
-      const MenuEntry<String>(
-        'Manage destinations',
-        value: 'locations',
-        shortcut: 'o',
-      ),
-      if (selection.runs.isNotEmpty)
-        const MenuEntry<String>('Run history', value: 'history', shortcut: 'h'),
-      if (selection.row?.logPath.isNotEmpty ?? false)
-        const MenuEntry<String>(
-          'Show complete target log',
-          value: 'logs',
-          shortcut: 'l',
-        ),
-      if (selection.rows.any(
-        (ProjectDashboardRow row) =>
-            projectUnfinishedStates.contains(row.status),
-      ))
-        const MenuEntry<String>(
-          'Rebuild failed targets',
-          value: 'retry',
-          shortcut: 'r',
-        ),
-      if (selection.rows.any(
-        (ProjectDashboardRow row) => row.status == 'succeeded',
-      ))
-        const MenuEntry<String>('Deliver jars', value: 'deploy', shortcut: 'd'),
-      if (active != null)
-        MenuEntry<String>(
-          'Cancel running build',
-          value: 'cancel',
-          shortcut: 'c',
-          labelColor: Ui.theme.danger,
-        ),
-      if (active != null)
-        MenuEntry<String>(
-          'Kill build and trash its files',
-          value: 'kill',
-          shortcut: 'k',
-          labelColor: Ui.theme.danger,
-        ),
-      const MenuEntry<String>('Back', value: 'back', shortcut: 'q'),
-    ];
-    while (true) {
-      String selected = await menuSelect<String>('Project actions', entries);
-      if (selected == 'back') return null;
-      try {
-        List<String>? result = await request(
-          ProjectDashboardAction.values.byName(selected),
-          selection,
-        );
-        if (result != null) return result;
-      } on PromptBackNavigation {
-        continue;
-      }
-    }
-  }
-
-  String _limitsDetail(ProjectBuildLimits limits) => [
-    if (limits.mode == ProjectMode.quiet) 'Quiet',
-    if (limits.mode == ProjectMode.hold) 'On hold',
-    if (limits.auto) 'Automatic',
-    if (limits.hasCeilings)
-      '${limits.jobsLabel} / ${limits.memoryMiB} MiB / ${limits.workersLabel}',
-  ].join(' · ');
-
-  String _reuseDetail(ProjectBuildOptions options) => options.reuse
-      ? 'On: a target with unchanged sources skips Gradle and delivers its last jar'
-      : 'Off: Gradle runs for every target';
 
   List<String> _buildCommand(
     ProjectDashboardSelection selection,
@@ -256,6 +106,7 @@ class ProjectDashboardPrompts {
       'build',
       ...scope,
       if (options.reuse) '--changed',
+      if (options.skipTests) '--skip-tests',
       '--packaging',
       options.packaging,
       ...tail,
@@ -281,7 +132,23 @@ class ProjectDashboardPrompts {
       )
       .join(', ');
 
-  Future<List<String>?> _build(ProjectDashboardSelection selection) async {
+  List<String> _build(ProjectDashboardSelection selection) {
+    final ProjectDirectBuild? direct = selection.directBuild;
+    if (direct != null) {
+      return _buildCommand(selection, direct.scope, tail: direct.tail);
+    }
+    return <String>[
+      'notice',
+      if (selection.catalog.isEmpty)
+        'No projects. Press i to convert or s to scan.'
+      else if (selection.row case final ProjectDashboardRow row?)
+        '${row.name} ${row.target} is build history, not a target.'
+      else
+        'Select a target to build.',
+    ];
+  }
+
+  Future<List<String>?> _buildMenu(ProjectDashboardSelection selection) async {
     if (selection.catalog.isEmpty) return _scan(selection);
     ProjectBuildOptions options = _options(selection);
     ProjectDashboardRow? row = selection.row;
@@ -294,14 +161,11 @@ class ProjectDashboardPrompts {
               .where((String key) => key.startsWith('${selection.project}:'))
               .toList()
         : <String>[];
-    List<String> mine(List<String> keys) => projectTargetsForDestinations(
-      selection.catalog,
-      keys,
-      selection.destinations,
+    List<String> checkedMine = selection.forDestinations(
+      selection.checkedTargets,
     );
-    List<String> checkedMine = mine(selection.checkedTargets);
-    List<String> projectMine = mine(project);
-    List<String> everyMine = mine(every);
+    List<String> projectMine = selection.forDestinations(project);
+    List<String> everyMine = selection.forDestinations(every);
     String filters = _filtersText(selection.destinations);
     String detail(List<String> keys) =>
         '${projectTargetsText(keys, selection.catalog)} / for $filters';
@@ -350,19 +214,24 @@ class ProjectDashboardPrompts {
         MenuEntry<String>(
           'Reuse unchanged builds',
           value: 'reuse',
-          detail: _reuseDetail(options),
+          detail: options.reuse ? 'On' : 'Off',
+        ),
+        MenuEntry<String>(
+          'Run tests',
+          value: 'tests',
+          detail: options.skipTests ? 'Off' : 'On',
         ),
         MenuEntry<String>(
           'Packaging',
           value: 'packaging',
           detail: options.packaging == 'local'
-              ? 'Local: full checks, fast compression'
-              : 'Compact: full checks, maximum compression',
+              ? 'Fast compression'
+              : 'Maximum compression',
         ),
         MenuEntry<String>(
           'Change build limits',
           value: 'limits',
-          detail: _limitsDetail(selection.limits),
+          detail: selection.limits.summary,
         ),
         const MenuEntry<String>('Back', value: 'back', shortcut: 'q'),
       ]);
@@ -371,6 +240,8 @@ class ProjectDashboardPrompts {
           return null;
         case 'reuse':
           options.reuse = !options.reuse;
+        case 'tests':
+          options.skipTests = !options.skipTests;
         case 'packaging':
           options.packaging = options.packaging == 'local'
               ? 'compact'
@@ -460,29 +331,8 @@ class ProjectDashboardPrompts {
     return _buildCommand(selection, <String>['--targets', keys.join(',')]);
   }
 
-  Map<String, Object?>? _activeRun(ProjectDashboardSelection selection) {
-    if (selection.pinned) {
-      return <String>{
-            'queued',
-            'preparing',
-            'running',
-          }.contains(selection.run?['status'])
-          ? selection.run
-          : null;
-    }
-    return selection.runs
-            .where(
-              (Map<String, Object?> run) =>
-                  run['status'] == 'running' || run['status'] == 'preparing',
-            )
-            .firstOrNull ??
-        selection.runs
-            .where((Map<String, Object?> run) => run['status'] == 'queued')
-            .firstOrNull;
-  }
-
   Future<List<String>?> _cancel(ProjectDashboardSelection selection) async {
-    Map<String, Object?>? run = _activeRun(selection);
+    Map<String, Object?>? run = selection.activeRun;
     if (run == null) return const <String>['notice', 'No build is running.'];
     Ui.contextLine(
       Ui.theme.paint(
@@ -490,12 +340,17 @@ class ProjectDashboardPrompts {
         Ui.theme.danger,
       ),
     );
-    if (!await Ui.confirm('Stop its active and queued targets?')) return null;
+    if (!await Ui.confirm(
+      'Stop its active and queued targets?',
+      destructive: true,
+    )) {
+      return null;
+    }
     return <String>['cancel', projectText(run['id'])];
   }
 
   Future<List<String>?> _kill(ProjectDashboardSelection selection) async {
-    Map<String, Object?>? run = _activeRun(selection);
+    Map<String, Object?>? run = selection.activeRun;
     if (run == null) return const <String>['notice', 'No build is running.'];
     Ui.contextLine(
       Ui.theme.paint(
@@ -505,34 +360,21 @@ class ProjectDashboardPrompts {
     );
     if (!await Ui.confirm(
       'Kill it now and delete its logs and scratch files?',
+      destructive: true,
     )) {
       return null;
     }
     return <String>['kill', projectText(run['id'])];
   }
 
-  Future<List<String>?> _logs(ProjectDashboardSelection selection) async {
+  List<String> _logs(ProjectDashboardSelection selection) {
     ProjectDashboardRow? row = selection.row;
-    String? run = selection.pinned
-        ? (selection.run?['id'] as String?)
-        : row?.runId;
     if (row == null) {
       return const <String>['notice', 'Select a target to see its log.'];
     }
-    if (run == null || row.logPath.isEmpty) {
-      return <String>['notice', '${row.name} ${row.target} has no build log.'];
-    }
-    for (final detail in row.allocationDetails) {
-      stdout.writeln(projectText(detail));
-    }
-    await command(
-      <String>['logs', run, '--target', row.key],
-      output: (String line) => stdout.writeln(projectOutputText(line)),
-      error: (String line) =>
-          stdout.writeln(Ui.theme.paint(projectText(line), Ui.theme.danger)),
-    );
-    await Ui.pause();
-    return null;
+    return row.logPath.isEmpty
+        ? <String>['notice', '${row.name} ${row.target} has no build log.']
+        : const <String>['log'];
   }
 
   Future<List<String>?> _limits(ProjectBuildLimits limits) async {
@@ -546,6 +388,7 @@ class ProjectDashboardPrompts {
       'memory': 'Total memory budget (MiB)',
       'workers': 'Total Gradle workers',
     };
+    final Set<String> set = <String>{if (limits.hasCeilings) ...values.keys};
     while (true) {
       String setting =
           await menuSelect<String>('Build limits', <MenuEntry<String>>[
@@ -553,7 +396,7 @@ class ProjectDashboardPrompts {
               MenuEntry<String>(
                 labels[key]!,
                 value: key,
-                detail: '${values[key]}',
+                detail: set.contains(key) ? '${values[key]}' : 'automatic',
               ),
             const MenuEntry<String>('Save numeric limits', value: 'save'),
             const MenuEntry<String>('Back', value: 'back', shortcut: 'q'),
@@ -563,7 +406,7 @@ class ProjectDashboardPrompts {
               shortcut: 'a',
             ),
             const MenuEntry<String>(
-              'Quiet · one worker',
+              'Quiet · one build at a time',
               value: 'quiet',
               shortcut: 'w',
             ),
@@ -578,7 +421,7 @@ class ProjectDashboardPrompts {
                 value: 'resume',
                 shortcut: 'r',
               ),
-          ], footer: 'Current policy · ${_limitsDetail(limits)}');
+          ], footer: 'Current policy · ${limits.summary}');
       if (setting == 'auto') return const ['limits', '--auto'];
       if (setting == 'quiet' || setting == 'hold' || setting == 'resume') {
         return ['limits', '--mode', setting == 'resume' ? 'auto' : setting];
@@ -597,11 +440,12 @@ class ProjectDashboardPrompts {
         values[setting] = int.parse(
           await Ui.input(
             labels[setting]!,
-            defaultValue: '${values[setting]}',
+            initialValue: '${values[setting]}',
             validator: (String value) => (int.tryParse(value) ?? 0) > 0,
             validationMessage: 'Enter a positive integer.',
           ),
         );
+        set.add(setting);
       } on PromptBackNavigation {
         continue;
       }
@@ -613,7 +457,7 @@ class ProjectDashboardPrompts {
         'scan',
         await Ui.input(
           'Source folder',
-          defaultValue: selection.catalog.isEmpty
+          initialValue: selection.catalog.isEmpty
               ? Directory.current.path
               : projectText(selection.catalog.first['sourceRoot']),
           validator: (String value) => value.isNotEmpty,
@@ -622,12 +466,6 @@ class ProjectDashboardPrompts {
 
   Future<List<String>?> _setup() async {
     Ui.appHeader('CONVERT GRADLE PROJECT', const []);
-    Ui.contextLine(
-      'Choose the project root containing gradlew and build.gradle or build.gradle.kts.',
-    );
-    Ui.contextLine(
-      'Review detected targets and file changes, then confirm to write them and scan the project.',
-    );
     String path = await Ui.input(
       'Project root folder',
       validator: (String value) => value.trim().isNotEmpty,
@@ -754,7 +592,7 @@ class ProjectDashboardPrompts {
           'Remote connections unavailable: ${projectRemoteFailure(error)}';
     }
     ProjectDestinationEditor editor = ProjectDestinationEditor(
-      spaceEnabled: selection.spaceEnabled,
+      space: selection.space,
       destinations: selection.destinations,
       canDeliver: selection.rows.any(
         (ProjectDashboardRow row) => row.deliverable,

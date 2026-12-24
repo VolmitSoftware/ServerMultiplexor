@@ -150,19 +150,16 @@ void main() {
     },
   );
 
-  for (final MonitorModalState modal in <MonitorModalState>[
-    const InstanceModal('survival'),
-    const WorkspaceModal(),
-  ]) {
+  {
     test(
-      '${modal.runtimeType} exposes new actions with mouse and keyboard at 80x24',
+      'the server card exposes new actions with mouse and keyboard at 80x24',
       () {
         final MonitorFrame frame = overlayModal(
           base: MonitorFrame(
             rows: List<String>.filled(24, ' ' * 80),
             hitboxes: const <MonitorHitbox>[],
           ),
-          modal: modal,
+          modal: const InstanceModal('survival'),
           latest: MetricSample(
             ts: DateTime.utc(2026),
             instance: 'survival',
@@ -176,11 +173,9 @@ void main() {
           lines: 24,
         );
         final List<MonitorHitbox> buttons = frame.hitboxes
-            .where((MonitorHitbox box) => box.kind == MonitorHitKind.button)
+            .where((MonitorHitbox box) => box.id.startsWith('im:'))
             .toList();
-        final Set<String> expected = modal is InstanceModal
-            ? <String>{'im:backups', 'im:settings'}
-            : <String>{'wm:diagnostics', 'wm:createMany'};
+        const Set<String> expected = <String>{'im:backups', 'im:settings'};
         expect(
           buttons.map((MonitorHitbox box) => box.id),
           containsAll(expected),

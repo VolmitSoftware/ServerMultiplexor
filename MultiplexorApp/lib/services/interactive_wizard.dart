@@ -11,11 +11,12 @@ import '../cli/remote_profile_command.dart';
 import '../cli/command_help.dart'
     show multiplexorVersion, multiplexorReleaseBuild;
 import '../models/build_version_catalog.dart';
-import '../models/backup_summary.dart';
 import '../models/consumer_profile.dart';
 import '../models/gameplay_swarm.dart';
+import '../models/server_type.dart';
 import '../utils/async_work_pool.dart';
 import '../utils/duration_format.dart';
+import '../utils/input_rules.dart';
 import '../utils/process_runner.dart';
 import '../utils/prompt/line_input.dart';
 import '../utils/prompt/prompt_layer.dart';
@@ -28,20 +29,21 @@ import '../utils/terminal/term_events.dart';
 import '../utils/user_prompt.dart';
 import 'consumer_service.dart';
 import 'instance_bulk.dart';
-import 'monitor/log_tail.dart';
+import 'local_server_flows.dart';
+import 'local_workspace_flows.dart';
+import 'app_header.dart';
 import 'monitor/local_monitor_feed.dart';
 import 'monitor/metric_sample.dart';
 import 'monitor/metrics_sampler.dart';
 import 'monitor/monitor_frame_util.dart';
-import 'monitor/monitor_keymap.dart';
 import 'monitor/monitor_modal.dart';
-import 'monitor/monitor_model.dart' show MonitorLayout;
+import 'monitor/monitor_layout.dart';
 import 'monitor/monitor_network_tree.dart';
 import 'monitor/monitor_operations.dart';
-import 'monitor/monitor_selection.dart';
 import 'monitor/monitor_screen.dart';
 import 'monitor/monitor_update.dart';
 import 'monitor/new_server_dialog.dart';
+import 'monitor/server_console.dart';
 import 'monitor/trend_store.dart';
 import 'networks/network_definition.dart';
 import 'passthrough_service.dart';
@@ -58,6 +60,7 @@ import 'pterodactyl/pterodactyl_console_session.dart';
 import 'pterodactyl/pterodactyl_console_terminal.dart';
 import 'pterodactyl/pterodactyl_create_push.dart';
 import 'pterodactyl/pterodactyl_credential.dart';
+import 'pterodactyl/pterodactyl_dashboard_console.dart';
 import 'pterodactyl/pterodactyl_errors.dart';
 import 'pterodactyl/pterodactyl_models.dart';
 import 'pterodactyl/pterodactyl_monitor_feed.dart';
@@ -69,44 +72,30 @@ import 'pterodactyl/pterodactyl_smb_service.dart';
 import 'pterodactyl/pterodactyl_transfer_models.dart';
 import 'pterodactyl/pterodactyl_transfer_recovery_prompt.dart';
 import 'pterodactyl/pterodactyl_transfer_service.dart';
+import 'quiet_command.dart';
+import 'runtime_settings_prompts.dart';
 import 'runtime_state.dart';
 import 'self_update_release.dart';
 import 'self_update_service.dart';
 import 'self_update_settings.dart';
 
 part 'interactive_wizard_addons.dart';
+part 'interactive_wizard_console.dart';
 part 'interactive_wizard_selection.dart';
 part 'interactive_wizard_connection.dart';
-part 'interactive_wizard_local.dart';
 part 'interactive_wizard_networks.dart';
 part 'interactive_wizard_swarm.dart';
 part 'interactive_wizard_sessions.dart';
 part 'interactive_wizard_profiling.dart';
 
-/// The side effect a Remote quick key is allowed to perform after a fresh
-/// resource-state check.
-enum RemoteQuickActionEffect { none, start, stop, restart, kill, console }
-
-/// Fleet operation exposed by the Remote bulk-actions workflow.
-enum RemoteBulkAction {
-  start,
-  stop,
-  restart,
-  kill,
-  reinstall,
-  delete,
-  createMany,
-  done,
-}
-
-/// Which live subset of the Remote fleet a bulk operation targets.
-enum RemoteBulkTargetScope { all, selected, running, stopped }
+/// Operation the checked Remote servers can run together.
+enum RemoteBulkAction { start, stop, restart, kill, reinstall, delete }
 
 /// Configuration source offered by Remote server creation.
-enum RemoteCreateSource { panelEgg, cloneExisting, done }
+enum RemoteCreateSource { panelEgg, cloneExisting }
 
 /// Destination choices shown by the Local-to-Remote transfer form.
-enum RemoteTransferDestination { linked, existing, createNew, done }
+enum RemoteTransferDestination { linked, existing, createNew }
 
 /// Builds the transfer destination menu without presenting dead-end choices.
 List<RemoteTransferDestination> remoteTransferDestinations({
@@ -116,7 +105,6 @@ List<RemoteTransferDestination> remoteTransferDestinations({
   if (hasLink) RemoteTransferDestination.linked,
   if (hasProfiles) RemoteTransferDestination.existing,
   if (hasProfiles) RemoteTransferDestination.createNew,
-  RemoteTransferDestination.done,
 ];
 
 /// Suggests a path-safe Local instance name for a pulled Remote server.
@@ -306,7 +294,6 @@ List<RemoteCreateSource> remoteCreateSources({
 }) => <RemoteCreateSource>[
   if (hasPanelEggs) RemoteCreateSource.panelEgg,
   if (hasTemplates) RemoteCreateSource.cloneExisting,
-  RemoteCreateSource.done,
 ];
 
 List<String> remoteCreateNames({required String pattern, required int count}) {
@@ -478,7 +465,6 @@ enum _RemoteAccountAction {
   replaceClientKey,
   replaceApplicationKey,
   remove,
-  done,
 }
 
 enum _RemoteLimitField {
@@ -501,29 +487,6 @@ enum _RemoteFilesAction {
   start,
   open,
   stop,
-  done,
-}
-
-/// Resolves a Remote quick key against Pterodactyl's current runtime state.
-///
-/// Offline `R` mirrors the Local dashboard by starting the server. Operations
-/// that require a live process become no-ops while the server is offline.
-RemoteQuickActionEffect remoteQuickActionEffect({
-  required MonitorAction action,
-  required String currentState,
-}) {
-  final bool offline = currentState.trim().toLowerCase() == 'offline';
-  return switch (action) {
-    MonitorAction.restart =>
-      offline ? RemoteQuickActionEffect.start : RemoteQuickActionEffect.restart,
-    MonitorAction.stop =>
-      offline ? RemoteQuickActionEffect.none : RemoteQuickActionEffect.stop,
-    MonitorAction.kill =>
-      offline ? RemoteQuickActionEffect.none : RemoteQuickActionEffect.kill,
-    // Offline still attaches: the log history explains why it stopped.
-    MonitorAction.console => RemoteQuickActionEffect.console,
-    _ => RemoteQuickActionEffect.none,
-  };
 }
 
 /// Where the CONNECTION button leads.
@@ -655,15 +618,11 @@ String remoteBulkConfirmationPhrase(
 /// Power operations exclude suspended, installing, maintenance, unavailable,
 /// and unknown-state servers, then retain only the runtime state the signal
 /// can act on. Reinstall and delete remain available for every accessible
-/// server, mirroring their per-server management actions; running/stopped
-/// scopes still require a known runtime state.
+/// server, mirroring their per-server management actions.
 List<PterodactylFleetSample> remoteBulkTargets({
   required Iterable<PterodactylFleetSample> fleet,
   required RemoteBulkAction action,
-  required RemoteBulkTargetScope scope,
-  String? selectedIdentifier,
 }) {
-  final String? selected = selectedIdentifier?.trim().toLowerCase();
   final List<PterodactylFleetSample> result = <PterodactylFleetSample>[];
   for (final PterodactylFleetSample sample in fleet) {
     final PterodactylResourceUsage? resources = sample.resources;
@@ -674,15 +633,6 @@ List<PterodactylFleetSample> remoteBulkTargets({
       'running',
       'stopping',
     }.contains(state);
-    final bool matchesScope = switch (scope) {
-      RemoteBulkTargetScope.all => true,
-      RemoteBulkTargetScope.selected =>
-        selected != null && sample.server.identifier.toLowerCase() == selected,
-      RemoteBulkTargetScope.running => running,
-      RemoteBulkTargetScope.stopped => stopped,
-    };
-    if (!matchesScope) continue;
-
     final bool powerBlocked =
         sample.server.isNodeUnderMaintenance ||
         sample.server.status != null ||
@@ -695,7 +645,6 @@ List<PterodactylFleetSample> remoteBulkTargets({
       RemoteBulkAction.restart ||
       RemoteBulkAction.kill => !powerBlocked && running,
       RemoteBulkAction.reinstall || RemoteBulkAction.delete => true,
-      RemoteBulkAction.createMany || RemoteBulkAction.done => false,
     };
     if (eligible) result.add(sample);
   }
@@ -770,8 +719,15 @@ class InteractiveWizard {
   final List<String>? automaticUpdateArguments;
   ConsumerProfile? _consumerOverride;
   MonitorView _monitorView = MonitorView.local;
-  final _monitorLayout = MonitorLayout();
+  late final _monitorLayout = MonitorLayout(
+    file: File(p.join(passthrough.context.globalStateDir, 'dashboard.json')),
+  );
   final _localOperations = MonitorOperations();
+  late final LocalServerFlows _localServer = LocalServerFlows(
+    passthrough,
+    runSwarm: _runSwarmWizard,
+    playerSessions: (String name) => _sessionRunsWizard(instance: name),
+  );
   late final _downloads = ServerDownloads(_downloadServerBuild);
 
   final _remoteOperations = <String?, MonitorOperations>{};
@@ -880,6 +836,7 @@ class InteractiveWizard {
         };
     MonitorScreen? screen;
     try {
+      final Map<ConsumerProfile, String> roots = <ConsumerProfile, String>{};
       final Map<ConsumerProfile, TrendStore> stores =
           <ConsumerProfile, TrendStore>{};
       for (final ConsumerProfile profile in ConsumerProfile.values) {
@@ -888,6 +845,7 @@ class InteractiveWizard {
           'path',
         ]);
         if (root != null && root.trim().isNotEmpty) {
+          roots[profile] = root.trim();
           stores[profile] = TrendStore(
             Directory(p.join(root.trim(), 'state', 'trends')),
           );
@@ -989,17 +947,18 @@ class InteractiveWizard {
           );
         },
         suspend: _suspendedFlow,
-        quickAction: _monitorQuickAction,
         instanceAction: _monitorInstanceAction,
         workspaceAction: _monitorWorkspaceAction,
         newServerDialog: _newServerDialog,
         bulkAction:
             (
               List<String> instances,
-              InstanceBulkAction? action,
+              InstanceBulkAction action,
               MonitorSnapshot snapshot,
-            ) => _monitorSelectionAction(instances, action, snapshot),
-        readLogTail: readLogTail,
+            ) => _localBulkAction(instances, action, snapshot),
+        openConsole: (String id) => _localConsole(roots, id),
+        sendCommand: _sendLocalCommand,
+        attachConsoles: _attachLocalConsoles,
       );
       while (true) {
         final MonitorResult result = await screen.run();
@@ -1140,6 +1099,9 @@ class InteractiveWizard {
       );
     }
 
+    // The panel does not repeat a typed command, so the open console does.
+    final Map<String, PterodactylDashboardConsole> consoles =
+        <String, PterodactylDashboardConsole>{};
     final MonitorScreen screen = MonitorScreen(
       layout: _monitorLayout,
       update: _updater,
@@ -1149,28 +1111,29 @@ class InteractiveWizard {
         MonitorOperations.new,
       ),
       otherOperationsBusy: _operationsBusy,
-      runCommand: (id, command, {required shortcut}) =>
-          _remoteCommand(profile, id, command, shortcut: shortcut),
+      runCommand: (String id, MonitorCommand command) =>
+          _remoteCommand(profile, id, command),
       theme: MonitorTheme.detect(),
       loadSnapshot: loadSnapshot,
       suspend: _suspendedFlow,
-      quickAction: _monitorQuickAction,
       instanceAction: _monitorInstanceAction,
       workspaceAction: _monitorWorkspaceAction,
       bulkAction:
           (
             List<String> instances,
-            InstanceBulkAction? action,
-            MonitorSnapshot snapshot,
-          ) => _monitorSelectionAction(
-            instances,
-            action,
-            snapshot,
-            remoteProfile: profile,
-          ),
-      readLogTail: (String _, int _) async => const <String>[
-        'Remote console output is available from the live CONSOLE action.',
-      ],
+            InstanceBulkAction action,
+            MonitorSnapshot _,
+          ) => _remoteBulkAction(profile, instances, action),
+      openConsole: (String id) => profile == null
+          ? null
+          : consoles[id] = PterodactylDashboardConsole(
+              () => pterodactyl.openConsole(profile.id, id),
+            ),
+      sendCommand: (String id, String command) async {
+        if (profile == null) throw StateError('Remote panel unavailable');
+        await pterodactyl.sendConsoleCommand(profile.id, id, command);
+        consoles[id]?.echo(command);
+      },
       sweepIntervalProvider: () => PterodactylService.recommendedPollInterval(
         feed?.instances.length ?? 0,
       ),
@@ -1332,61 +1295,6 @@ class InteractiveWizard {
     }
   }
 
-  /// Quick actions use the same commands as the server action buttons.
-  /// The consoles grid ignores the selected instance, which may be empty.
-  /// Every other action is handled by the monitor itself.
-  Future<void> _monitorQuickAction(
-    String instance,
-    MonitorAction action,
-  ) async {
-    if (_monitorView == MonitorView.remote) {
-      await _remoteQuickAction(instance, action);
-      return;
-    }
-    final (ConsumerProfile, String)? target = localMonitorTarget(instance);
-    if (target != null) {
-      await _withConsumer(
-        target.$1,
-        () => _monitorQuickAction(target.$2, action),
-      );
-      return;
-    }
-    switch (action) {
-      case MonitorAction.restart:
-      case MonitorAction.stop:
-      case MonitorAction.kill:
-        throw StateError('Power commands run on the dashboard');
-      case MonitorAction.console:
-        await _quickConsole(instance);
-      case MonitorAction.consolesGrid:
-        await _quickConsoles();
-      case MonitorAction.delete:
-      case MonitorAction.up:
-      case MonitorAction.down:
-      case MonitorAction.open:
-      case MonitorAction.detail:
-      case MonitorAction.newInstance:
-      case MonitorAction.projects:
-      case MonitorAction.attention:
-      case MonitorAction.buildMenu:
-      case MonitorAction.workspaceCard:
-      case MonitorAction.update:
-      case MonitorAction.toggleSelection:
-      case MonitorAction.setPrimary:
-      case MonitorAction.selectAll:
-      case MonitorAction.clearSelection:
-      case MonitorAction.switchView:
-      case MonitorAction.switchConsumer:
-      case MonitorAction.cycleRange:
-      case MonitorAction.refresh:
-      case MonitorAction.repaint:
-      case MonitorAction.quit:
-      case MonitorAction.back:
-      case MonitorAction.none:
-        return;
-    }
-  }
-
   /// Per-instance actions that need a prompt, console or editor.
   Future<void> _monitorInstanceAction(
     String name,
@@ -1411,6 +1319,8 @@ class InteractiveWizard {
       case InstanceModalAction.makeActive:
       case InstanceModalAction.motd:
       case InstanceModalAction.folder:
+      case InstanceModalAction.forceStop:
+      case InstanceModalAction.delete:
         throw StateError('This command runs on the dashboard');
       case InstanceModalAction.console:
         await _quickConsole(name);
@@ -1419,30 +1329,39 @@ class InteractiveWizard {
       case InstanceModalAction.addons:
         await _configureInstanceAddons(name);
       case InstanceModalAction.backups:
-        await _instanceBackups(name);
+        await _localServer.backups(
+          name,
+          running:
+              (await _loadInstanceRow(name))?.state != RuntimeState.stopped,
+        );
       case InstanceModalAction.pullToLocal:
       case InstanceModalAction.profile:
       case InstanceModalAction.uploadJar:
         Ui.report('That action is Remote-only');
       case InstanceModalAction.settings:
-        await _instanceRuntimeSettings(name);
+        await _localServer.runtime(
+          name,
+          isolated: (await _loadInstanceRow(name))?.isolated ?? false,
+        );
       case InstanceModalAction.history:
       case InstanceModalAction.reinstall:
         Ui.report('That action is Remote-only');
       case InstanceModalAction.setPort:
-        await _setInstancePort(name);
+        await _localServer.setPort(name);
       case InstanceModalAction.lock:
-        await _lockInstance(name);
+        await _localServer.lock(name);
       case InstanceModalAction.unlock:
-        await _unlockInstance(name);
+        await _localServer.unlock(name);
       case InstanceModalAction.isolated:
-        await _toggleIsolated(name, currentlyIsolated: false);
+        await _localServer.isolate(name);
       case InstanceModalAction.shared:
-        await _toggleIsolated(name, currentlyIsolated: true);
+        await _localServer.share(name);
       case InstanceModalAction.copyDropins:
         await _copyDropinsIntoIsolated(name);
       case InstanceModalAction.update:
         await _updateInstance(name);
+      case InstanceModalAction.clone:
+        await _localServer.clone(name);
       case InstanceModalAction.factoryReset:
         if (await Ui.confirm(
           'Factory reset $name? Worlds, config, and dropins are wiped.',
@@ -1453,52 +1372,40 @@ class InteractiveWizard {
             'Factory reset $name',
           );
         }
-      case InstanceModalAction.delete:
-        if (await Ui.confirm(
-          'Delete instance $name permanently?',
-          destructive: true,
-        )) {
-          await _settle(
-            await _shellRun(<String>['instance', 'delete', name]),
-            'Deleted $name',
-          );
-        }
     }
   }
 
   /// Interactive workspace actions run in the selected server's consumer.
-  Future<void> _monitorWorkspaceAction(
+  /// Returns the view the action was left for, if any.
+  Future<AppTab?> _monitorWorkspaceAction(
     WorkspaceModalAction action,
     String? selectedIdentifier,
   ) async {
     if (_monitorView == MonitorView.remote) {
-      await _remoteWorkspaceAction(action, selectedIdentifier);
-      return;
+      return _remoteWorkspaceAction(action, selectedIdentifier);
     }
     final (ConsumerProfile, String)? target = localMonitorTarget(
       selectedIdentifier ?? '',
     );
     if (target != null) {
-      await _withConsumer(
+      return _withConsumer(
         action == WorkspaceModalAction.networks
             ? ConsumerProfile.plugin
             : target.$1,
         () => _monitorWorkspaceAction(action, target.$2),
       );
-      return;
     }
     switch (action) {
       case WorkspaceModalAction.projects:
-        await _projectsDashboard();
+        return _projectsDashboard();
       case WorkspaceModalAction.catalog:
         await _addToCatalog();
       case WorkspaceModalAction.reviewUpdates:
         await _reviewUpdates(selectedIdentifier);
       case WorkspaceModalAction.attention:
-        await _projectsDashboard(initialTarget: _attentionTarget);
+        return _projectsDashboard(initialTarget: _attentionTarget);
       case WorkspaceModalAction.diagnostics:
-        await _shellRun(<String>['doctor']);
-        await Ui.pause();
+        await LocalWorkspaceFlows(passthrough).diagnostics();
       case WorkspaceModalAction.networks:
         await _networkMenu();
       case WorkspaceModalAction.buildTuning:
@@ -1508,63 +1415,19 @@ class InteractiveWizard {
       case WorkspaceModalAction.createMany:
         await _createMany();
       case WorkspaceModalAction.startAll:
-        await _startAllAndAttach();
       case WorkspaceModalAction.stopAll:
-        throw StateError('Stop all runs on the dashboard');
+        throw StateError('Power commands run on the dashboard');
       case WorkspaceModalAction.wipe:
         await _wipeEverything();
       case WorkspaceModalAction.newInstance:
         // Local creation is handled by the dashboard dialog.
-        return;
+        break;
       case WorkspaceModalAction.connect:
         Ui.report('Remote connection settings are not in Local view');
       case WorkspaceModalAction.files:
         Ui.report('Remote file sharing is not in Local view');
-      case WorkspaceModalAction.bulkActions:
-        Ui.report('Remote bulk actions are not in Local view');
     }
-  }
-
-  Future<void> _remoteQuickAction(
-    String identifier,
-    MonitorAction action,
-  ) async {
-    switch (action) {
-      case MonitorAction.restart:
-      case MonitorAction.stop:
-      case MonitorAction.kill:
-        throw StateError('Power commands run on the dashboard');
-      case MonitorAction.console:
-        final profile = _requireRemoteProfile();
-        await pterodactyl.resources(profile.id, identifier);
-        await _remoteConsole(identifier);
-      case MonitorAction.consolesGrid:
-        Ui.report('Remote servers have no multi-console grid');
-      case MonitorAction.delete:
-      case MonitorAction.up:
-      case MonitorAction.down:
-      case MonitorAction.open:
-      case MonitorAction.detail:
-      case MonitorAction.newInstance:
-      case MonitorAction.projects:
-      case MonitorAction.attention:
-      case MonitorAction.buildMenu:
-      case MonitorAction.workspaceCard:
-      case MonitorAction.toggleSelection:
-      case MonitorAction.setPrimary:
-      case MonitorAction.update:
-      case MonitorAction.selectAll:
-      case MonitorAction.clearSelection:
-      case MonitorAction.switchView:
-      case MonitorAction.switchConsumer:
-      case MonitorAction.cycleRange:
-      case MonitorAction.refresh:
-      case MonitorAction.repaint:
-      case MonitorAction.quit:
-      case MonitorAction.back:
-      case MonitorAction.none:
-        return;
-    }
+    return null;
   }
 
   Future<void> _remoteInstanceAction(
@@ -1575,6 +1438,7 @@ class InteractiveWizard {
       case InstanceModalAction.start:
       case InstanceModalAction.stop:
       case InstanceModalAction.restart:
+      case InstanceModalAction.forceStop:
         throw StateError('Power commands run on the dashboard');
       case InstanceModalAction.console:
         await _remoteConsole(identifier);
@@ -1607,12 +1471,13 @@ class InteractiveWizard {
       case InstanceModalAction.addons:
       case InstanceModalAction.backups:
       case InstanceModalAction.update:
+      case InstanceModalAction.clone:
       case InstanceModalAction.factoryReset:
         Ui.report('That action is Local-only');
     }
   }
 
-  Future<void> _remoteWorkspaceAction(
+  Future<AppTab?> _remoteWorkspaceAction(
     WorkspaceModalAction action,
     String? selectedIdentifier,
   ) async {
@@ -1622,22 +1487,14 @@ class InteractiveWizard {
       case WorkspaceModalAction.newInstance:
         await _createRemoteInstance();
       case WorkspaceModalAction.startAll:
-        await _remotePowerAll(PterodactylPowerSignal.start);
       case WorkspaceModalAction.stopAll:
-        final bool confirmed = await Ui.confirm(
-          'Stop every server in the selected remote panel?',
-        );
-        if (confirmed) {
-          await _remotePowerAll(PterodactylPowerSignal.stop);
-        }
+        throw StateError('Power commands run on the dashboard');
       case WorkspaceModalAction.files:
         await _remoteFiles();
-      case WorkspaceModalAction.bulkActions:
-        await _remoteBulkActions(selectedIdentifier);
       case WorkspaceModalAction.createMany:
         await _remoteCreateMany();
       case WorkspaceModalAction.projects:
-        await _projectsDashboard();
+        return _projectsDashboard();
       case WorkspaceModalAction.catalog:
       case WorkspaceModalAction.reviewUpdates:
       case WorkspaceModalAction.attention:
@@ -1648,45 +1505,7 @@ class InteractiveWizard {
       case WorkspaceModalAction.wipe:
         Ui.report('That workspace action is Local-only');
     }
-  }
-
-  Future<String> _remoteCommand(
-    PterodactylProfile? profile,
-    String identifier,
-    MonitorCommand command, {
-    required bool shortcut,
-  }) async {
-    if (profile == null) throw StateError('Remote panel unavailable');
-    final signal = switch (command) {
-      MonitorCommand.start => PterodactylPowerSignal.start,
-      MonitorCommand.stop => PterodactylPowerSignal.stop,
-      MonitorCommand.restart => PterodactylPowerSignal.restart,
-      MonitorCommand.kill => PterodactylPowerSignal.kill,
-      _ => throw StateError('Local command on remote server'),
-    };
-    var requested = signal;
-    if (shortcut) {
-      final resources = await pterodactyl.resources(profile.id, identifier);
-      final effect = remoteQuickActionEffect(
-        action: switch (command) {
-          MonitorCommand.restart => MonitorAction.restart,
-          MonitorCommand.stop => MonitorAction.stop,
-          MonitorCommand.kill => MonitorAction.kill,
-          _ => throw StateError('Invalid power shortcut'),
-        },
-        currentState: resources.currentState,
-      );
-      if (effect == RemoteQuickActionEffect.none) {
-        return '$identifier already stopped';
-      }
-      if (effect == RemoteQuickActionEffect.start) {
-        requested = PterodactylPowerSignal.start;
-      }
-    }
-    await pterodactyl.power(profile.id, identifier, requested);
-    return requested == PterodactylPowerSignal.stop
-        ? 'Stopped $identifier'
-        : 'Sent ${requested.name} to $identifier';
+    return null;
   }
 
   Future<void> _remoteUploadJar(String identifier) async {
@@ -1717,20 +1536,13 @@ class InteractiveWizard {
     );
     final bool running =
         resources.currentState.trim().toLowerCase() != 'offline';
-    final bool restart;
-    if (running) {
-      final int choice = await Ui.choose(
-        'Upload $names to $directory on $identifier',
-        <String>['Upload and restart', 'Upload only', 'Cancel'],
-      );
-      if (choice == 2) return;
-      restart = choice == 0;
-    } else {
-      if (!await Ui.confirm('Upload $names to $directory on $identifier?')) {
-        return;
-      }
-      restart = false;
-    }
+    final bool restart =
+        running &&
+        await Ui.choose(
+              'Upload $names to $directory on $identifier',
+              const <String>['Upload and restart', 'Upload only'],
+            ) ==
+            0;
     final PterodactylUploadResult result = await Ui.spin(
       'Uploading to $identifier',
       () => pterodactyl.uploadPlugins(
@@ -1766,11 +1578,11 @@ class InteractiveWizard {
     );
     final String localName = await Ui.input(
       'Local instance name',
-      defaultValue: remotePullDefaultLocalName(
+      initialValue: remotePullDefaultLocalName(
         remoteName: access.server.name,
         serverIdentifier: access.server.identifier,
       ),
-      validator: _isValidInstanceName,
+      validator: isValidInstanceName,
       validationMessage: 'Use letters, numbers, ., _, or - with no spaces.',
     );
     if (!await _prepareDirectTransferFiles(
@@ -1810,94 +1622,86 @@ class InteractiveWizard {
       final PterodactylRemoteLink? link = await transfer.linkForLocalInstance(
         localName,
       );
-      final List<PterodactylProfile> profiles = pterodactyl.listProfiles();
       final List<RemoteTransferDestination> destinations =
           remoteTransferDestinations(
             hasLink: link != null,
-            hasProfiles: profiles.isNotEmpty,
+            hasProfiles: pterodactyl.listProfiles().isNotEmpty,
           );
 
-      if (destinations.length == 1) {
+      if (destinations.isEmpty) {
         Ui.warn(
           '$localName has no linked Remote and no Remote account exists.',
         );
-        final bool connect = await Ui.confirm(
-          'Open the Remote connection manager?',
-          defaultValue: true,
-        );
-        if (connect) {
-          await _openRemoteConnection();
-          continue;
+        if (!await Ui.confirm('Open the Remote connection manager?')) return;
+        await _openRemoteConnection();
+        continue;
+      }
+
+      return Ui.branch<int, void>(
+        () => Ui.choose('Push $localName to', <String>[
+          for (final RemoteTransferDestination destination in destinations)
+            switch (destination) {
+              RemoteTransferDestination.linked =>
+                'Linked · ${_safeRemoteText(link!.serverName)} (${link.serverIdentifier})',
+              RemoteTransferDestination.existing =>
+                'Choose any existing Remote server',
+              RemoteTransferDestination.createNew =>
+                'Create a stopped Remote server, then push',
+            },
+        ]),
+        (int selected) =>
+            _pushToDestination(localName, destinations[selected], link: link),
+      );
+    }
+  }
+
+  Future<void> _pushToDestination(
+    String localName,
+    RemoteTransferDestination destination, {
+    required PterodactylRemoteLink? link,
+  }) async {
+    switch (destination) {
+      case RemoteTransferDestination.linked:
+        if (!await _prepareDirectTransferFiles(
+          profileId: link!.profileId,
+          serverIdentifier: link.serverIdentifier,
+        )) {
+          return;
         }
-        return;
-      }
-
-      final int selected = await Ui.choose('Push $localName to', <String>[
-        for (final RemoteTransferDestination destination in destinations)
-          switch (destination) {
-            RemoteTransferDestination.linked =>
-              'Linked · ${_safeRemoteText(link!.serverName)} (${link.serverIdentifier})',
-            RemoteTransferDestination.existing =>
-              'Choose any existing Remote server',
-            RemoteTransferDestination.createNew =>
-              'Create a stopped Remote server, then push',
-            RemoteTransferDestination.done => 'Back to dashboard',
-          },
-      ]);
-      final RemoteTransferDestination destination = destinations[selected];
-      if (destination == RemoteTransferDestination.done) return;
-
-      switch (destination) {
-        case RemoteTransferDestination.linked:
-          if (!await _prepareDirectTransferFiles(
-            profileId: link!.profileId,
-            serverIdentifier: link.serverIdentifier,
-          )) {
-            return;
-          }
-          final PterodactylTransferMode mode =
-              await _chooseRemoteTransferMode();
-          await _pushLocalToExisting(
-            localName: localName,
-            mode: mode,
-            relink: false,
-          );
+        await _pushLocalToExisting(
+          localName: localName,
+          mode: await _chooseRemoteTransferMode(),
+          relink: false,
+        );
+      case RemoteTransferDestination.existing:
+        final PterodactylProfile profile = await _chooseTransferProfile();
+        final PterodactylClientServer? server = await _chooseTransferServer(
+          profile,
+        );
+        if (server == null) return;
+        if (!await _prepareDirectTransferFiles(
+          profileId: profile.id,
+          serverIdentifier: server.identifier,
+        )) {
           return;
-        case RemoteTransferDestination.existing:
-          final PterodactylProfile profile = await _chooseTransferProfile();
-          final PterodactylClientServer? server = await _chooseTransferServer(
-            profile,
-          );
-          if (server == null) return;
-          if (!await _prepareDirectTransferFiles(
-            profileId: profile.id,
-            serverIdentifier: server.identifier,
-          )) {
-            return;
-          }
-          final PterodactylTransferMode mode =
-              await _chooseRemoteTransferMode();
-          final bool relink = await Ui.confirm(
-            'Use ${_safeRemoteText(server.name)} as the linked target for future pushes?',
-            defaultValue: remoteTransferRelinkDefault(
-              hasExistingLink: link != null,
-            ),
-          );
-          await _pushLocalToExisting(
-            localName: localName,
-            mode: mode,
-            profile: profile,
-            server: server,
-            relink: relink,
-          );
-          return;
-        case RemoteTransferDestination.createNew:
-          final PterodactylProfile profile = await _chooseTransferProfile();
-          await _createRemoteAndPush(localName, profile, existingLink: link);
-          return;
-        case RemoteTransferDestination.done:
-          return;
-      }
+        }
+        final PterodactylTransferMode mode = await _chooseRemoteTransferMode();
+        final bool relink = await Ui.confirm(
+          'Use ${_safeRemoteText(server.name)} as the linked target for future pushes?',
+          defaultValue: remoteTransferRelinkDefault(
+            hasExistingLink: link != null,
+          ),
+        );
+        await _pushLocalToExisting(
+          localName: localName,
+          mode: mode,
+          profile: profile,
+          server: server,
+          relink: relink,
+        );
+      case RemoteTransferDestination.createNew:
+        final PterodactylProfile profile = await _chooseTransferProfile();
+        await _createRemoteAndPush(localName, profile, existingLink: link);
     }
   }
 
@@ -1944,18 +1748,14 @@ class InteractiveWizard {
     return servers[selected];
   }
 
-  Future<PterodactylTransferMode> _chooseRemoteTransferMode() async {
-    final int selected = await Ui.choose('Transfer mode', <String>[
-      'Update · push file changes, preserve Remote-only files',
-      'Mirror · exact Local copy, delete Remote-only files',
-      'Back to destination',
-    ]);
-    return switch (selected) {
-      0 => PterodactylTransferMode.update,
-      1 => PterodactylTransferMode.mirror,
-      _ => throw const PromptBackNavigation(),
-    };
-  }
+  Future<PterodactylTransferMode> _chooseRemoteTransferMode() async =>
+      const <PterodactylTransferMode>[
+        PterodactylTransferMode.update,
+        PterodactylTransferMode.mirror,
+      ][await Ui.choose('Transfer mode', <String>[
+        'Update · push file changes, preserve Remote-only files',
+        'Mirror · exact Local copy, delete Remote-only files',
+      ])];
 
   Future<void> _pushLocalToExisting({
     required String localName,
@@ -2020,7 +1820,7 @@ class InteractiveWizard {
     if (selection == null) return;
     final String remoteName = await Ui.input(
       'New Remote server name',
-      defaultValue: localName,
+      initialValue: localName,
       validator: (String value) => value.trim().isNotEmpty,
       validationMessage: 'Server name cannot be empty.',
     );
@@ -2298,73 +2098,101 @@ class InteractiveWizard {
       hasPanelEggs: usableEggs.isNotEmpty,
       hasTemplates: catalog.templates.isNotEmpty,
     );
-    if (sources.length == 1) {
+    if (sources.isEmpty) {
       Ui.report('No creation-ready Panel egg or template');
       return null;
     }
-
-    RemoteCreateSource source = sources.first;
-    if (sources.length > 2) {
-      final int selected =
-          await Ui.choose('Create Remote target from', <String>[
-            'Panel egg · works without an existing server',
-            'Clone an existing server configuration',
-            'Back to destination',
-          ]);
-      source = sources[selected];
-    }
-    switch (source) {
-      case RemoteCreateSource.panelEgg:
-        final _RemoteEggChoice? choice = await _chooseRemoteEgg(
+    return _withRemoteCreateSource(
+      'Create Remote target from',
+      sources,
+      (RemoteCreateSource source) => switch (source) {
+        RemoteCreateSource.panelEgg => _chooseRemotePushEgg(
           catalog,
           usableEggs,
-        );
-        if (choice == null) return null;
-        final _RemoteEggPlanSelection? selection =
-            await _buildRemoteEggCreatePlan(
-              catalog: catalog,
-              choice: choice,
-              serverCount: 1,
-              promptForStart: false,
-            );
-        return selection == null ? null : _RemotePushEggSelection(selection);
-      case RemoteCreateSource.cloneExisting:
-        final int selected =
-            await Ui.choose('Clone remote configuration from', <String>[
-              for (final PterodactylApplicationServer template
-                  in catalog.templates)
-                '${_safeRemoteText(template.name)} (${template.identifier})',
-            ]);
-        final PterodactylApplicationServer template =
-            catalog.templates[selected];
-        final PterodactylUser? owner = await _chooseRemoteCreationOwner(
-          catalog,
-        );
-        if (owner == null) return null;
-        final List<PterodactylNode> matchingNodes = catalog.nodes
-            .where((PterodactylNode node) => node.id == template.nodeId)
-            .toList(growable: false);
-        if (matchingNodes.isEmpty ||
-            !remoteCreateEligibleNodes(
-              catalog,
-              1,
-            ).any((PterodactylNode node) => node.id == template.nodeId)) {
-          Ui.warn(
-            'The template node is unavailable, under maintenance, or has no '
-            'free allocation.',
-          );
-          await Ui.pause();
-          return null;
-        }
-        return _RemotePushTemplateSelection(
-          template: template,
-          owner: owner,
-          node: matchingNodes.single,
-        );
-      case RemoteCreateSource.done:
-        throw const PromptBackNavigation();
-    }
+        ),
+        RemoteCreateSource.cloneExisting => _chooseRemotePushTemplate(catalog),
+      },
+    );
   }
+
+  /// Asks where the configuration comes from only when there is a choice.
+  Future<T> _withRemoteCreateSource<T>(
+    String title,
+    List<RemoteCreateSource> sources,
+    Future<T> Function(RemoteCreateSource source) act,
+  ) => sources.length == 1
+      ? act(sources.single)
+      : Ui.branch<int, T>(
+          () => Ui.choose(title, <String>[
+            for (final RemoteCreateSource source in sources)
+              switch (source) {
+                RemoteCreateSource.panelEgg =>
+                  'Panel egg · works without an existing server',
+                RemoteCreateSource.cloneExisting =>
+                  'Clone an existing server configuration',
+              },
+          ]),
+          (int selected) => act(sources[selected]),
+        );
+
+  Future<_RemotePushCreateSelection?> _chooseRemotePushEgg(
+    PterodactylCreationCatalog catalog,
+    List<PterodactylEgg> usableEggs,
+  ) async {
+    final _RemoteEggChoice? choice = await _chooseRemoteEgg(
+      catalog,
+      usableEggs,
+    );
+    if (choice == null) return null;
+    final _RemoteEggPlanSelection? selection = await _buildRemoteEggCreatePlan(
+      catalog: catalog,
+      choice: choice,
+      serverCount: 1,
+      promptForStart: false,
+    );
+    return selection == null ? null : _RemotePushEggSelection(selection);
+  }
+
+  Future<_RemotePushCreateSelection?> _chooseRemotePushTemplate(
+    PterodactylCreationCatalog catalog,
+  ) async {
+    final PterodactylApplicationServer template = await _chooseRemoteTemplate(
+      catalog,
+    );
+    final PterodactylUser? owner = await _chooseRemoteCreationOwner(catalog);
+    if (owner == null) return null;
+    final List<PterodactylNode> matchingNodes = catalog.nodes
+        .where((PterodactylNode node) => node.id == template.nodeId)
+        .toList(growable: false);
+    if (matchingNodes.isEmpty ||
+        !remoteCreateEligibleNodes(
+          catalog,
+          1,
+        ).any((PterodactylNode node) => node.id == template.nodeId)) {
+      Ui.warn(
+        'The template node is unavailable, under maintenance, or has no '
+        'free allocation.',
+      );
+      await Ui.pause();
+      return null;
+    }
+    return _RemotePushTemplateSelection(
+      template: template,
+      owner: owner,
+      node: matchingNodes.single,
+    );
+  }
+
+  Future<PterodactylApplicationServer> _chooseRemoteTemplate(
+    PterodactylCreationCatalog catalog,
+  ) async =>
+      catalog.templates[await Ui.choose(
+        'Clone remote configuration from',
+        <String>[
+          for (final PterodactylApplicationServer template in catalog.templates)
+            '${_safeRemoteText(template.name)} (${template.identifier})',
+        ],
+      )];
 
   PterodactylCreatePushPlan _remotePushCreationPlan({
     required String name,
@@ -2660,65 +2488,65 @@ class InteractiveWizard {
       );
     }
 
-    Ui.appHeader('REMOTE SETTINGS', <String>[
-      _safeRemoteText(server.name),
-      profile.name,
-    ]);
-    Ui.keyValue('identifier', server.identifier);
-    Ui.keyValue('name', _safeRemoteText(server.name));
-    Ui.keyValue(
-      'description',
-      server.description.isEmpty ? 'none' : _safeRemoteText(server.description),
+    await Ui.branch<int, void>(
+      () {
+        Ui.appHeader('REMOTE SETTINGS', <String>[
+          _safeRemoteText(server.name),
+          profile.name,
+        ]);
+        Ui.keyValue('identifier', server.identifier);
+        Ui.keyValue('name', _safeRemoteText(server.name));
+        Ui.keyValue(
+          'description',
+          server.description.isEmpty
+              ? 'none'
+              : _safeRemoteText(server.description),
+        );
+        Ui.keyValue(
+          'permissions',
+          access.isOwner
+              ? 'owner (all)'
+              : (access.permissions.toList()..sort()).join(', '),
+        );
+        Ui.keyValue(
+          'limits',
+          '${server.limits.memoryMiB} MiB RAM · ${server.limits.cpuPercent}% CPU · '
+              '${server.limits.diskMiB} MiB disk',
+        );
+        Ui.keyValue(
+          'features',
+          '${server.featureLimits.databases ?? 0} db · '
+              '${server.featureLimits.allocations ?? 0} allocations · '
+              '${server.featureLimits.backups ?? 0} backups',
+        );
+        Ui.keyValue(
+          'docker image',
+          server.dockerImage.isEmpty ? 'not reported' : server.dockerImage,
+        );
+        Ui.keyValue(
+          'startup',
+          startup?.rawStartupCommand ??
+              (access.allows(PterodactylServerPermission.startupRead)
+                  ? 'not reported'
+                  : 'hidden (startup.read not granted)'),
+        );
+        Ui.blank();
+        return Ui.choose('Modify remote settings', <String>[
+          'Name & description',
+          'Startup variable',
+          'Docker image',
+          'Resource & feature limits',
+          'Startup command',
+        ]);
+      },
+      (int selected) => switch (selected) {
+        0 => _remoteRename(profile, access),
+        1 => _remoteStartupVariable(profile, access, startup),
+        2 => _remoteDockerImage(profile, access, startup),
+        3 => _remoteLimits(profile, access),
+        _ => _remoteStartupCommand(profile, access, startup),
+      },
     );
-    Ui.keyValue(
-      'permissions',
-      access.isOwner
-          ? 'owner (all)'
-          : (access.permissions.toList()..sort()).join(', '),
-    );
-    Ui.keyValue(
-      'limits',
-      '${server.limits.memoryMiB} MiB RAM · ${server.limits.cpuPercent}% CPU · '
-          '${server.limits.diskMiB} MiB disk',
-    );
-    Ui.keyValue(
-      'features',
-      '${server.featureLimits.databases ?? 0} db · '
-          '${server.featureLimits.allocations ?? 0} allocations · '
-          '${server.featureLimits.backups ?? 0} backups',
-    );
-    Ui.keyValue(
-      'docker image',
-      server.dockerImage.isEmpty ? 'not reported' : server.dockerImage,
-    );
-    Ui.keyValue(
-      'startup',
-      startup?.rawStartupCommand ??
-          (access.allows(PterodactylServerPermission.startupRead)
-              ? 'not reported'
-              : 'hidden (startup.read not granted)'),
-    );
-    Ui.blank();
-
-    final int selected = await Ui.choose('Modify remote settings', <String>[
-      'Name & description',
-      'Startup variable',
-      'Docker image',
-      'Resource & feature limits',
-      'Startup command',
-    ]);
-    switch (selected) {
-      case 0:
-        await _remoteRename(profile, access);
-      case 1:
-        await _remoteStartupVariable(profile, access, startup);
-      case 2:
-        await _remoteDockerImage(profile, access, startup);
-      case 3:
-        await _remoteLimits(profile, access);
-      case 4:
-        await _remoteStartupCommand(profile, access, startup);
-    }
   }
 
   Future<void> _remoteRename(
@@ -2734,13 +2562,13 @@ class InteractiveWizard {
     }
     final String name = await Ui.input(
       'Server name',
-      defaultValue: server.name,
+      initialValue: server.name,
       validator: (String value) => value.trim().isNotEmpty,
       validationMessage: 'Name cannot be empty',
     );
     final String description = await Ui.input(
       'Description',
-      defaultValue: server.description,
+      initialValue: server.description,
     );
     final bool updated = await _runRemoteMutationWithApplicationRepair(
       profile: profile,
@@ -2780,12 +2608,22 @@ class InteractiveWizard {
       Ui.report('This server has no editable startup variables');
       return;
     }
-    final int selected = await Ui.choose('Startup variable', <String>[
-      for (final PterodactylStartupVariable variable in variables)
-        '${variable.name} (${variable.environmentVariable}) = '
-            '${variable.serverValue ?? variable.defaultValue ?? ''}',
-    ]);
-    final PterodactylStartupVariable variable = variables[selected];
+    await Ui.branch<int, void>(
+      () => Ui.choose('Startup variable', <String>[
+        for (final PterodactylStartupVariable variable in variables)
+          '${variable.name} (${variable.environmentVariable}) = '
+              '${variable.serverValue ?? variable.defaultValue ?? ''}',
+      ]),
+      (int selected) =>
+          _editRemoteStartupVariable(profile, access, variables[selected]),
+    );
+  }
+
+  Future<void> _editRemoteStartupVariable(
+    PterodactylProfile profile,
+    PterodactylClientServerAccess access,
+    PterodactylStartupVariable variable,
+  ) async {
     Ui.keyValue('variable', variable.environmentVariable);
     if (variable.description?.isNotEmpty == true) {
       Ui.keyValue('description', _safeRemoteText(variable.description!));
@@ -2793,7 +2631,7 @@ class InteractiveWizard {
     if (variable.rules.isNotEmpty) Ui.keyValue('rules', variable.rules);
     final String value = await Ui.input(
       'New value',
-      defaultValue: variable.serverValue ?? variable.defaultValue ?? '',
+      initialValue: variable.serverValue ?? variable.defaultValue ?? '',
     );
     if (!access.allows(PterodactylServerPermission.startupUpdate)) {
       Ui.note(
@@ -2875,18 +2713,29 @@ class InteractiveWizard {
     final PterodactylServerLimits limits = access.server.limits;
     final PterodactylFeatureLimits features = access.server.featureLimits;
     final List<_RemoteLimitField> fields = _RemoteLimitField.values;
-    final int selected = await Ui.choose('Admin limit', <String>[
-      'Memory MiB (${limits.memoryMiB})',
-      'Swap MiB (${limits.swapMiB})',
-      'Disk MiB (${limits.diskMiB})',
-      'IO weight (${limits.ioWeight})',
-      'CPU percent (${limits.cpuPercent})',
-      'CPU threads (${limits.threads ?? 'all'})',
-      'Database limit (${features.databases ?? 0})',
-      'Allocation limit (${features.allocations ?? 0})',
-      'Backup limit (${features.backups ?? 0})',
-    ]);
-    final _RemoteLimitField field = fields[selected];
+    await Ui.branch<int, void>(
+      () => Ui.choose('Admin limit', <String>[
+        'Memory MiB (${limits.memoryMiB})',
+        'Swap MiB (${limits.swapMiB})',
+        'Disk MiB (${limits.diskMiB})',
+        'IO weight (${limits.ioWeight})',
+        'CPU percent (${limits.cpuPercent})',
+        'CPU threads (${limits.threads ?? 'all'})',
+        'Database limit (${features.databases ?? 0})',
+        'Allocation limit (${features.allocations ?? 0})',
+        'Backup limit (${features.backups ?? 0})',
+      ]),
+      (int selected) => _editRemoteLimit(profile, access, fields[selected]),
+    );
+  }
+
+  Future<void> _editRemoteLimit(
+    PterodactylProfile profile,
+    PterodactylClientServerAccess access,
+    _RemoteLimitField field,
+  ) async {
+    final PterodactylServerLimits limits = access.server.limits;
+    final PterodactylFeatureLimits features = access.server.featureLimits;
     final String current = switch (field) {
       _RemoteLimitField.memory => '${limits.memoryMiB}',
       _RemoteLimitField.swap => '${limits.swapMiB}',
@@ -2902,7 +2751,7 @@ class InteractiveWizard {
       field == _RemoteLimitField.threads
           ? 'New value (use "all" to clear)'
           : 'New integer value',
-      defaultValue: current,
+      initialValue: current,
       validator: field == _RemoteLimitField.threads
           ? (String candidate) => candidate.trim().isNotEmpty
           : (String candidate) => int.tryParse(candidate) != null,
@@ -2955,7 +2804,7 @@ class InteractiveWizard {
         : access.server.invocation;
     final String command = await Ui.input(
       'Startup command',
-      defaultValue: current,
+      initialValue: current,
       validator: (String value) => value.trim().isNotEmpty,
       validationMessage: 'Startup command cannot be empty',
     );
@@ -3111,7 +2960,6 @@ class InteractiveWizard {
       Ui.warn('The current API credentials are not allowed to $purpose.');
       final bool repair = await Ui.confirm(
         'Add or replace the Application API key and retry?',
-        destructive: true,
       );
       if (!repair) return false;
       final PterodactylCredential? previous = await pterodactyl
@@ -3176,7 +3024,6 @@ class InteractiveWizard {
         if (status.configured && !status.running) _RemoteFilesAction.start,
         if (status.configured) _RemoteFilesAction.open,
         if (status.runningMounts > 0) _RemoteFilesAction.stop,
-        _RemoteFilesAction.done,
       ];
       final int selected = await Ui.choose('Multiplexor Drive', <String>[
         for (final _RemoteFilesAction action in actions)
@@ -3190,39 +3037,45 @@ class InteractiveWizard {
             _RemoteFilesAction.start => 'Start Multiplexor Drive',
             _RemoteFilesAction.open => 'Open Multiplexor Drive',
             _RemoteFilesAction.stop => 'Stop Multiplexor Drive',
-            _RemoteFilesAction.done => 'Return to dashboard',
           },
       ]);
-      switch (actions[selected]) {
-        case _RemoteFilesAction.configureActive:
-          await _configureRemoteFiles(<PterodactylProfile>[active!]);
-        case _RemoteFilesAction.configureAll:
-          await _configureRemoteFiles(profiles);
-        case _RemoteFilesAction.trustHostKeys:
-          await _trustRemoteFileHostKeys();
-        case _RemoteFilesAction.doctor:
-          await _showRemoteFilesDoctor();
-        case _RemoteFilesAction.start:
-          final PterodactylSmbStatus started = await Ui.spin(
-            'Starting Multiplexor Drive',
-            pterodactylSmb.startDrive,
-          );
-          if (started.running) {
-            Ui.report('Multiplexor Drive is available');
-          } else {
-            Ui.warn('Multiplexor Drive did not become fully ready.');
-            await Ui.pause();
-          }
-        case _RemoteFilesAction.open:
-          await Ui.spin('Opening Multiplexor Drive', pterodactylSmb.openDrive);
-          Ui.report('Opened Multiplexor Drive');
-        case _RemoteFilesAction.stop:
-          await Ui.spin('Stopping Multiplexor Drive', pterodactylSmb.stopDrive);
-          Ui.report('Stopped Multiplexor Drive');
-        case _RemoteFilesAction.done:
-          return;
-      }
+      await Ui.step<void>(
+        () => switch (actions[selected]) {
+          _RemoteFilesAction.configureActive => _configureRemoteFiles(
+            <PterodactylProfile>[active!],
+          ),
+          _RemoteFilesAction.configureAll => _configureRemoteFiles(profiles),
+          _RemoteFilesAction.trustHostKeys => _trustRemoteFileHostKeys(),
+          _RemoteFilesAction.doctor => _showRemoteFilesDoctor(),
+          _RemoteFilesAction.start => _startRemoteDrive(),
+          _RemoteFilesAction.open => _openRemoteDrive(),
+          _RemoteFilesAction.stop => _stopRemoteDrive(),
+        },
+      );
     }
+  }
+
+  Future<void> _startRemoteDrive() async {
+    final PterodactylSmbStatus started = await Ui.spin(
+      'Starting Multiplexor Drive',
+      pterodactylSmb.startDrive,
+    );
+    if (started.running) {
+      Ui.report('Multiplexor Drive is available');
+      return;
+    }
+    Ui.warn('Multiplexor Drive did not become fully ready.');
+    await Ui.pause();
+  }
+
+  Future<void> _openRemoteDrive() async {
+    await Ui.spin('Opening Multiplexor Drive', pterodactylSmb.openDrive);
+    Ui.report('Opened Multiplexor Drive');
+  }
+
+  Future<void> _stopRemoteDrive() async {
+    await Ui.spin('Stopping Multiplexor Drive', pterodactylSmb.stopDrive);
+    Ui.report('Stopped Multiplexor Drive');
   }
 
   Future<void> _configureRemoteFiles(List<PterodactylProfile> profiles) async {
@@ -3289,165 +3142,40 @@ class InteractiveWizard {
     await Ui.pause();
   }
 
-  Future<void> _remotePowerAll(PterodactylPowerSignal signal) async {
-    final PterodactylProfile profile = _requireRemoteProfile();
-    final List<PterodactylFleetSample> fleet = await Ui.spin(
-      'Loading remote fleet',
-      () => pterodactyl.captureFleet(profile.id),
-    );
-    final List<String> eligible = <String>[];
-    for (final PterodactylFleetSample sample in fleet) {
-      final PterodactylClientServer server = sample.server;
-      final PterodactylResourceUsage? resources = sample.resources;
-      final bool blocked =
-          server.isNodeUnderMaintenance ||
-          server.status != null ||
-          resources == null ||
-          resources.isSuspended;
-      final bool wantedState = switch (signal) {
-        PterodactylPowerSignal.start =>
-          resources?.currentState.toLowerCase() == 'offline',
-        PterodactylPowerSignal.stop ||
-        PterodactylPowerSignal.restart ||
-        PterodactylPowerSignal.kill =>
-          resources?.currentState.toLowerCase() != 'offline',
-      };
-      if (blocked || !wantedState) continue;
-      eligible.add(server.identifier);
-    }
-    if (eligible.isEmpty) {
-      Ui.report('No remote servers can ${signal.name} right now');
-      return;
-    }
-    _scheduleRemotePower(profile, eligible, signal);
-  }
-
-  void _scheduleRemotePower(
+  Future<void> _runRemoteBulkAction(
     PterodactylProfile profile,
-    List<String> ids,
-    PterodactylPowerSignal signal, {
-    int skipped = 0,
-  }) {
-    final label = switch (signal) {
-      PterodactylPowerSignal.start => MonitorCommand.start.label,
-      PterodactylPowerSignal.stop => MonitorCommand.stop.label,
-      PterodactylPowerSignal.restart => MonitorCommand.restart.label,
-      PterodactylPowerSignal.kill => MonitorCommand.kill.label,
-    };
-    final operations = _remoteOperations.putIfAbsent(
-      profile.id,
-      MonitorOperations.new,
-    );
-    final started = operations.start({for (final id in ids) id: label}, () async {
-      final result = await pterodactyl.bulkPower(
-        profileId: profile.id,
-        serverIdentifiers: ids,
-        signal: signal,
-      );
-      final summary =
-          '${signal.name} · ${result.succeededCount}/${ids.length} succeeded'
-          '${skipped == 0 ? '' : ' · $skipped skipped'}';
-      if (!result.isSuccess) {
-        final errors = result.items
-            .where((item) => !item.succeeded)
-            .map(
-              (item) =>
-                  '${_safeRemoteText(item.name)}: ${_safeRemoteText(item.error ?? 'unknown failure')}',
-            );
-        throw StateError('$summary · ${errors.join(' · ')}');
-      }
-      return summary;
-    });
-    if (!started) Ui.report('A selected server is already busy');
-  }
-
-  Future<void> _remoteBulkActions(String? selectedIdentifier) async {
-    while (true) {
-      Ui.clearScreen();
-      Ui.appHeader('REMOTE BULK ACTIONS', <String>[
-        _requireRemoteProfile().name,
-        'Esc returns to dashboard',
-      ]);
-      final List<RemoteBulkAction> actions = <RemoteBulkAction>[
-        RemoteBulkAction.start,
-        RemoteBulkAction.restart,
-        RemoteBulkAction.stop,
-        RemoteBulkAction.kill,
-        RemoteBulkAction.reinstall,
-        RemoteBulkAction.delete,
-        RemoteBulkAction.createMany,
-        RemoteBulkAction.done,
-      ];
-      final int selected = await Ui.choose('Bulk action', <String>[
-        'Start stopped servers',
-        'Restart running servers',
-        'Stop running servers',
-        'Kill running servers',
-        'Reinstall servers',
-        'Delete servers',
-        'Create many servers',
-        'Return to dashboard',
-      ]);
-      final RemoteBulkAction action = actions[selected];
-      if (action == RemoteBulkAction.done) return;
-      if (action == RemoteBulkAction.createMany) {
-        await _remoteCreateMany();
-        return;
-      }
-      if (await _runRemoteBulkAction(action, selectedIdentifier)) return;
-    }
-  }
-
-  /// Returns whether the action ran, as opposed to being backed out of.
-  Future<bool> _runRemoteBulkAction(
     RemoteBulkAction action,
-    String? selectedIdentifier, {
-    List<String>? checkedIdentifiers,
-    PterodactylProfile? checkedProfile,
-  }) async {
-    final PterodactylProfile profile =
-        checkedProfile ?? _requireRemoteProfile();
+    List<String> checkedIdentifiers,
+  ) async {
     final List<PterodactylFleetSample> fleet = await Ui.spin(
       'Refreshing remote fleet',
       () => pterodactyl.captureFleet(profile.id),
     );
-    final List<PterodactylFleetSample>? targets = checkedIdentifiers == null
-        ? await _pickRemoteBulkTargets(
-            fleet: fleet,
-            action: action,
-            selectedIdentifier: selectedIdentifier,
-          )
-        : remoteCheckedBulkTargets(
-            fleet: fleet,
-            checkedIdentifiers: checkedIdentifiers,
-            action: action,
-          );
-    if (targets == null) return false;
+    final List<PterodactylFleetSample> targets = remoteCheckedBulkTargets(
+      fleet: fleet,
+      checkedIdentifiers: checkedIdentifiers,
+      action: action,
+    );
     final Set<String> eligibleIds = targets
         .map((PterodactylFleetSample sample) => sample.server.identifier)
         .toSet();
-    final List<PterodactylFleetSample> skippedChecked =
-        checkedIdentifiers == null
-        ? const <PterodactylFleetSample>[]
-        : fleet
-              .where(
-                (PterodactylFleetSample sample) =>
-                    checkedIdentifiers.contains(sample.server.identifier) &&
-                    !eligibleIds.contains(sample.server.identifier),
-              )
-              .toList();
+    final List<PterodactylFleetSample> skippedChecked = fleet
+        .where(
+          (PterodactylFleetSample sample) =>
+              checkedIdentifiers.contains(sample.server.identifier) &&
+              !eligibleIds.contains(sample.server.identifier),
+        )
+        .toList();
     if (targets.isEmpty) {
       Ui.report(
         'Nothing to ${action.name}'
         '${skippedChecked.isEmpty ? '' : ': ${skippedChecked.length} selected servers skipped'}',
       );
-      return true;
+      return;
     }
     final List<PterodactylFleetSample> allEligible = remoteBulkTargets(
       fleet: fleet,
       action: action,
-      scope: RemoteBulkTargetScope.all,
-      selectedIdentifier: selectedIdentifier,
     );
     if (!await _confirmRemoteBulkAction(
       profile: profile,
@@ -3455,28 +3183,12 @@ class InteractiveWizard {
       targets: targets,
       allEligibleCount: allEligible.length,
     )) {
-      return true;
+      return;
     }
 
     final List<String> identifiers = targets
         .map((PterodactylFleetSample sample) => sample.server.identifier)
         .toList(growable: false);
-    final signal = switch (action) {
-      RemoteBulkAction.start => PterodactylPowerSignal.start,
-      RemoteBulkAction.stop => PterodactylPowerSignal.stop,
-      RemoteBulkAction.restart => PterodactylPowerSignal.restart,
-      RemoteBulkAction.kill => PterodactylPowerSignal.kill,
-      _ => null,
-    };
-    if (signal != null) {
-      _scheduleRemotePower(
-        profile,
-        identifiers,
-        signal,
-        skipped: skippedChecked.length,
-      );
-      return true;
-    }
     for (final PterodactylFleetSample sample in targets) {
       Ui.keyValue(
         'pending',
@@ -3522,107 +3234,13 @@ class InteractiveWizard {
         '${result.action.name}: all ${result.succeededCount} targets succeeded'
         '${skippedChecked.isEmpty ? '' : ' · ${skippedChecked.length} skipped'}',
       );
-      return true;
+      return;
     }
     Ui.warn(
       '${result.action.name}: ${result.succeededCount} succeeded, '
       '${result.failedCount} failed',
     );
     await Ui.pause();
-    return true;
-  }
-
-  Future<List<PterodactylFleetSample>?> _pickRemoteBulkTargets({
-    required List<PterodactylFleetSample> fleet,
-    required RemoteBulkAction action,
-    required String? selectedIdentifier,
-  }) async {
-    final List<PterodactylFleetSample> eligible = remoteBulkTargets(
-      fleet: fleet,
-      action: action,
-      scope: RemoteBulkTargetScope.all,
-      selectedIdentifier: selectedIdentifier,
-    );
-    if (eligible.isEmpty) {
-      return const <PterodactylFleetSample>[];
-    }
-    final List<RemoteBulkTargetScope> candidatePresets =
-        <RemoteBulkTargetScope>[
-          RemoteBulkTargetScope.all,
-          if (selectedIdentifier != null) RemoteBulkTargetScope.selected,
-          RemoteBulkTargetScope.running,
-          RemoteBulkTargetScope.stopped,
-        ];
-    final Map<RemoteBulkTargetScope, List<PterodactylFleetSample>> byPreset =
-        <RemoteBulkTargetScope, List<PterodactylFleetSample>>{
-          for (final RemoteBulkTargetScope scope in candidatePresets)
-            scope: remoteBulkTargets(
-              fleet: fleet,
-              action: action,
-              scope: scope,
-              selectedIdentifier: selectedIdentifier,
-            ),
-        };
-    final List<RemoteBulkTargetScope> presets = candidatePresets
-        .where(
-          (RemoteBulkTargetScope scope) =>
-              scope == RemoteBulkTargetScope.all || byPreset[scope]!.isNotEmpty,
-        )
-        .toList(growable: false);
-    final Set<String> selectedIds = <String>{
-      for (final PterodactylFleetSample sample
-          in byPreset[RemoteBulkTargetScope.selected] ??
-              const <PterodactylFleetSample>[])
-        sample.server.identifier,
-    };
-
-    while (true) {
-      final List<String> options = <String>[
-        for (final RemoteBulkTargetScope scope in presets)
-          '${scope == RemoteBulkTargetScope.all ? 'Select' : 'Preset'} '
-              '${scope.name} (${byPreset[scope]!.length})',
-        for (final PterodactylFleetSample sample in eligible)
-          '${selectedIds.contains(sample.server.identifier) ? '[x]' : '[ ]'} '
-              '${_safeRemoteText(sample.server.name)} '
-              '(${sample.server.identifier}) · '
-              '${sample.resources?.currentState ?? 'state unavailable'}',
-        'Continue with ${selectedIds.length} selected',
-        'Back to bulk actions',
-      ];
-      final int choice = await Ui.choose(
-        'Select ${action.name} targets',
-        options,
-      );
-      if (choice < presets.length) {
-        selectedIds
-          ..clear()
-          ..addAll(
-            byPreset[presets[choice]]!.map(
-              (PterodactylFleetSample sample) => sample.server.identifier,
-            ),
-          );
-        continue;
-      }
-      final int serverIndex = choice - presets.length;
-      if (serverIndex < eligible.length) {
-        final String identifier = eligible[serverIndex].server.identifier;
-        if (!selectedIds.remove(identifier)) selectedIds.add(identifier);
-        continue;
-      }
-      if (serverIndex == eligible.length) {
-        if (selectedIds.isEmpty) {
-          Ui.warn('Select at least one server.');
-          continue;
-        }
-        return List<PterodactylFleetSample>.unmodifiable(
-          eligible.where(
-            (PterodactylFleetSample sample) =>
-                selectedIds.contains(sample.server.identifier),
-          ),
-        );
-      }
-      return null;
-    }
   }
 
   /// Power actions run as soon as their targets are chosen. Reinstall and
@@ -3709,52 +3327,23 @@ class InteractiveWizard {
       hasPanelEggs: usableEggs.isNotEmpty,
       hasTemplates: catalog.templates.isNotEmpty,
     );
-    RemoteCreateSource source = sources.first;
-    if (usableEggs.isNotEmpty && catalog.templates.isNotEmpty) {
-      final int sourceIndex = await Ui.choose(
-        many ? 'Create many servers from' : 'Create server from',
-        <String>[
-          'Panel egg · works without an existing server',
-          'Clone an existing server configuration',
-          'Back',
-        ],
-      );
-      source = sources[sourceIndex];
-      if (source == RemoteCreateSource.done) return;
-    }
-    await _runRemoteCreateSource(
-      source: source,
-      profile: profile,
-      catalog: catalog,
-      usableEggs: usableEggs,
-      many: many,
-    );
-  }
-
-  Future<void> _runRemoteCreateSource({
-    required RemoteCreateSource source,
-    required PterodactylProfile profile,
-    required PterodactylCreationCatalog catalog,
-    required List<PterodactylEgg> usableEggs,
-    required bool many,
-  }) async {
-    switch (source) {
-      case RemoteCreateSource.panelEgg:
-        return _createRemoteServersFromEgg(
+    await _withRemoteCreateSource<void>(
+      many ? 'Create many servers from' : 'Create server from',
+      sources,
+      (RemoteCreateSource source) => switch (source) {
+        RemoteCreateSource.panelEgg => _createRemoteServersFromEgg(
           profile: profile,
           catalog: catalog,
           usableEggs: usableEggs,
           many: many,
-        );
-      case RemoteCreateSource.cloneExisting:
-        return _createRemoteServersFromTemplate(
+        ),
+        RemoteCreateSource.cloneExisting => _createRemoteServersFromTemplate(
           profile: profile,
           catalog: catalog,
           many: many,
-        );
-      case RemoteCreateSource.done:
-        return;
-    }
+        ),
+      },
+    );
   }
 
   Future<PterodactylCreationCatalog?> _loadRemoteCreationCatalog(
@@ -3791,7 +3380,6 @@ class InteractiveWizard {
   Future<bool> _repairRemoteCreationCatalog(PterodactylProfile profile) async {
     final bool repair = await Ui.confirm(
       'Replace the Application API key and retry?',
-      destructive: true,
     );
     if (!repair) {
       await Ui.pause();
@@ -3823,13 +3411,9 @@ class InteractiveWizard {
     required PterodactylCreationCatalog catalog,
     required bool many,
   }) async {
-    final int templateIndex =
-        await Ui.choose('Clone remote configuration from', <String>[
-          for (final PterodactylApplicationServer template in catalog.templates)
-            '${_safeRemoteText(template.name)} (${template.identifier})',
-        ]);
-    final PterodactylApplicationServer template =
-        catalog.templates[templateIndex];
+    final PterodactylApplicationServer template = await _chooseRemoteTemplate(
+      catalog,
+    );
     final List<String> names = await _promptRemoteCreateNames(
       many: many,
       defaultPattern: many ? '${template.name} {n}' : '${template.name} Copy',
@@ -3966,7 +3550,7 @@ class InteractiveWizard {
     if (many) {
       final String countText = await Ui.input(
         'How many servers (1-50)',
-        defaultValue: '2',
+        initialValue: '2',
         validator: (String value) {
           final int? parsed = int.tryParse(value.trim());
           return parsed != null && parsed >= 1 && parsed <= 50;
@@ -3977,7 +3561,7 @@ class InteractiveWizard {
     }
     final String pattern = await Ui.input(
       many ? 'Server name pattern (use {n} for the number)' : 'Server name',
-      defaultValue: defaultPattern,
+      initialValue: defaultPattern,
       validator: (String value) => value.trim().isNotEmpty,
       validationMessage: 'Server name cannot be empty',
     );
@@ -4000,20 +3584,24 @@ class InteractiveWizard {
       await Ui.pause();
       return null;
     }
-    final int nestIndex = await Ui.choose('Panel nest', <String>[
-      for (final PterodactylNest nest in nests)
-        '${_safeRemoteText(nest.name)} · '
-            '${usableEggs.where((PterodactylEgg egg) => egg.nestId == nest.id).length} eggs',
-    ]);
-    final PterodactylNest nest = nests[nestIndex];
-    final List<PterodactylEgg> eggs = usableEggs
-        .where((PterodactylEgg egg) => egg.nestId == nest.id)
-        .toList(growable: false);
-    final int eggIndex = await Ui.choose('Panel egg', <String>[
-      for (final PterodactylEgg egg in eggs)
-        '${_safeRemoteText(egg.name)} · ${egg.dockerImages.length} image(s)',
-    ]);
-    return _RemoteEggChoice(nest: nest, egg: eggs[eggIndex]);
+    return Ui.branch<int, _RemoteEggChoice?>(
+      () => Ui.choose('Panel nest', <String>[
+        for (final PterodactylNest nest in nests)
+          '${_safeRemoteText(nest.name)} · '
+              '${usableEggs.where((PterodactylEgg egg) => egg.nestId == nest.id).length} eggs',
+      ]),
+      (int nestIndex) async {
+        final PterodactylNest nest = nests[nestIndex];
+        final List<PterodactylEgg> eggs = usableEggs
+            .where((PterodactylEgg egg) => egg.nestId == nest.id)
+            .toList(growable: false);
+        final int eggIndex = await Ui.choose('Panel egg', <String>[
+          for (final PterodactylEgg egg in eggs)
+            '${_safeRemoteText(egg.name)} · ${egg.dockerImages.length} image(s)',
+        ]);
+        return _RemoteEggChoice(nest: nest, egg: eggs[eggIndex]);
+      },
+    );
   }
 
   Future<PterodactylUser?> _chooseRemoteCreationOwner(
@@ -4163,7 +3751,7 @@ class InteractiveWizard {
   ) async {
     final String value = await Ui.input(
       prompt,
-      defaultValue: '$defaultValue',
+      initialValue: '$defaultValue',
       validator: (String input) {
         final int? parsed = int.tryParse(input.trim());
         return parsed != null && parsed >= 0;
@@ -4192,7 +3780,6 @@ class InteractiveWizard {
       _showRemoteCreationPermissionHelp();
       final bool repair = await Ui.confirm(
         'Replace the Application API key and retry?',
-        destructive: true,
       );
       if (!repair) return null;
       final PterodactylVerification repaired =
@@ -4242,7 +3829,6 @@ class InteractiveWizard {
       _showRemoteCreationPermissionHelp();
       final bool repair = await Ui.confirm(
         'Replace the Application API key for the next attempt?',
-        destructive: true,
       );
       if (repair) {
         await _replaceCredentialAndVerify(
@@ -4304,7 +3890,6 @@ class InteractiveWizard {
         if (active != null) _RemoteAccountAction.replaceClientKey,
         if (active != null) _RemoteAccountAction.replaceApplicationKey,
         if (active != null) _RemoteAccountAction.remove,
-        _RemoteAccountAction.done,
       ];
       final int selected = await Ui.choose('Connection manager', <String>[
         for (final _RemoteAccountAction action in actions)
@@ -4317,82 +3902,91 @@ class InteractiveWizard {
             _RemoteAccountAction.replaceApplicationKey =>
               'Replace Application API key',
             _RemoteAccountAction.remove => 'Remove connection',
-            _RemoteAccountAction.done => 'Return to dashboard',
           },
       ]);
-      switch (actions[selected]) {
-        case _RemoteAccountAction.verify:
-          final PterodactylVerification verification =
-              await _verifyRemoteWithRepair(active!);
-          // Repair may have replaced the key, so the dashboard reloads.
-          _remoteConnectionChanged = true;
-          _showRemoteVerification(verification);
-          await Ui.pause();
-        case _RemoteAccountAction.switchAccount:
-          final PterodactylProfile selectedProfile = await _pickRemoteProfile(
-            profiles,
-            'Use remote connection',
-          );
-          pterodactyl.selectProfile(selectedProfile.id);
-          _remoteProfileId = selectedProfile.id;
-          _remoteConnectionChanged = true;
-          Ui.report('Using ${selectedProfile.name}');
-          return true;
-        case _RemoteAccountAction.add:
-          if (await _addPterodactylConnection()) return true;
-        case _RemoteAccountAction.rename:
-          final String name = await Ui.input(
-            'Connection display name',
-            defaultValue: active!.name,
-            validator: (String value) => value.trim().isNotEmpty,
-            validationMessage: 'Name cannot be empty',
-          );
-          pterodactyl.saveProfile(
-            PterodactylProfile(
-              id: active.id,
-              name: name,
-              panelUri: active.panelUri,
-              trustedCertificatePath: active.trustedCertificatePath,
-            ),
-          );
-          _remoteConnectionChanged = true;
-          Ui.report('Renamed connection to $name');
-          return true;
-        case _RemoteAccountAction.replaceClientKey:
-        case _RemoteAccountAction.replaceApplicationKey:
-          final bool client =
-              actions[selected] == _RemoteAccountAction.replaceClientKey;
-          final PterodactylVerification verification =
-              await _replaceCredentialAndVerify(
-                active!,
-                client
-                    ? PterodactylCredentialRole.client
-                    : PterodactylCredentialRole.application,
-                progressLabel: client
-                    ? 'Verifying replacement Client key'
-                    : 'Verifying replacement Application key',
-              );
-          _remoteConnectionChanged = true;
-          Ui.report(
-            '${client ? 'Client' : 'Application'} key replaced · '
-            '${remoteConnectedReport(verification)}',
-          );
-          return true;
-        case _RemoteAccountAction.remove:
-          final bool confirmed = await Ui.confirm(
-            'Remove ${active!.name} and its stored API credentials?',
-            destructive: true,
-          );
-          if (confirmed) {
-            await pterodactyl.removeProfile(active.id);
-            _remoteProfileId = pterodactyl.activeProfile()?.id;
-            _remoteConnectionChanged = true;
-            Ui.report('Removed ${active.name}');
-            return true;
-          }
-        case _RemoteAccountAction.done:
+      final bool? changed = await Ui.step<bool>(
+        () => _runRemoteAccountAction(actions[selected], profiles, active),
+      );
+      if (changed == true) return true;
+    }
+  }
+
+  /// Whether the dashboard should reload with a changed connection.
+  Future<bool> _runRemoteAccountAction(
+    _RemoteAccountAction action,
+    List<PterodactylProfile> profiles,
+    PterodactylProfile? active,
+  ) async {
+    switch (action) {
+      case _RemoteAccountAction.verify:
+        final PterodactylVerification verification =
+            await _verifyRemoteWithRepair(active!);
+        // Repair may have replaced the key, so the dashboard reloads.
+        _remoteConnectionChanged = true;
+        _showRemoteVerification(verification);
+        await Ui.pause();
+        return false;
+      case _RemoteAccountAction.switchAccount:
+        final PterodactylProfile selectedProfile = await _pickRemoteProfile(
+          profiles,
+          'Use remote connection',
+        );
+        pterodactyl.selectProfile(selectedProfile.id);
+        _remoteProfileId = selectedProfile.id;
+        _remoteConnectionChanged = true;
+        Ui.report('Using ${selectedProfile.name}');
+        return true;
+      case _RemoteAccountAction.add:
+        return _addPterodactylConnection();
+      case _RemoteAccountAction.rename:
+        final String name = await Ui.input(
+          'Connection display name',
+          initialValue: active!.name,
+          validator: (String value) => value.trim().isNotEmpty,
+          validationMessage: 'Name cannot be empty',
+        );
+        pterodactyl.saveProfile(
+          PterodactylProfile(
+            id: active.id,
+            name: name,
+            panelUri: active.panelUri,
+            trustedCertificatePath: active.trustedCertificatePath,
+          ),
+        );
+        _remoteConnectionChanged = true;
+        Ui.report('Renamed connection to $name');
+        return true;
+      case _RemoteAccountAction.replaceClientKey:
+      case _RemoteAccountAction.replaceApplicationKey:
+        final bool client = action == _RemoteAccountAction.replaceClientKey;
+        final PterodactylVerification verification =
+            await _replaceCredentialAndVerify(
+              active!,
+              client
+                  ? PterodactylCredentialRole.client
+                  : PterodactylCredentialRole.application,
+              progressLabel: client
+                  ? 'Verifying replacement Client key'
+                  : 'Verifying replacement Application key',
+            );
+        _remoteConnectionChanged = true;
+        Ui.report(
+          '${client ? 'Client' : 'Application'} key replaced · '
+          '${remoteConnectedReport(verification)}',
+        );
+        return true;
+      case _RemoteAccountAction.remove:
+        if (!await Ui.confirm(
+          'Remove ${active!.name} and its stored API credentials?',
+          destructive: true,
+        )) {
           return false;
-      }
+        }
+        await pterodactyl.removeProfile(active.id);
+        _remoteProfileId = pterodactyl.activeProfile()?.id;
+        _remoteConnectionChanged = true;
+        Ui.report('Removed ${active.name}');
+        return true;
     }
   }
 
@@ -4495,7 +4089,6 @@ class InteractiveWizard {
       Ui.warn('The stored Client API key was rejected by the panel.');
       final bool replace = await Ui.confirm(
         'Replace the stored Client API key now?',
-        destructive: true,
       );
       if (!replace) rethrow;
       return _replaceCredentialAndVerify(
@@ -4526,7 +4119,6 @@ class InteractiveWizard {
       Ui.warn('The stored Application key cannot read creation inventory.');
       final bool replace = await Ui.confirm(
         'Replace the Application API key now?',
-        destructive: true,
       );
       if (!replace) return verification;
       verification = await _replaceCredentialAndVerify(
@@ -4576,11 +4168,7 @@ class InteractiveWizard {
 
   /// Captured commands never write to the terminal or change the active
   /// consumer, even when the user opens another workspace during a stop.
-  Future<String> _localCommand(
-    String id,
-    MonitorCommand command, {
-    required bool shortcut,
-  }) async {
+  Future<String> _localCommand(String id, MonitorCommand command) async {
     final (profile, name) = localMonitorTarget(id) ?? (_activeConsumer(), id);
     final source = _commandsForConsumer(profile);
     try {
@@ -4665,76 +4253,35 @@ class InteractiveWizard {
     }
   }
 
-  Future<void> _startAllAndAttach() async {
-    final ConsumerProfile profile = _activeConsumer();
-    final PassthroughService scoped = _commandsForConsumer(profile);
-    try {
-      final List<_InstanceRow> rows = await Ui.shielded(
-        () => _loadInstanceRows(source: scoped),
-      );
-      final List<String> targets = rows
-          .where((_InstanceRow row) => row.state == RuntimeState.stopped)
-          .map((_InstanceRow row) => row.name)
-          .toList(growable: false);
-      if (targets.isEmpty) {
-        Ui.report('No stopped servers');
-        return;
-      }
-      Ui.doing('Starting ${targets.length} servers in parallel');
-      final int code = await Ui.shielded(
-        () => scoped.run(<String>['instance', 'bulk', 'start', ...targets]),
-      );
-      await _settle(
-        code,
-        'Started ${targets.length} server${targets.length == 1 ? '' : 's'}',
-      );
-
-      // The bulk engine settles every target before console attachment.
-      // Read actual state because a successful launch can exit immediately.
-      final Set<String> requested = targets.toSet();
-      final List<String> running =
-          (await Ui.shielded(() => _loadInstanceRows(source: scoped)))
-              .where(
-                (_InstanceRow row) =>
-                    requested.contains(row.name) &&
-                    row.state != RuntimeState.stopped,
-              )
-              .map((_InstanceRow row) => row.name)
-              .toList(growable: false);
-      if (running.isEmpty) return;
-      await Ui.shielded(
-        () => scoped.run(<String>[
-          'runtime',
-          if (running.length == 1) ...<String>['console', running.single] else
-            'consoles',
-        ]),
-      );
-    } finally {
-      scoped.disposeRcon();
-    }
-  }
-
   PassthroughService _commandsForConsumer(ConsumerProfile profile) =>
       PassthroughService(passthrough.context, consumerService)
         ..setConsumerOverride(profile);
 
-  Future<List<CapturedResult>> _pullBuildsInParallel(
+  /// Downloads the newest build of each of [types] and returns the failures
+  /// by platform name.
+  Future<Map<String, CapturedResult>> _pullBuildsInParallel(
     List<String> types,
     Map<String, PassthroughService> services, {
     String? version,
-  }) => Ui.shielded(
-    () => boundedMap<String, CapturedResult>(types, (String type) async {
-      Ui.doing('Pulling latest ${_serverTypeLabel(type)} build');
-      final CapturedResult result = await services[type]!.capture(<String>[
-        'build',
-        type,
-        if (version != null) ...<String>['--mc', version],
-      ]);
-      stdout.write(result.stdout);
-      stderr.write(result.stderr);
-      return result;
-    }),
-  );
+  }) async {
+    if (types.isEmpty) return const <String, CapturedResult>{};
+    final List<CapturedResult> results = await Ui.spin(
+      'Pulling ${types.map(serverTypeLabel).join(', ')}',
+      () => boundedMap<String, CapturedResult>(
+        types,
+        (String type) => services[type]!.capture(<String>[
+          'build',
+          type,
+          if (version != null) ...<String>['--mc', version],
+        ]),
+      ),
+    );
+    return <String, CapturedResult>{
+      for (int index = 0; index < types.length; index++)
+        if (!results[index].success)
+          serverTypeLabel(types[index]): results[index],
+    };
+  }
 
   // ─── Create flow ─────────────────────────────────────────────────────
 
@@ -4745,7 +4292,7 @@ class InteractiveWizard {
       for (final entry in localServerPlatforms.entries)
         (
           type: entry.key,
-          label: _serverTypeLabel(entry.key),
+          label: serverTypeLabel(entry.key),
           content: entry.key == 'mohist'
               ? 'Mods + plugins'
               : entry.value == ConsumerProfile.plugin
@@ -4761,8 +4308,8 @@ class InteractiveWizard {
       return passthrough.installedServerSoftware(target.$1, target.$2);
     },
     loadVersions: (type) => _loadCatalog(type, localServerPlatforms[type]!),
-    validName: _isValidInstanceName,
-    validVersion: _looksLikeMinecraftVersion,
+    validName: isValidInstanceName,
+    validVersion: looksLikeMinecraftVersion,
     create: (draft) {
       final type = draft.catalog.type;
       _lastPlatform = type;
@@ -4822,7 +4369,7 @@ class InteractiveWizard {
           )
         : const <String>[];
 
-    Ui.doing('Creating ${_serverTypeLabel(type)} $version server "$name"');
+    Ui.doing('Creating ${serverTypeLabel(type)} $version server "$name"');
     final int code = await _shellRun(<String>[
       'server',
       'create',
@@ -4849,9 +4396,11 @@ class InteractiveWizard {
       await _syncDropinsAllTargets();
     }
 
-    if (!await _configureInstanceAddons(name, duringSetup: true)) {
-      return;
-    }
+    final bool? addonsReady = await Ui.step<bool>(
+      () => _configureInstanceAddons(name, duringSetup: true),
+    );
+    if (addonsReady == null) Ui.report('Created $name');
+    if (addonsReady != true) return;
 
     final List<String> all = await _instanceNames();
     if (all.length == 1 && all.first == name) {
@@ -4913,8 +4462,8 @@ class InteractiveWizard {
     }
 
     final String command = _isPluginConsumer() ? 'plugins' : 'mods';
-    await _settle(
-      await _shellRun(<String>[
+    await passthrough.quiet(
+      <String>[
         command,
         'copy',
         name,
@@ -4922,44 +4471,46 @@ class InteractiveWizard {
           '--artifact',
           artifact,
         ],
-      ]),
-      'Copied ${artifacts.length} drop-in(s) into $name',
+      ],
+      doing: 'Copying drop-ins into $name',
+      done:
+          'Copied ${artifacts.length} drop-in'
+          '${artifacts.length == 1 ? '' : 's'} into $name',
     );
   }
 
   Future<void> _createMany() async {
-    Ui.note(
-      'Pick the server types to spin up, comma-separated. Available: ${_serverTypes.join(', ')}.',
+    const Set<String> usual = <String>{'paper', 'purpur', 'canvas', 'spigot'};
+    final Set<int> picked = await Ui.checklist(
+      'Server types',
+      _serverTypes.map(serverTypeLabel).toList(growable: false),
+      initiallySelected: <int>{
+        for (int index = 0; index < _serverTypes.length; index++)
+          if (usual.contains(_serverTypes[index])) index,
+      },
     );
-    final String raw = await Ui.input(
-      'Types',
-      defaultValue: 'paper,purpur,canvas,spigot',
-      validator: (String input) => input.trim().isNotEmpty,
-      validationMessage: 'Enter at least one type.',
-    );
-    final List<String> types = raw
-        .split(',')
-        .map((String t) => t.trim().toLowerCase())
-        .where((String t) => _serverTypes.contains(t))
-        .toSet()
-        .toList(growable: false);
+    final List<String> types = <String>[
+      for (int index = 0; index < _serverTypes.length; index++)
+        if (picked.contains(index)) _serverTypes[index],
+    ];
     if (types.isEmpty) {
-      Ui.error('No valid types selected.');
-      await Ui.pause();
+      Ui.report('No server types selected');
       return;
     }
 
     final String prefix = await Ui.input(
-      'Name prefix (blank for type-only names like "paper", "purpur")',
-      defaultValue: '',
+      'Name prefix (optional)',
+      validator: (String value) =>
+          value.isEmpty || isValidInstanceName('${value}x'),
+      validationMessage: 'Use letters, numbers, ., _, or - with no spaces.',
     );
     final String mc = await Ui.input(
-      'Shared Minecraft version (blank to resolve latest per type)',
-      defaultValue: '',
+      'Minecraft version (blank for the latest)',
+      validator: (String value) =>
+          value.isEmpty || looksLikeMinecraftVersion(value),
+      validationMessage: 'Use a version like 1.21.11 or 26.1.2.',
     );
-    final bool subscribe = await Ui.confirm(
-      'Subscribe new servers to plugin/mod dropins and shared ops?',
-    );
+    final bool subscribe = await Ui.confirm('Use the shared drop-ins and ops?');
     final bool isolated = !subscribe;
 
     // Each type has a dedicated consumer context so parallel builds never
@@ -4990,9 +4541,6 @@ class InteractiveWizard {
           );
         });
       });
-      Ui.note(
-        'Cached builds: ${types.map((String t) => '$t ${formatBuildAgeShort(ages[t])}').join(' · ')}',
-      );
       final List<String> staleTypes = types
           .where(
             (String type) =>
@@ -5003,11 +4551,12 @@ class InteractiveWizard {
                 ),
           )
           .toList(growable: false);
-      await _pullBuildsInParallel(
-        staleTypes,
-        typeServices,
-        version: versionFilter,
-      );
+      final Map<String, CapturedResult> notRefreshed =
+          await _pullBuildsInParallel(
+            staleTypes,
+            typeServices,
+            version: versionFilter,
+          );
 
       Ui.doing('Creating ${types.length} server(s) in parallel');
       final int code = await _shellRun(<String>[
@@ -5022,7 +4571,8 @@ class InteractiveWizard {
       final int syncCode = isolated ? 0 : await _syncDropinsAllTargets();
       await _settle(
         code == 0 ? syncCode : code,
-        'Created ${types.length} server(s)',
+        'Created ${types.length} server${types.length == 1 ? '' : 's'}'
+        '${notRefreshed.isEmpty ? '' : ' from cached ${notRefreshed.keys.join(', ')} builds'}',
       );
     } finally {
       for (final PassthroughService service in typeServices.values) {
@@ -5038,39 +4588,30 @@ class InteractiveWizard {
   Future<void> _refreshAllBuilds() async {
     final ConsumerProfile profile = _activeConsumer();
     final List<String> types = _serverTypesForActiveConsumer();
-    if (types.any(BuildCachePolicy.expensiveRebuild.contains)) {
-      Ui.note(
-        'spigot compiles with BuildTools when upstream moved — that step takes minutes.',
-      );
-    }
     final Map<String, PassthroughService> services =
         <String, PassthroughService>{
           for (final String type in types) type: _commandsForConsumer(profile),
         };
-    late final List<CapturedResult> results;
+    final Map<String, CapturedResult> failed;
     try {
-      results = await _pullBuildsInParallel(types, services);
+      failed = await _pullBuildsInParallel(types, services);
     } finally {
       for (final PassthroughService service in services.values) {
         service.disposeRcon();
       }
     }
-    final int pulled = results
-        .where((CapturedResult result) => result.success)
-        .length;
-    final List<String> failed = <String>[];
-    for (int index = 0; index < types.length; index++) {
-      if (!results[index].success) failed.add(_serverTypeLabel(types[index]));
-    }
-    if (failed.isNotEmpty) {
-      Ui.warn(
-        'Pulled $pulled build(s); failed: ${failed.join(', ')} '
-        '(see the errors above).',
-      );
-      await Ui.pause();
+    final int pulled = types.length - failed.length;
+    if (failed.isEmpty) {
+      Ui.report('Pulled $pulled platform build${pulled == 1 ? '' : 's'}');
       return;
     }
-    Ui.report('Pulled $pulled fresh platform build(s)');
+    if (pulled > 0) {
+      Ui.success('Pulled $pulled platform build${pulled == 1 ? '' : 's'}');
+    }
+    for (final MapEntry<String, CapturedResult> failure in failed.entries) {
+      Ui.error('${failure.key}: ${failureText(failure.value)}');
+    }
+    await Ui.pause();
   }
 
   Future<void> _wipeEverything() async {
@@ -5092,68 +4633,6 @@ class InteractiveWizard {
         '--force',
       ]),
       'Wiped every instance',
-    );
-  }
-
-  Future<void> _lockInstance(String name) async {
-    Ui.info(
-      'Lock $name so it cannot be deleted or factory reset without a PIN.',
-    );
-    String pin;
-    String confirm;
-    try {
-      pin = await Ui.secret('Set a PIN (4-12 digits)');
-      confirm = await Ui.secret('Confirm PIN');
-    } on PromptBackNavigation {
-      return;
-    }
-    if (pin != confirm) {
-      Ui.error('PINs do not match.');
-      await Ui.pause();
-      return;
-    }
-    // The service validates length/digits and reports any problem.
-    await _settle(
-      await _shellRun(<String>['instance', 'lock', name, '--pin', pin]),
-      'Locked $name',
-    );
-  }
-
-  Future<void> _unlockInstance(String name) async {
-    String pin;
-    try {
-      pin = await Ui.secret('Enter PIN to unlock $name');
-    } on PromptBackNavigation {
-      return;
-    }
-    await _settle(
-      await _shellRun(<String>['instance', 'unlock', name, '--pin', pin]),
-      'Unlocked $name',
-    );
-  }
-
-  Future<void> _toggleIsolated(
-    String name, {
-    required bool currentlyIsolated,
-  }) async {
-    final String target = currentlyIsolated ? 'false' : 'true';
-    final String prompt = currentlyIsolated
-        ? 'Re-subscribe $name to dropins, iris, and shared ops?'
-        : 'Isolate $name? It will stop receiving dropins, iris packs, and shared ops.';
-    final bool confirmed = await Ui.confirm(prompt);
-    if (!confirmed) {
-      return;
-    }
-    final int code = await _shellRun(<String>[
-      'instance',
-      'isolated',
-      name,
-      target,
-    ]);
-    final int syncCode = target == 'false' ? await _syncDropinsAllTargets() : 0;
-    await _settle(
-      code == 0 ? syncCode : code,
-      currentlyIsolated ? 'Re-subscribed $name to dropins' : 'Isolated $name',
     );
   }
 
@@ -5181,13 +4660,7 @@ class InteractiveWizard {
     type ??= 'custom';
     final String currentType = type;
 
-    Future<bool> confirmUpdate(String version) => Ui.confirm(
-      'Back up $name, test $version on a staging copy, then apply it? '
-      'A failed startup restores the backup.',
-    );
-
     if (!localServerPlatforms.containsKey(currentType)) {
-      if (!await confirmUpdate('the update')) return;
       final String jar = await Ui.input(
         'Replacement server jar',
         validator: (String path) =>
@@ -5196,9 +4669,10 @@ class InteractiveWizard {
       );
       final String minecraft = await Ui.input(
         'Minecraft version',
-        validator: _looksLikeMinecraftVersion,
+        validator: looksLikeMinecraftVersion,
         validationMessage: 'Use a version like 1.21.11 or 26.1.2.',
       );
+      if (!await Ui.confirm('Update $name to ${p.basename(jar)}?')) return;
       await _settle(
         await _shellRun(<String>[
           'instance',
@@ -5216,8 +4690,8 @@ class InteractiveWizard {
     }
 
     final choice = await _pickSupportedVersion(currentType);
-    if (!await confirmUpdate(
-      '${_serverTypeLabel(currentType)} ${choice.version}',
+    if (!await Ui.confirm(
+      'Update $name to ${serverTypeLabel(currentType)} ${choice.version}?',
     )) {
       return;
     }
@@ -5230,7 +4704,7 @@ class InteractiveWizard {
     );
 
     Ui.doing(
-      'Updating $name -> ${_serverTypeLabel(currentType)} ${choice.version}',
+      'Updating $name -> ${serverTypeLabel(currentType)} ${choice.version}',
     );
     final int code = await _shellRun(<String>[
       'instance',
@@ -5246,319 +4720,169 @@ class InteractiveWizard {
     await _settle(code, 'Updated $name; its backup is under Backups');
   }
 
-  Future<void> _setInstancePort(String name) async {
-    final String? currentRaw = await passthrough.captureStdoutLine(<String>[
-      'instance',
-      'port',
-      name,
-    ]);
-    final int? current = int.tryParse((currentRaw ?? '').trim());
-    final Map<int, List<String>> configured = passthrough
-        .configuredInstancePorts();
-    final String identity = '${_activeConsumer().shortName}/$name';
-
-    final List<int> pool = <int>{
-      for (int port = 25565; port <= 25575; port++) port,
-      ?current,
-    }.toList(growable: false)..sort();
-
-    final List<MenuEntry<int>> entries = <MenuEntry<int>>[
-      const MenuEntry<int>('Choose an available port', value: -1),
-      const MenuEntry<int>('Enter a custom port', value: -2),
-      for (final int port in pool)
-        MenuEntry<int>(
-          '$port',
-          value: port,
-          detail: <String>[
-            if (port == current) 'current',
-            ...?configured[port]
-                ?.where((String owner) => owner != identity)
-                .map((String owner) => 'used by $owner'),
-          ].join(' · '),
-        ),
-    ];
-    final int initialIndex = current == null
-        ? 0
-        : pool.indexOf(current).clamp(0, pool.length - 1) + 2;
-
-    int port = await menuSelect<int>(
-      'Port for $name',
-      entries,
-      initialIndex: initialIndex,
-    );
-    if (port == -1) {
-      port = await passthrough.availableInstancePort(name);
-    } else if (port == -2) {
-      final String value = await Ui.input(
-        'Server port',
-        defaultValue: current?.toString(),
-        validator: (String value) {
-          final int? number = int.tryParse(value);
-          return number != null && number >= 1 && number <= 65535;
-        },
-        validationMessage: 'Use a port from 1 to 65535.',
-      );
-      port = int.parse(value);
-    }
-    final List<String> owners =
-        configured[port]?.where((String owner) => owner != identity).toList() ??
-        const <String>[];
-    if (owners.isNotEmpty &&
-        !await Ui.confirm(
-          'Port $port is also configured for ${owners.join(', ')}. Use it anyway?',
-        )) {
-      return;
-    }
-    await _settle(
-      await _shellRun(<String>['instance', 'port', name, '$port']),
-      'Port for $name set to $port',
-    );
-  }
-
   // ─── Build & tuning ──────────────────────────────────────────────────
 
-  Future<void> _projectsDashboard({String? initialTarget}) => ProjectDashboard(
-    space: _monitorLayout.space,
-    initialTarget: initialTarget,
-    service: ProjectBuildService(rootDirectory: passthrough.context.rootDir),
-  ).run();
+  Future<AppTab?> _projectsDashboard({String? initialTarget}) =>
+      ProjectDashboard(
+        tabs: true,
+        space: _monitorLayout.space,
+        initialTarget: initialTarget,
+        service: ProjectBuildService(
+          rootDirectory: passthrough.context.rootDir,
+        ),
+      ).run();
 
   Future<void> _buildAndTuningMenu() async {
-    const List<String> heapOptions = <String>[
-      '2G',
-      '4G',
-      '6G',
-      '8G',
-      '10G',
-      '12G',
-      '16G',
-    ];
-    const Map<String, String> presetLabels = <String, String>{
-      'Aikar (recommended)': 'aikar',
-      'Vanilla (minimal flags)': 'vanilla',
-      'Conservative (lower pause pressure)': 'conservative',
-    };
-
-    _BuildAct last = _BuildAct.projects;
+    _BuildAct last = _BuildAct.build;
     while (true) {
       final bool plugins = _isPluginConsumer();
-      final String dropinCommand = plugins ? 'plugins' : 'mods';
       final String dropinLabel = plugins ? 'plugins' : 'mods';
-      late final _RuntimeSettings settings;
+      final RuntimeSettingsPrompts defaults = RuntimeSettingsPrompts(
+        passthrough,
+      );
+      late final RuntimeSettings settings;
       late final List<BuildCacheEntry> cache;
+      late final CapturedResult storage;
       final PassthroughService scoped = _commandsForConsumer(_activeConsumer());
       try {
         await Ui.spin(
           'Loading build & tuning state',
           () => Future.wait<void>(<Future<void>>[
             () async {
-              settings = await _runtimeSettings(source: scoped);
+              settings = await RuntimeSettingsPrompts(scoped).load();
             }(),
             () async {
               cache = await _cachedBuilds('all', source: scoped);
+            }(),
+            () async {
+              storage = await scoped.capture(<String>['storage']);
             }(),
           ]),
         );
       } finally {
         scoped.disposeRcon();
       }
-      final String heap = settings.heap ?? '4G';
-      final String profile = settings.profile ?? 'aikar';
-      final String wrap = settings.consoleWrap ?? 'off';
-      final String logFormat = settings.consoleLogFormat ?? 'minimal';
       final bool keepDownloads = StorageSettings(
         passthrough.context.metadataDir,
       ).keepDownloads;
 
+      final String? oldLogs = RegExp(
+        r'^Logs of deleted servers: (.+)$',
+        multiLine: true,
+      ).firstMatch(storage.stdout)?[1];
+
       final List<MenuEntry<_BuildAct>> entries = <MenuEntry<_BuildAct>>[
         const MenuEntry<_BuildAct>.separator('build'),
-        const MenuEntry<_BuildAct>(
-          'Projects dashboard',
-          value: _BuildAct.projects,
-          shortcut: 'j',
-          detail: 'build plugin and mod targets',
-        ),
         const MenuEntry<_BuildAct>(
           'Build server jar',
           value: _BuildAct.build,
           shortcut: 'b',
-          detail: 'pick platform and version',
-        ),
-        const MenuEntry<_BuildAct>(
-          'Pull latest builds',
-          value: _BuildAct.pullAll,
-          shortcut: 'p',
-          detail: 'refresh every platform jar, spigot included',
         ),
         const MenuEntry<_BuildAct>('Show build cache', value: _BuildAct.cache),
         MenuEntry<_BuildAct>(
           'Keep downloads cached',
           value: _BuildAct.keepDownloads,
-          detail: keepDownloads
-              ? 'on: keep build caches and Push backups'
-              : 'off: delete downloads after use',
+          detail: keepDownloads ? 'on' : 'off',
         ),
-        const MenuEntry<_BuildAct>.separator('dropins'),
+        if (oldLogs != null)
+          MenuEntry<_BuildAct>(
+            'Clear logs of deleted servers',
+            value: _BuildAct.clearLogs,
+            detail: oldLogs,
+          ),
+        MenuEntry<_BuildAct>.separator(dropinLabel),
+        const MenuEntry<_BuildAct>(
+          'Content',
+          value: _BuildAct.content,
+          shortcut: 'c',
+          detail: 'Modrinth',
+        ),
         MenuEntry<_BuildAct>(
           'Sync $dropinLabel to instances',
           value: _BuildAct.sync,
+          shortcut: 's',
         ),
         MenuEntry<_BuildAct>(
           'Show $dropinLabel source',
           value: _BuildAct.source,
         ),
         const MenuEntry<_BuildAct>.separator('jvm'),
-        MenuEntry<_BuildAct>('Heap size', value: _BuildAct.heap, detail: heap),
+        MenuEntry<_BuildAct>(
+          'Heap size',
+          value: _BuildAct.heap,
+          detail: settings.heap,
+        ),
         MenuEntry<_BuildAct>(
           'Flag profile',
           value: _BuildAct.flags,
-          detail: profile,
+          detail: settings.preset,
         ),
         MenuEntry<_BuildAct>(
           'Console line wrap',
           value: _BuildAct.wrap,
-          detail: wrap,
+          detail: settings.wrap ? 'on' : 'off',
         ),
         MenuEntry<_BuildAct>(
           'Console log format',
           value: _BuildAct.logFormat,
-          detail: logFormat,
+          detail: settings.logFormat,
         ),
         const MenuEntry<_BuildAct>(
           'Reset JVM defaults',
           value: _BuildAct.resetJvm,
           detail: '4G + aikar',
         ),
-        const MenuEntry<_BuildAct>.separator(),
-        const MenuEntry<_BuildAct>('Back', value: _BuildAct.back),
       ];
 
-      _BuildAct action;
-      try {
-        action = await menuSelect<_BuildAct>(
-          'Build & tuning',
-          entries,
-          initialIndex: entries.indexWhere(
-            (MenuEntry<_BuildAct> entry) => entry.value == last,
+      last = await menuSelect<_BuildAct>(
+        'Build & tuning',
+        entries,
+        initialIndex: entries.indexWhere(
+          (MenuEntry<_BuildAct> entry) => entry.value == last,
+        ),
+        footer: _buildFreshnessFooter(cache),
+      );
+      await Ui.step<void>(
+        () => switch (last) {
+          _BuildAct.build => _buildServerArtifact(),
+          _BuildAct.cache => passthrough.show(<String>[
+            'build',
+            'list',
+          ], doing: 'Reading the build cache'),
+          _BuildAct.keepDownloads => passthrough.quiet(
+            <String>['storage', 'keep-downloads', keepDownloads ? 'off' : 'on'],
+            doing: 'Saving the storage setting',
+            done: 'Keep downloads cached: ${keepDownloads ? 'off' : 'on'}',
           ),
-          footer: _buildFreshnessFooter(cache),
-        );
-      } on PromptBackNavigation {
-        return;
-      }
-      last = action;
-
-      switch (action) {
-        case _BuildAct.projects:
-          await _projectsDashboard();
-          break;
-        case _BuildAct.build:
-          await _buildServerArtifact();
-          break;
-        case _BuildAct.pullAll:
-          await _refreshAllBuilds();
-          break;
-        case _BuildAct.cache:
-          await _shellRun(<String>['build', 'list']);
-          await Ui.pause();
-          break;
-        case _BuildAct.keepDownloads:
-          if (await _shellRun(<String>[
-                'storage',
-                'keep-downloads',
-                keepDownloads ? 'off' : 'on',
-              ]) !=
-              0) {
-            await Ui.pause();
-          }
-          break;
-        case _BuildAct.sync:
-          if (await _shellRun(<String>[dropinCommand, 'sync', '--all']) != 0) {
-            await Ui.pause();
-          }
-          break;
-        case _BuildAct.source:
-          await _shellRun(<String>[dropinCommand, 'show-source']);
-          await Ui.pause();
-          break;
-        case _BuildAct.heap:
-          int index = heapOptions.indexWhere(
-            (String candidate) => candidate.toUpperCase() == heap.toUpperCase(),
-          );
-          if (index < 0) {
-            index = 1;
-          }
-          final String selected = await Ui.pick(
-            'Heap size (Xms/Xmx)',
-            heapOptions,
-            initialIndex: index,
-          );
-          await _shellRun(<String>[
-            'runtime',
-            'settings',
-            'set-heap',
-            selected,
-          ]);
-          break;
-        case _BuildAct.flags:
-          final List<String> labels = presetLabels.keys.toList(growable: false);
-          int index = labels.indexWhere(
-            (String label) => presetLabels[label] == profile.toLowerCase(),
-          );
-          if (index < 0) {
-            index = 0;
-          }
-          final String selected = await Ui.pick(
-            'JVM flag profile',
-            labels,
-            initialIndex: index,
-          );
-          await _shellRun(<String>[
-            'runtime',
-            'settings',
-            'set-preset',
-            presetLabels[selected]!,
-          ]);
-          break;
-        case _BuildAct.wrap:
-          final String selected = await Ui.pick(
-            'Console line wrap',
-            const <String>['off', 'on'],
-            initialIndex: wrap.startsWith('on') ? 1 : 0,
-          );
-          await _shellRun(<String>[
-            'runtime',
-            'settings',
-            'set-wrap',
-            selected,
-          ]);
-          break;
-        case _BuildAct.logFormat:
-          final String selected = await Ui.pick(
-            'Console log format',
-            const <String>['minimal', 'default'],
-            initialIndex: logFormat.startsWith('default') ? 1 : 0,
-          );
-          await _shellRun(<String>[
-            'runtime',
-            'settings',
-            'set-log-format',
-            selected,
-          ]);
-          break;
-        case _BuildAct.resetJvm:
-          await _shellRun(<String>['runtime', 'settings', 'reset']);
-          break;
-        case _BuildAct.back:
-          return;
-      }
+          _BuildAct.clearLogs => passthrough.quiet(
+            <String>['storage', 'clear-logs'],
+            doing: 'Clearing old logs',
+            done: 'Cleared $oldLogs of old logs',
+          ),
+          _BuildAct.content => LocalWorkspaceFlows(passthrough).content(),
+          _BuildAct.sync => passthrough.quiet(
+            <String>[dropinLabel, 'sync', '--all'],
+            doing: 'Syncing $dropinLabel',
+            done: 'Synced $dropinLabel to every shared server',
+          ),
+          _BuildAct.source => passthrough.show(<String>[
+            dropinLabel,
+            'show-source',
+          ], doing: 'Reading the $dropinLabel source'),
+          _BuildAct.heap => defaults.heap(settings),
+          _BuildAct.flags => defaults.preset(settings),
+          _BuildAct.wrap => defaults.wrap(settings),
+          _BuildAct.logFormat => defaults.logFormat(settings),
+          _BuildAct.resetJvm => defaults.reset(),
+        },
+      );
     }
   }
 
   Future<void> _buildServerArtifact() async {
     final String type = await _pickServerPlatform();
     final _BuildVersionChoice versionChoice = await _pickSupportedVersion(type);
-    final String label = _serverTypeLabel(type);
+    final String label = serverTypeLabel(type);
     Ui.doing('Building $label for Minecraft ${versionChoice.version}');
     await _settle(
       await _shellRun(<String>['build', type, '--mc', versionChoice.version]),
@@ -5580,7 +4904,7 @@ class InteractiveWizard {
     final List<MenuEntry<String>> entries = <MenuEntry<String>>[
       for (final String type in types)
         MenuEntry<String>(
-          _serverTypeLabel(type),
+          serverTypeLabel(type),
           value: type,
           detail: _freshnessDetail(_newestAgeForType(cache, type)),
         ),
@@ -5608,7 +4932,7 @@ class InteractiveWizard {
   }
 
   Future<_BuildVersionChoice> _pickSupportedVersion(String type) async {
-    final String label = _serverTypeLabel(type);
+    final String label = serverTypeLabel(type);
     while (true) {
       final catalog = await Ui.spin(
         'Checking $label versions',
@@ -5671,8 +4995,8 @@ class InteractiveWizard {
           ? selected
           : (await Ui.input(
               '$label Minecraft version',
-              defaultValue: catalog.latest,
-              validator: _looksLikeMinecraftVersion,
+              initialValue: catalog.latest ?? '',
+              validator: looksLikeMinecraftVersion,
               validationMessage: 'Use a version like 1.21.11 or 26.1.2.',
             )).trim();
       return _BuildVersionChoice(
@@ -5693,7 +5017,7 @@ class InteractiveWizard {
     required bool newBuild,
     bool offline = false,
   }) {
-    final String label = _serverTypeLabel(type);
+    final String label = serverTypeLabel(type);
     if (offline && cachedAge != null) {
       Ui.note(
         'Using cached $label $version. Upstream metadata is unavailable.',
@@ -5802,16 +5126,16 @@ class InteractiveWizard {
     return _shellRun(<String>[command, 'sync', '--all']);
   }
 
-  Future<void> _withConsumer(
+  Future<T> _withConsumer<T>(
     ConsumerProfile profile,
-    Future<void> Function() action,
+    Future<T> Function() action,
   ) async {
     final ConsumerProfile? previous = _consumerOverride;
     final ConsumerProfile previousCommands = passthrough.effectiveConsumer;
     _consumerOverride = profile;
     passthrough.setConsumerOverride(profile);
     try {
-      await action();
+      return await action();
     } finally {
       _consumerOverride = previous;
       passthrough.setConsumerOverride(previousCommands);
@@ -5885,85 +5209,20 @@ class InteractiveWizard {
         .toList(growable: false);
   }
 
-  Future<_RuntimeSettings> _runtimeSettings({
-    PassthroughService? source,
-  }) async {
-    final CapturedResult result = await (source ?? passthrough).capture(
-      <String>['runtime', 'settings', 'show'],
-    );
-    if (!result.success) {
-      return const _RuntimeSettings();
-    }
-    final String text = '${result.stdout}\n${result.stderr}';
-    String? extract(String key) {
-      return RegExp(
-        '^$key:\\s*(.+)\$',
-        multiLine: true,
-      ).firstMatch(text)?.group(1)?.trim();
-    }
-
-    return _RuntimeSettings(
-      heap: extract('heap size'),
-      profile: extract('flags profile'),
-      consoleWrap: extract('console wrap'),
-      consoleLogFormat: extract('console log'),
-    );
-  }
-
-  bool _looksLikeMinecraftVersion(String input) {
-    return RegExp(r'^\d+\.\d+(\.\d+)?$').hasMatch(input.trim());
-  }
-
-  bool _isValidInstanceName(String input) {
-    final String value = input.trim();
-    if (!RegExp(r'^[A-Za-z0-9._-]+$').hasMatch(value)) {
-      return false;
-    }
-    if (value.endsWith('.') || value.endsWith(' ')) {
-      return false;
-    }
-    if (!Platform.isWindows) {
-      return true;
-    }
-    final String stem = value.split('.').first.toUpperCase();
-    return stem != 'CON' &&
-        stem != 'PRN' &&
-        stem != 'AUX' &&
-        stem != 'NUL' &&
-        !RegExp(r'^COM[1-9]$').hasMatch(stem) &&
-        !RegExp(r'^LPT[1-9]$').hasMatch(stem);
-  }
-
   List<String> _serverTypesForActiveConsumer() {
     final consumer = _activeConsumer();
     return _serverTypes
         .where((type) => localServerPlatforms[type] == consumer)
         .toList();
   }
-
-  String _serverTypeLabel(String type) {
-    return switch (type) {
-      'paper' => 'Paper',
-      'purpur' => 'Purpur',
-      'folia' => 'Folia',
-      'canvas' => 'Canvas',
-      'leaf' => 'Leaf',
-      'spigot' => 'Spigot',
-      'forge' => 'Forge',
-      'mohist' => 'Mohist',
-      'fabric' => 'Fabric',
-      'neoforge' => 'NeoForge',
-      _ => type,
-    };
-  }
 }
 
 enum _BuildAct {
-  projects,
   build,
-  pullAll,
   cache,
   keepDownloads,
+  clearLogs,
+  content,
   sync,
   source,
   heap,
@@ -5971,7 +5230,6 @@ enum _BuildAct {
   wrap,
   logFormat,
   resetJvm,
-  back,
 }
 
 class _InstanceRow {
@@ -5988,20 +5246,6 @@ class _InstanceRow {
   final String port;
   final bool locked;
   final bool isolated;
-}
-
-class _RuntimeSettings {
-  const _RuntimeSettings({
-    this.heap,
-    this.profile,
-    this.consoleWrap,
-    this.consoleLogFormat,
-  });
-
-  final String? heap;
-  final String? profile;
-  final String? consoleWrap;
-  final String? consoleLogFormat;
 }
 
 class _BuildVersionChoice {

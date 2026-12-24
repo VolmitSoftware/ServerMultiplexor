@@ -378,4 +378,51 @@ void main() {
       expect(feed(parser, x10(128)).single.kind, TermEventKind.unknown);
     });
   });
+
+  group('TermEventParser chords, drags and pastes', () {
+    test('names the letter of a control chord', () {
+      final TermEvent event = feed(TermEventParser(), '\x06').single;
+      expect(event.kind, TermEventKind.control);
+      expect(event.char, 'f');
+    });
+
+    test('reports Shift with navigation keys and Tab', () {
+      final TermEventParser parser = TermEventParser();
+      final TermEvent up = feed(parser, '\x1B[1;2A').single;
+      expect(up.kind, TermEventKind.arrowUp);
+      expect(up.shift, isTrue);
+      expect(up.alt, isFalse);
+      expect(feed(parser, '\x1B[A').single.shift, isFalse);
+      final TermEvent back = feed(parser, '\x1B[Z').single;
+      expect(back.kind, TermEventKind.tab);
+      expect(back.shift, isTrue);
+    });
+
+    test('a drag carries the held button', () {
+      final TermEvent event = feed(TermEventParser(), '\x1B[<32;5;6M').single;
+      expect(event.kind, TermEventKind.mouseMove);
+      expect((event.button, event.col, event.row), (0, 5, 6));
+    });
+
+    test('a paste arrives whole, however it is chunked', () {
+      final TermEventParser parser = TermEventParser();
+      expect(feed(parser, '\x1B[200~say h\u0001i\r\nstop'), isEmpty);
+      expect(parser.timeout(), isNull);
+      final TermEvent event = feed(parser, '\nq\x1B[201~').single;
+      expect(event.kind, TermEventKind.paste);
+      expect(event.char, 'say h\u0001i\nstop\nq');
+      expect(feed(parser, 'q').single.kind, TermEventKind.char);
+    });
+
+    test('a paste that never ends is given up', () {
+      final TermEventParser parser = TermEventParser();
+      feed(parser, '\x1B[200~abc');
+      TermEvent? event;
+      for (int tick = 0; tick < 20 && event == null; tick++) {
+        event = parser.timeout();
+      }
+      expect(event?.char, 'abc');
+      expect(feed(parser, 'q').single.kind, TermEventKind.char);
+    });
+  });
 }

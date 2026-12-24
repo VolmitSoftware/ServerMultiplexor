@@ -45,6 +45,7 @@ void main() {
         MonitorHitKind.checkbox,
         MonitorHitKind.button,
         MonitorHitKind.chart,
+        MonitorHitKind.console,
         MonitorHitKind.rangeChip,
         MonitorHitKind.modalScrim,
       ]);
@@ -167,15 +168,15 @@ void main() {
     test('activates only a press released over the same hitbox', () {
       expect(
         monitorReleaseTarget(
-          pressedId: viewSwitchHitId,
-          releasedId: viewSwitchHitId,
+          pressedId: serverListHitId,
+          releasedId: serverListHitId,
           primaryButton: true,
         ),
-        viewSwitchHitId,
+        serverListHitId,
       );
       expect(
         monitorReleaseTarget(
-          pressedId: viewSwitchHitId,
+          pressedId: serverListHitId,
           releasedId: wsMoreHitId,
           primaryButton: true,
         ),
@@ -183,7 +184,7 @@ void main() {
       );
       expect(
         monitorReleaseTarget(
-          pressedId: viewSwitchHitId,
+          pressedId: serverListHitId,
           releasedId: null,
           primaryButton: true,
         ),
@@ -192,15 +193,15 @@ void main() {
       expect(
         monitorReleaseTarget(
           pressedId: null,
-          releasedId: viewSwitchHitId,
+          releasedId: serverListHitId,
           primaryButton: true,
         ),
         isNull,
       );
       expect(
         monitorReleaseTarget(
-          pressedId: viewSwitchHitId,
-          releasedId: viewSwitchHitId,
+          pressedId: serverListHitId,
+          releasedId: serverListHitId,
           primaryButton: false,
         ),
         isNull,

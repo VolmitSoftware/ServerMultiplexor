@@ -10,6 +10,8 @@ import 'package:multiplexor/utils/terminal/ansi.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:test/test.dart';
 
+import 'support/console_controls.dart';
+
 final DateTime _now = DateTime.utc(2026, 10, 30, 19, 2);
 
 List<MetricSample> _running(String instance) => <MetricSample>[
@@ -207,7 +209,7 @@ void main() {
           buildDetailFrame(
             instance: 'plugin/leaf',
             history: _running('plugin/leaf'),
-            logLines: const <String>['ready'],
+            controls: consoleControls(const <String>['ready']),
             frame: 0,
             columns: columns,
             lines: lines,
@@ -229,7 +231,7 @@ void main() {
         }
         final List<String> rows = dashboard.rows.map(Ansi.strip).toList();
         expect(rows.last, contains('quit'), reason: '$size footer');
-        expect(rows[lines - 2], contains('[ '), reason: '$size action bar');
+        expect(rows[lines - 2], contains('['), reason: '$size action bar');
       }
     }
   });

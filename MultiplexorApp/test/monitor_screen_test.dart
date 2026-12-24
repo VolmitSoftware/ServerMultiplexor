@@ -1,7 +1,7 @@
+import 'package:multiplexor/services/instance_bulk.dart';
 import 'package:multiplexor/services/monitor/metric_sample.dart';
 import 'package:multiplexor/services/monitor/metrics_sampler.dart';
 import 'package:multiplexor/services/monitor/monitor_frame_util.dart';
-import 'package:multiplexor/services/monitor/monitor_keymap.dart';
 import 'package:multiplexor/services/monitor/monitor_modal.dart';
 import 'package:multiplexor/services/monitor/monitor_screen.dart';
 import 'package:multiplexor/services/monitor/monitor_operations.dart';
@@ -22,11 +22,12 @@ MonitorScreen screen({
   ),
   suspend: (Future<void> Function() flow) => flow(),
   operations: MonitorOperations(),
-  runCommand: (_, _, {required shortcut}) async => '',
-  quickAction: (String _, MonitorAction _) async {},
+  runCommand: (String _, MonitorCommand _) async => '',
   instanceAction: (String _, InstanceModalAction _) async {},
-  workspaceAction: (WorkspaceModalAction _, String? _) async {},
-  readLogTail: (String _, int _) async => const <String>[],
+  workspaceAction: (WorkspaceModalAction _, String? _) async => null,
+  bulkAction:
+      (List<String> _, InstanceBulkAction _, MonitorSnapshot _) async {},
+  sendCommand: (String _, String _) async {},
   sweepInterval: sweepInterval,
   sweepIntervalProvider: sweepIntervalProvider,
 );
@@ -157,16 +158,5 @@ void main() {
       serverCount = 80;
       expect(monitor.sweepInterval, const Duration(seconds: 100));
     });
-  });
-
-  test('build shortcut opens the provider-specific workspace action', () {
-    expect(
-      monitorBuildShortcutAction(MonitorView.local),
-      WorkspaceModalAction.buildTuning,
-    );
-    expect(
-      monitorBuildShortcutAction(MonitorView.remote),
-      WorkspaceModalAction.bulkActions,
-    );
   });
 }

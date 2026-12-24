@@ -4,25 +4,33 @@ import 'dart:math' as math;
 
 import '../../utils/terminal/command_palette.dart';
 import '../../utils/terminal/frame_patch.dart';
-import '../../utils/terminal/nebula.dart';
+import '../../utils/terminal/popup_menu.dart';
+import '../../utils/terminal/space.dart';
 import '../../utils/prompt/prompt_layer.dart';
 import '../../utils/terminal/term_events.dart';
 import '../../utils/terminal/term_io.dart';
 import '../../utils/terminal/button.dart';
 import '../../utils/terminal/theme.dart';
 import '../../utils/user_prompt.dart' show PromptBackNavigation;
+import '../app_header.dart';
+import '../space_menu.dart';
 import '../monitor/log_tail.dart';
 import 'project_build_service.dart';
 import 'project_build_limits.dart';
+import 'project_dashboard_menu.dart';
 import 'project_dashboard_model.dart';
 import 'project_dashboard_prompts.dart';
+import 'project_dashboard_selection.dart';
 import 'project_dashboard_sources.dart';
 import 'project_dashboard_summary.dart';
 import 'project_dashboard_tree.dart';
 import 'project_dashboard_view.dart';
+import 'project_log.dart';
 import 'project_remote.dart';
 import 'project_source.dart';
 import 'project_terminal.dart';
+
+part 'project_dashboard_input.dart';
 
 typedef ProjectDashboardPrompt =
     Future<List<String>?> Function(
@@ -35,8 +43,10 @@ class ProjectDashboard {
     required ProjectBuildService service,
     String? initialTarget,
     SpaceBackground? space,
+    bool tabs = false,
   }) : this.withCallbacks(
          space: space,
+         tabs: tabs,
          initialTarget: initialTarget,
          loadCatalog: service.catalog,
          loadStatus: service.status,
@@ -53,6 +63,7 @@ class ProjectDashboard {
 
   ProjectDashboard.withCallbacks({
     this.initialTarget,
+    this.tabs = false,
     SpaceBackground? space,
     required List<Map<String, Object?>> Function() loadCatalog,
     required Map<String, Object?> Function() loadStatus,
@@ -69,6 +80,7 @@ class ProjectDashboard {
     ProjectTerminal? terminal,
     MonitorTheme? theme,
     Future<List<String>> Function(String, int)? logReader,
+    Future<List<String>> Function(String)? fullLogReader,
     Duration refreshInterval = const Duration(seconds: 1),
     Duration yieldInterval = const Duration(milliseconds: 10),
   }) : _space = space ?? SpaceBackground(),
@@ -92,12 +104,16 @@ class ProjectDashboard {
              terminal: terminal,
            ).request,
        _terminal = terminal ?? const DartProjectTerminal(),
-       _theme = theme ?? MonitorTheme.cached,
+       _baseTheme = theme ?? MonitorTheme.cached,
        _logReader = logReader ?? readLogTail,
+       _fullLogReader = fullLogReader ?? readProjectLog,
        _refreshInterval = refreshInterval,
        _yieldInterval = yieldInterval;
 
   final String? initialTarget;
+
+  /// Whether the other views can be reached from here.
+  final bool tabs;
   final SpaceBackground _space;
   Map<String, Object?> _allocation = {};
   final List<Map<String, Object?>> Function() _loadCatalog;
@@ -113,8 +129,10 @@ class ProjectDashboard {
   final ProjectDashboardCommand _command;
   final ProjectDashboardPrompt _prompt;
   final ProjectTerminal _terminal;
-  final MonitorTheme _theme;
+  final MonitorTheme _baseTheme;
+  MonitorTheme get _theme => _space.themed(_baseTheme);
   final Future<List<String>> Function(String, int) _logReader;
+  final Future<List<String>> Function(String) _fullLogReader;
   final Duration _refreshInterval;
   final Duration _yieldInterval;
   List<Map<String, Object?>> _catalog = <Map<String, Object?>>[];
@@ -141,6 +159,11 @@ class ProjectDashboard {
   String? _pressedCheckbox;
   String? _pressedDisclosure;
   String? _pressedButton;
+  // What the pointer is over, until a key is pressed.
+  String? _hovered;
+  PopupMenu? _menu;
+  String? _menuTarget;
+  AppTab? _next;
   List<String> _logLines = <String>[];
   ProjectOutputSummary? _summary;
   Map<String, Object?>? _run;
@@ -154,6 +177,8 @@ class ProjectDashboard {
   String _noticeText = '';
   DateTime? _noticeUntil;
   String? _lastFailure;
+  // The notice is [_lastFailure].
+  bool _failureShown = false;
   bool _showIdleOutput = false;
   CommandPalette? _palette;
   String? _paletteTarget;
@@ -171,6 +196,8 @@ class ProjectDashboard {
   // read again until its state changes.
   String? _logsShown;
   bool _showOutput = true;
+  // The focused target's whole log covers the project list.
+  bool _fullLog = false;
   int _selected = 0;
   int _logOffset = 0;
   int _patchCharacters = 0;
@@ -182,6 +209,7 @@ class ProjectDashboard {
     if (value == _noticeText) return;
     _noticeUntil = DateTime.now().add(const Duration(seconds: 5));
     _noticeText = value;
+    _failureShown = false;
     _dirty = true;
   }
 
@@ -197,7 +225,9 @@ class ProjectDashboard {
     _dirty = true;
   }
 
-  Future<void> run() async {
+  /// Shows the dashboard until it is left, and returns the view to show next,
+  /// if one was picked.
+  Future<AppTab?> run() async {
     if (!_terminal.hasTerminal) {
       throw StateError(
         'Projects dashboard requires a terminal. Use projects list or projects status --json.',
@@ -208,19 +238,24 @@ class ProjectDashboard {
     try {
       _terminal.activate();
       _motion.start();
+      final ProjectFramePace pace = ProjectFramePace();
       while (_active) {
         _refresh();
         _readLogs();
-        _render();
-        TermEvent? event = _terminal.readEventTimeout(
+        if (pace.due) {
+          _render();
+          pace.drawn();
+        }
+        final TermEvent? event = _terminal.readEventTimeout(
           const Duration(milliseconds: 40),
         );
+        pace.read(event);
         if (event != null) {
-          _dirty = true;
+          if (event.kind != TermEventKind.mouseMove) _dirty = true;
           await _handleEvent(event);
         }
         _persistState();
-        await Future<void>.delayed(_yieldInterval);
+        await Future<void>.delayed(pace.due ? _yieldInterval : Duration.zero);
       }
     } on TermInputUnavailable {
       _active = false;
@@ -231,12 +266,13 @@ class ProjectDashboard {
       _terminal.restore();
       // Builds run detached, but scans and deliveries run in this process,
       // so the shell prompt returns only once they end.
-      if (_dispatching) {
+      if (_dispatching && _next == null) {
         _terminal.write(
           'Finishing the $_dispatched; this exits when it is done.\r\n',
         );
       }
     }
+    return _next;
   }
 
   void _restoreState() {
@@ -498,6 +534,7 @@ class ProjectDashboard {
         : math.min(_selected, math.max(0, _nodes.length - 1));
     String? nextKey = _nodes.isEmpty ? null : _nodes[_selected].key;
     if (nextKey != _selectedKey) {
+      _fullLog = false;
       _logs = <String>[];
       _summary = null;
       _logsShown = null;
@@ -508,7 +545,7 @@ class ProjectDashboard {
   }
 
   void _readLogs() {
-    if (!_showOutput || _readingLogs || _nodes.isEmpty) return;
+    if (!(_showOutput || _fullLog) || _readingLogs || _nodes.isEmpty) return;
     DateTime now = DateTime.now();
     if (_lastLogRead != null &&
         now.difference(_lastLogRead!) < _refreshInterval) {
@@ -602,9 +639,13 @@ class ProjectDashboard {
       '${row.key}|${row.runId}|${row.status}|${row.logPath}';
 
   Future<void> _loadLogs(ProjectDashboardRow row) async {
+    final bool full = _fullLog;
     try {
-      List<String> logs = await _logReader(row.logPath, 500);
+      List<String> logs = full
+          ? await _fullLogReader(row.logPath)
+          : await _logReader(row.logPath, 500);
       if (_active &&
+          full == _fullLog &&
           row.key == _selectedKey &&
           _selected < _nodes.length &&
           _nodes[_selected].target?.logPath == row.logPath) {
@@ -620,372 +661,49 @@ class ProjectDashboard {
     }
   }
 
-  void _select(int index) {
-    if (_nodes.isEmpty) return;
-    int selected = index.clamp(0, _nodes.length - 1);
-    if (selected == _selected) return;
-    _selected = selected;
-    _selectedKey = _nodes[_selected].key;
+  void _showFullLog(bool full) {
+    _fullLog = full;
+    _logOffset = 0;
     _logs = <String>[];
     _logsShown = null;
-    _summary = null;
-    _logOffset = 0;
     _lastLogRead = null;
   }
 
-  void _toggleChecked(ProjectDashboardNode node) {
-    List<String> keys = node.buildKeys;
-    if (keys.isEmpty) {
-      _notice =
-          'This row is build history and is available for log inspection.';
-      return;
-    }
-    if (keys.every(_checked.contains)) {
-      _checked.removeAll(keys);
-    } else {
-      _checked.addAll(keys);
-    }
-    _lastLogRead = null;
-  }
-
-  void _selectAll({bool toggle = false}) {
-    List<String> keys = _rows
-        .where((ProjectDashboardRow row) => row.registered)
-        .map((ProjectDashboardRow row) => row.key)
-        .toList(growable: false);
-    if (toggle && keys.every(_checked.contains)) {
-      _checked.clear();
-    } else {
-      _checked.addAll(keys);
-    }
-    _lastLogRead = null;
-  }
-
-  void _expand(bool expanded) {
-    if (_nodes.isEmpty) return;
-    ProjectDashboardNode node = _nodes[_selected];
-    if (!expanded && (!node.isBranch || !node.expanded)) {
-      if (node.parentKey != null) {
-        _select(
-          _nodes.indexWhere(
-            (ProjectDashboardNode item) => item.key == node.parentKey,
-          ),
-        );
-      }
-      return;
-    }
-    if (!node.isBranch) return;
-    if (expanded && node.expanded) {
-      if (node.targets.isNotEmpty) _select(_selected + 1);
-      return;
-    }
-    expanded ? _collapsed.remove(node.key) : _collapsed.add(node.key);
-    _rebuildTree();
-  }
-
-  String? _checkboxAt(TermEvent event) {
-    return _spanAt(event, _frame?.checkboxes);
-  }
-
-  String? _spanAt(TermEvent event, Map<int, ButtonSpan>? spans) {
-    ButtonSpan? span = spans?[event.row - 1];
-    return span != null &&
-            event.col - 1 >= span.colStart &&
-            event.col - 1 < span.colEnd
-        ? span.id
-        : null;
-  }
-
-  String? _buttonAt(TermEvent event) {
-    for (ButtonSpan button
-        in _frame?.buttons[event.row - 1] ?? const <ButtonSpan>[]) {
-      if (event.col - 1 >= button.colStart && event.col - 1 < button.colEnd) {
-        return button.id;
-      }
-    }
-    return null;
-  }
-
-  static const _commands = [
-    PaletteEntry('b', 'Build projects', 'b'),
-    PaletteEntry('d', 'Deliver artifacts', 'd'),
-    PaletteEntry('l', 'Open full log', 'l'),
-    PaletteEntry('t', 'Toggle build log', 't'),
-    PaletteEntry('r', 'Rebuild failed targets', 'r'),
-    PaletteEntry('s', 'Scan sources', 's'),
-    PaletteEntry('g', 'Select source', 'g'),
-    PaletteEntry('o', 'Destinations', 'o'),
-    PaletteEntry('h', 'Build history', 'h'),
-    PaletteEntry('i', 'Convert project', 'i'),
-    PaletteEntry('p', 'Build limits', 'p'),
-    PaletteEntry('u', 'Toggle reuse', 'u'),
-    PaletteEntry('e', 'Expand all', 'e'),
-    PaletteEntry('z', 'Collapse all', 'z'),
-    PaletteEntry('a', 'Select all', 'a'),
-    PaletteEntry('x', 'Clear checks', 'x'),
-    PaletteEntry('c', 'Cancel build', 'c'),
-    PaletteEntry('m', 'More actions', 'm'),
-  ];
-
-  Future<void> _handleEvent(TermEvent event) async {
-    final palette = _palette;
-    if (palette != null) {
-      final key = palette.handle(event);
-      if (!palette.closed) return;
-      _palette = null;
-      if (key == null) return;
-      if (_paletteTarget != _selectedKey) {
-        _notice = 'Selection changed · choose the command again';
-        return;
-      }
-      if (key == SpaceBackground.id) {
-        _space.toggle();
-        return;
-      }
-      event = TermEvent(TermEventKind.char, char: key);
-    }
-    if (event.kind == TermEventKind.ctrlK ||
-        event.kind == TermEventKind.char && event.char == '?') {
-      final help = event.kind != TermEventKind.ctrlK;
-      _pressedButton = null;
-      _pressedCheckbox = null;
-      _pressedDisclosure = null;
-      _paletteTarget = _selectedKey;
-      _palette = CommandPalette(
-        [
-          if (help) ...const [
-            PaletteEntry('', 'Find a command', 'Ctrl+K'),
-            PaletteEntry('', 'Move selection', '↑ ↓'),
-            PaletteEntry('', 'Expand or collapse', '← →'),
-            PaletteEntry('', 'Check target', 'Space / v'),
-            PaletteEntry('', 'Open selection', 'Enter'),
-            PaletteEntry('', 'Scroll build log', 'PgUp PgDn'),
-            PaletteEntry('', 'Back', 'Esc / q'),
-            PaletteEntry('', 'Force stop build', 'k'),
-            PaletteEntry('', 'Redraw', 'R'),
-          ],
-          if (_lastFailure != null) const PaletteEntry('f', 'Last error', 'f'),
-          ..._commands,
-          if (!help && NebulaLayer.supported(_theme))
-            PaletteEntry(SpaceBackground.id, _space.commandLabel),
-          if (!help) const PaletteEntry('?', 'Keyboard shortcuts', '?'),
-        ],
-        title: help ? 'Project shortcuts' : 'Project commands',
-        reference: help,
-      );
-      return;
-    }
-    if (event.kind == TermEventKind.char &&
-        event.char == 'f' &&
-        _lastFailure != null) {
-      _palette = CommandPalette.message(_lastFailure!);
-      return;
-    }
-    switch (event.kind) {
-      case TermEventKind.escape:
-        if (_runId != null) {
-          _runId = null;
-          _lastRefresh = null;
-          _sourceCatalog = null;
-          _lastLogRead = null;
-          _logs = [];
-        } else {
-          _active = false;
-        }
-      case TermEventKind.ctrlC:
-        _active = false;
-      case TermEventKind.wheelUp:
-      case TermEventKind.wheelDown:
-        final log = _frame?.logView;
-        final delta = event.kind == TermEventKind.wheelUp ? -1 : 1;
-        if (log != null &&
-            event.row - 1 >= log.top &&
-            event.row - 1 <= log.bottom) {
-          _logOffset = math.max(0, log.offset - delta);
-        } else {
-          _select(_selected + delta);
-        }
-      case TermEventKind.arrowUp:
-        _select(_selected - 1);
-      case TermEventKind.arrowDown:
-        _select(_selected + 1);
-      case TermEventKind.home:
-        _select(0);
-      case TermEventKind.end:
-        _select(_nodes.length - 1);
-      case TermEventKind.arrowLeft:
-        _expand(false);
-      case TermEventKind.arrowRight:
-        _expand(true);
-      case TermEventKind.pageUp:
-      case TermEventKind.pageDown:
-        final log = _frame?.logView;
-        if (log != null) {
-          final page = math.max(1, log.capacity - 1);
-          final delta = event.kind == TermEventKind.pageUp ? page : -page;
-          _logOffset = math.max(0, log.offset + delta);
-        }
-      case TermEventKind.enter:
-        if (_nodes.isNotEmpty && _nodes[_selected].isBranch) {
-          _expand(!_nodes[_selected].expanded);
-        } else {
-          await _action(ProjectDashboardAction.actions);
-        }
-      case TermEventKind.mouseDown:
-        _pressedCheckbox = null;
-        _pressedDisclosure = null;
-        _pressedButton = event.button == 0 ? _buttonAt(event) : null;
-        if (_pressedButton != null) break;
-        _pressedCheckbox = event.button == 0 ? _checkboxAt(event) : null;
-        if (_pressedCheckbox != null) {
-          int? row = _frame?.targetRows[event.row - 1];
-          if (row != null) _select(row);
-          break;
-        }
-        _pressedDisclosure = event.button == 0
-            ? _spanAt(event, _frame?.disclosures)
-            : null;
-        if (_pressedDisclosure != null) {
-          _select(_frame!.targetRows[event.row - 1]!);
-          break;
-        }
-        if (event.button == 0 &&
-            event.col > 0 &&
-            event.col <= (_frame?.targetColumns ?? 0)) {
-          int? row = _frame?.targetRows[event.row - 1];
-          if (row != null) {
-            _select(row);
-          }
-        }
-      case TermEventKind.mouseUp:
-        String? disclosure = _pressedDisclosure;
-        _pressedDisclosure = null;
-        int disclosed = _nodes.indexWhere(
-          (ProjectDashboardNode node) => node.key == disclosure,
-        );
-        // The tree can change between press and release; a vanished branch
-        // is ignored.
-        if (event.button == 0 &&
-            disclosure != null &&
-            disclosed >= 0 &&
-            disclosure == _spanAt(event, _frame?.disclosures)) {
-          _select(disclosed);
-          _expand(!_nodes[_selected].expanded);
-        }
-        String? button = _pressedButton;
-        _pressedButton = null;
-        if (event.button == 0 && button != null && button == _buttonAt(event)) {
-          if (button == 'back') {
-            _active = false;
-          } else if (button == SpaceBackground.id) {
-            _space.toggle();
-          } else {
-            await _action(ProjectDashboardAction.values.byName(button));
-          }
-        }
-        String? pressed = _pressedCheckbox;
-        _pressedCheckbox = null;
-        if (event.button == 0 &&
-            pressed != null &&
-            pressed == _checkboxAt(event)) {
-          ProjectDashboardNode? node = _nodes
-              .where((ProjectDashboardNode node) => node.key == pressed)
-              .firstOrNull;
-          if (pressed == 'all') {
-            _selectAll(toggle: true);
-          } else if (node != null) {
-            _toggleChecked(node);
-          }
-        }
-      case TermEventKind.char:
-        ProjectDashboardAction? action = switch (event.char) {
-          'm' => ProjectDashboardAction.actions,
-          'b' => ProjectDashboardAction.build,
-          's' => ProjectDashboardAction.scan,
-          'i' => ProjectDashboardAction.setup,
-          'h' => ProjectDashboardAction.history,
-          'r' => ProjectDashboardAction.retry,
-          'c' => ProjectDashboardAction.cancel,
-          'k' => ProjectDashboardAction.kill,
-          'd' => ProjectDashboardAction.deploy,
-          'l' => ProjectDashboardAction.logs,
-          'p' => ProjectDashboardAction.limits,
-          'o' => ProjectDashboardAction.locations,
-          'g' => ProjectDashboardAction.source,
-          _ => null,
-        };
-        if (event.char == 'q') _active = false;
-        if ((event.char == ' ' || event.char == 'v') && _nodes.isNotEmpty) {
-          _toggleChecked(_nodes[_selected]);
-        }
-        if (event.char == 'a') _selectAll();
-        if (event.char == 'e' || event.char == 'z') {
-          _collapsed.clear();
-          if (event.char == 'z') _collapsed.addAll(_knownBranches);
-          _rebuildTree();
-        }
-        if (event.char == 't') {
-          _showOutput = !_showOutput || _frame?.logView == null;
-          _showIdleOutput = _showOutput;
-          _lastLogRead = null;
-        }
-        if (event.char == 'u') {
-          _options.reuse = !_options.reuse;
-          _notice = _options.reuse
-              ? 'Reuse on: a target with unchanged sources skips Gradle and '
-                    'delivers its last jar.'
-              : 'Reuse off: Gradle runs for every target you build.';
-        }
-        if (event.char == 'x') {
-          _checked.clear();
-          _lastLogRead = null;
-        }
-        if (event.char == 'R') {
-          _lastRefresh = null;
-          _sourceCatalog = null;
-          _previousFrame = null;
-        }
-        if (action != null) await _action(action);
-      default:
-        break;
-    }
-  }
+  ProjectDashboardSelection _selection() => ProjectDashboardSelection(
+    space: _space,
+    row: _nodes.isEmpty ? null : _nodes[_selected].target,
+    node: _nodes.isEmpty ? null : _nodes[_selected],
+    rows: _rows,
+    checkedTargets: List<String>.unmodifiable(
+      _rows
+          .where((ProjectDashboardRow row) => _checked.contains(row.key))
+          .map((ProjectDashboardRow row) => row.key),
+    ),
+    limits: _limits,
+    destinations: _destinations,
+    run: _run,
+    runs: _runs,
+    pinned: _runId != null,
+    catalog: _catalog,
+    options: _options,
+  );
 
   Future<void> _action(ProjectDashboardAction action) async {
-    if (_dispatching) {
+    if (_dispatching && action != ProjectDashboardAction.logs) {
       _notice =
           'A command is being submitted. Navigation and log inspection remain available.';
       return;
     }
     List<String>? command;
-    _motion.stop();
-    _terminal.restore();
+    if (action.asks) {
+      _motion.stop();
+      _terminal.restore();
+    }
     try {
       command = await PromptLayer.over(
         _frame?.lines ?? const [],
-        () => _prompt(
-          action,
-          ProjectDashboardSelection(
-            spaceEnabled: _space.enabled,
-            row: _nodes.isEmpty ? null : _nodes[_selected].target,
-            node: _nodes.isEmpty ? null : _nodes[_selected],
-            rows: _rows,
-            checkedTargets: List<String>.unmodifiable(
-              _rows
-                  .where(
-                    (ProjectDashboardRow row) => _checked.contains(row.key),
-                  )
-                  .map((ProjectDashboardRow row) => row.key),
-            ),
-            limits: _limits,
-            destinations: _destinations,
-            run: _run,
-            runs: _runs,
-            pinned: _runId != null,
-            catalog: _catalog,
-            options: _options,
-          ),
-        ),
+        () => _prompt(action, _selection()),
+        theme: _theme,
       );
     } on PromptBackNavigation {
       return;
@@ -993,13 +711,19 @@ class ProjectDashboard {
       _errorNotice('Action failed: ${projectText(error)}');
       return;
     } finally {
-      _terminal.activate();
-      _motion.start();
-      _previousFrame = null;
+      if (action.asks) {
+        _terminal.activate();
+        _motion.start();
+        _previousFrame = null;
+      }
     }
     if (command == null || command.isEmpty) return;
     if (command.first == 'notice') {
       _notice = command[1];
+      return;
+    }
+    if (command.first == 'log') {
+      _showFullLog(true);
       return;
     }
     if (command.first == 'view') {
@@ -1074,7 +798,8 @@ class ProjectDashboard {
 
   void _errorNotice(String message) {
     _lastFailure = projectText(message);
-    _notice = 'f details · $_lastFailure';
+    _notice = _lastFailure!;
+    _failureShown = true;
     _noticeUntil = DateTime.now().add(const Duration(seconds: 12));
   }
 
@@ -1098,7 +823,10 @@ class ProjectDashboard {
     if (!_dirty &&
         !resized &&
         (_activeRuns.isEmpty || second == _drawnSecond)) {
-      if (_palette == null && _background != null && tick != _lastTick) {
+      if (_palette == null &&
+          _background != null &&
+          _space.animated &&
+          tick != _lastTick) {
         _paint(now, tick);
       }
       return;
@@ -1121,21 +849,26 @@ class ProjectDashboard {
       allocation: _allocation,
       sources: _sources,
       reuse: _options.reuse,
+      skipTests: _options.skipTests,
       logs: _logs,
       logOffset: _logOffset,
       notice: _notice,
       stale: _stale,
       theme: _theme,
       now: now,
+      tabs: tabs,
+      failure: _failureShown,
+      hovered: _hovered,
       pressedButton: _pressedButton,
       pressedDisclosure: _pressedDisclosure,
       showOutput: _showOutput,
+      fullLog: _fullLog,
       pinnedRun: _runId != null,
       summary: _showOutput ? _summary : null,
     );
     _logOffset = _frame!.logView?.offset ?? _logOffset;
     _background = _space.active(_theme)
-        ? NebulaLayer(_frame!.lines, columns, _theme)
+        ? NebulaLayer(_frame!.lines, columns, _theme, space: _space)
         : null;
     _paint(now, tick);
   }
@@ -1144,9 +877,10 @@ class ProjectDashboard {
     _lastTick = tick;
     final base = _background?.rowsAt(tick) ?? _frame!.lines;
     final next =
-        (_palette?.render(base, _lastColumns, _lastLines, _theme) ?? base).join(
-          '\n',
-        );
+        (_palette?.render(base, _lastColumns, _lastLines, _theme) ??
+                _menu?.render(base, _lastColumns, _lastLines, _theme) ??
+                base)
+            .join('\n');
     String patch = renderTerminalPatch(previous: _previousFrame, next: next);
     bool full =
         _previousFrame == null ||

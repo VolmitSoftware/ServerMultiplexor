@@ -209,7 +209,6 @@ class WizardNetworkStatus {
     'delete',
     if (proxyStopped) 'plugins-sync',
     if (allStopped) ...<String>['repair', 'add', 'configure'],
-    'back',
   ];
 }
 
@@ -275,10 +274,8 @@ extension _NetworkWizard on InteractiveWizard {
               value: 'recover',
               detail: 'Requires affected instances to be stopped',
             ),
-            MenuEntry<String>('Back to dashboard', value: 'back'),
           ],
         );
-        if (action == 'back') return;
         if (action == 'recover') {
           final int code = await _shellRun(<String>['network', 'recover']);
           if (code != 0) await Ui.pause();
@@ -303,15 +300,13 @@ extension _NetworkWizard on InteractiveWizard {
               value: 'network:${network.name}',
               detail: '${network.address} · ${network.members.length} servers',
             ),
-          const MenuEntry<String>('Back to dashboard', value: 'back'),
         ],
       );
-      if (choice == 'back') return;
-      if (choice.isEmpty) {
-        await _createNetwork();
-      } else {
-        await _networkActions(choice.substring('network:'.length));
-      }
+      await Ui.step<void>(
+        () => choice.isEmpty
+            ? _createNetwork()
+            : _networkActions(choice.substring('network:'.length)),
+      );
     }
   }
 
@@ -344,9 +339,9 @@ extension _NetworkWizard on InteractiveWizard {
     }
   }
 
-  Future<String> _networkPort({String defaultValue = '25565'}) => Ui.input(
+  Future<String> _networkPort({String current = '25565'}) => Ui.input(
     'Proxy port',
-    defaultValue: defaultValue,
+    initialValue: current,
     validator: (String value) {
       final int? port = int.tryParse(value);
       return port != null && port >= 1 && port <= 65535;
@@ -459,7 +454,6 @@ extension _NetworkWizard on InteractiveWizard {
       'configure': 'Configure routing and port',
       'plugins-sync': 'Sync Velocity plugins',
       'delete': 'Delete network',
-      'back': 'Back to networks',
     };
     while (true) {
       final String? raw = await _networkCapture(<String>[
@@ -501,43 +495,51 @@ extension _NetworkWizard on InteractiveWizard {
             ),
         ],
       );
-      switch (action) {
-        case 'sessions':
-          await _sessionRunsWizard(network: name);
-        case 'back':
-          return;
-        case 'add':
-          await _networkAdd(name);
-        case 'remove':
-          if (await _networkRemove(status.network)) return;
-        case 'configure':
-          await _networkConfigure(status.network);
-        case 'delete':
-          Ui.note(
-            'Backend settings will be restored. Server and proxy files remain.',
-          );
-          final String confirmation = await Ui.input(
-            'Type $name to delete the network',
-          );
-          if (confirmation != name) continue;
-          final int code = await _shellRun(<String>[
-            'network',
-            'delete',
-            name,
-            '--confirm',
-            confirmation,
-          ]);
-          if (code == 0) return;
-          await Ui.pause();
-        default:
-          final int code = await _shellRun(<String>['network', action, name]);
-          if (action == 'status' ||
-              action == 'check' ||
-              (code != 0 && action != 'console')) {
-            await Ui.pause();
-          }
-      }
+      final bool? gone = await Ui.step<bool>(
+        () => _runNetworkAction(status.network, action),
+      );
+      if (gone ?? false) return;
     }
+  }
+
+  /// Returns whether [action] removed the network.
+  Future<bool> _runNetworkAction(WizardNetwork network, String action) async {
+    final String name = network.name;
+    switch (action) {
+      case 'sessions':
+        await _sessionRunsWizard(network: name);
+      case 'add':
+        await _networkAdd(name);
+      case 'remove':
+        return _networkRemove(network);
+      case 'configure':
+        await _networkConfigure(network);
+      case 'delete':
+        Ui.note(
+          'Backend settings will be restored. Server and proxy files remain.',
+        );
+        final String confirmation = await Ui.input(
+          'Type $name to delete the network',
+        );
+        if (confirmation != name) return false;
+        final int code = await _shellRun(<String>[
+          'network',
+          'delete',
+          name,
+          '--confirm',
+          confirmation,
+        ]);
+        if (code == 0) return true;
+        await Ui.pause();
+      default:
+        final int code = await _shellRun(<String>['network', action, name]);
+        if (action == 'status' ||
+            action == 'check' ||
+            (code != 0 && action != 'console')) {
+          await Ui.pause();
+        }
+    }
+    return false;
   }
 
   Future<void> _networkAdd(String name) async {
@@ -561,7 +563,7 @@ extension _NetworkWizard on InteractiveWizard {
         );
     final String alias = await Ui.input(
       'Routing name',
-      defaultValue: candidate.instance,
+      initialValue: candidate.instance,
       validator: (String value) =>
           NetworkDefinition.validName(value) && value.toLowerCase() != 'try',
       validationMessage:
@@ -616,7 +618,7 @@ extension _NetworkWizard on InteractiveWizard {
         .toList(growable: false);
     final String fallbacks = await Ui.input(
       'Fallback order (comma-separated server names, or none)',
-      defaultValue: previousFallbacks.isEmpty
+      initialValue: previousFallbacks.isEmpty
           ? 'none'
           : previousFallbacks.join(','),
       validator: (String value) {
@@ -633,9 +635,7 @@ extension _NetworkWizard on InteractiveWizard {
       validationMessage:
           'Use none or unique routing names other than the entry server.',
     );
-    final String port = await _networkPort(
-      defaultValue: network.port.toString(),
-    );
+    final String port = await _networkPort(current: network.port.toString());
     final String bind = network.onlineMode
         ? await _networkBind(current: network.bind)
         : '127.0.0.1';

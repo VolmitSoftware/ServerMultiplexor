@@ -173,7 +173,7 @@ void main() {
         expect(activated.exitCode, 0, reason: activated.stderr);
 
         for (final InstanceBulkAction action in InstanceBulkAction.values) {
-          final CapturedResult result = await bulk(<String>[action.name]);
+          final CapturedResult result = await bulk(<String>[action.command]);
           expect(result.exitCode, 2);
           expect(result.stderr, contains('Usage: instance bulk'));
           expect(instance(target).existsSync(), isTrue);
@@ -252,6 +252,19 @@ void main() {
         for (final String target in <String>[first, second, untouched]) {
           await create(target);
         }
+        File log(String target) => File(
+          p.join(
+            instance(target).parent.parent.path,
+            'state',
+            'runtime',
+            '$target.log',
+          ),
+        );
+        for (final String target in <String>[first, untouched]) {
+          log(target)
+            ..createSync(recursive: true)
+            ..writeAsStringSync('Done');
+        }
 
         final CapturedResult result = await bulk(<String>[
           'delete',
@@ -266,6 +279,8 @@ void main() {
         expect(instance(first).existsSync(), isFalse);
         expect(instance(second).existsSync(), isFalse);
         expect(instance(untouched).existsSync(), isTrue);
+        expect(log(first).existsSync(), isFalse);
+        expect(log(untouched).existsSync(), isTrue);
         expect(result.stdout, contains('selected (2): $second, $first'));
         expect(result.stdout, contains('2 succeeded, 0 skipped, 0 failed'));
       },
@@ -330,13 +345,61 @@ void main() {
       final String target = name('stopped');
       await create(target);
 
-      for (final String action in <String>['stop', 'restart']) {
+      for (final String action in <String>['stop', 'restart', 'force-stop']) {
         final CapturedResult result = await bulk(<String>[action, target]);
         expect(result.exitCode, 0, reason: result.stderr);
         expect(result.stdout, contains('[SKIP] $target:'));
         expect(result.stdout, contains('0 succeeded, 1 skipped, 0 failed'));
         expect(instance(target).existsSync(), isTrue);
       }
+    });
+
+    test(
+      'backup copies each stopped target and reinstall is refused',
+      () async {
+        final String first = name('first');
+        final String second = name('second');
+        await create(first);
+        await create(second);
+
+        final CapturedResult result = await bulk(<String>[
+          'backup',
+          first,
+          second,
+        ]);
+
+        expect(result.exitCode, 0, reason: result.stderr);
+        expect(result.stdout, contains('2 succeeded, 0 skipped, 0 failed'));
+        for (final String target in <String>[first, second]) {
+          final Directory backups = Directory(
+            p.join(consumerRoot, 'backups', target),
+          );
+          expect(backups.listSync(), hasLength(1));
+        }
+        expect((await bulk(<String>['reinstall', first])).exitCode, 2);
+      },
+    );
+
+    test('a console command needs a running server and one line', () async {
+      final String target = name('stopped');
+      await create(target);
+      Future<CapturedResult> send(List<String> args) => service.execute(
+        <String>['runtime', 'command', ...args],
+        stream: false,
+      );
+
+      expect((await send(<String>[target])).exitCode, 2);
+      expect(
+        (await send(<String>[name('missing'), 'list'])).stderr,
+        contains('Instance not found'),
+      );
+      expect(
+        (await send(<String>[target, 'say one\nstop'])).stderr,
+        contains('one line'),
+      );
+      final CapturedResult stopped = await send(<String>[target, 'list']);
+      expect(stopped.exitCode, 1);
+      expect(stopped.stderr, contains('$target is not running'));
     });
   });
 }

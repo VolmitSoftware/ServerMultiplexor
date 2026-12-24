@@ -15,7 +15,7 @@ void main() {
 
   test(
     'snapshot materializes file and directory links and empty directories',
-    () {
+    () async {
       final Directory source = Directory('${root.path}/source')..createSync();
       final Directory shared = Directory('${root.path}/shared')..createSync();
       File('${shared.path}/pack.json').writeAsStringSync('original');
@@ -24,13 +24,13 @@ void main() {
       Link('${source.path}/server.jar').createSync(jar.path);
       Link('${source.path}/packs').createSync(shared.path);
       final Directory snapshot = Directory('${root.path}/snapshot');
-      RecoverySnapshot.copy(source, snapshot);
-      final List<Map<String, Object>> entries = RecoverySnapshot.entries(
+      await RecoverySnapshot.copy(source, snapshot);
+      final List<Map<String, Object>> entries = await RecoverySnapshot.entries(
         snapshot,
       );
       jar.deleteSync();
       shared.deleteSync(recursive: true);
-      RecoverySnapshot.verify(snapshot, entries);
+      await RecoverySnapshot.verify(snapshot, entries);
       expect(File('${snapshot.path}/server.jar').readAsStringSync(), 'jar');
       expect(
         File('${snapshot.path}/packs/pack.json').readAsStringSync(),
@@ -41,78 +41,70 @@ void main() {
     skip: Platform.isWindows,
   );
 
-  test(
-    'broken external dependency and link cycles fail capture',
-    () {
-      final Directory source = Directory('${root.path}/source')..createSync();
-      final Link link = Link('${source.path}/link')
-        ..createSync('${root.path}/missing');
-      expect(
-        () => RecoverySnapshot.copy(
-          source,
-          Directory('${root.path}/missing-copy'),
-        ),
-        throwsA(isA<FileSystemException>()),
-      );
-      link.deleteSync();
-      link.createSync(source.path);
-      expect(
-        () =>
-            RecoverySnapshot.copy(source, Directory('${root.path}/cycle-copy')),
-        throwsA(isA<FileSystemException>()),
-      );
-    },
-    skip: Platform.isWindows,
-  );
+  test('broken external dependency and link cycles fail capture', () async {
+    final Directory source = Directory('${root.path}/source')..createSync();
+    final Link link = Link('${source.path}/link')
+      ..createSync('${root.path}/missing');
+    await expectLater(
+      RecoverySnapshot.copy(source, Directory('${root.path}/missing-copy')),
+      throwsA(isA<FileSystemException>()),
+    );
+    link.deleteSync();
+    link.createSync(source.path);
+    await expectLater(
+      RecoverySnapshot.copy(source, Directory('${root.path}/cycle-copy')),
+      throwsA(isA<FileSystemException>()),
+    );
+  }, skip: Platform.isWindows);
 
   test(
     'verify rejects changes, extra files, links, and missing directories',
-    () {
+    () async {
       final Directory snapshot = Directory('${root.path}/snapshot')
         ..createSync();
       final File file = File('${snapshot.path}/data')
         ..writeAsStringSync('before');
       final Directory empty = Directory('${snapshot.path}/empty')..createSync();
-      final List<Map<String, Object>> entries = RecoverySnapshot.entries(
+      final List<Map<String, Object>> entries = await RecoverySnapshot.entries(
         snapshot,
       );
       file.writeAsStringSync('changed');
-      expect(
-        () => RecoverySnapshot.verify(snapshot, entries),
+      await expectLater(
+        RecoverySnapshot.verify(snapshot, entries),
         throwsFormatException,
       );
       file.writeAsStringSync('before');
       final File extra = File('${snapshot.path}/extra')
         ..writeAsStringSync('extra');
-      expect(
-        () => RecoverySnapshot.verify(snapshot, entries),
+      await expectLater(
+        RecoverySnapshot.verify(snapshot, entries),
         throwsFormatException,
       );
       extra.deleteSync();
       empty.deleteSync();
-      expect(
-        () => RecoverySnapshot.verify(snapshot, entries),
+      await expectLater(
+        RecoverySnapshot.verify(snapshot, entries),
         throwsFormatException,
       );
       empty.createSync();
       if (!Platform.isWindows) {
         file.deleteSync();
         Link(file.path).createSync('${root.path}/outside');
-        expect(
-          () => RecoverySnapshot.verify(snapshot, entries),
+        await expectLater(
+          RecoverySnapshot.verify(snapshot, entries),
           throwsA(isA<FileSystemException>()),
         );
       }
     },
   );
 
-  test('failed installation bookkeeping restores the old tree', () {
+  test('failed installation bookkeeping restores the old tree', () async {
     final Directory target = Directory('${root.path}/target')..createSync();
     File('${target.path}/world').writeAsStringSync('old');
     final Directory prepared = Directory('${root.path}/prepared')..createSync();
     File('${prepared.path}/world').writeAsStringSync('new');
-    expect(
-      () => RecoverySnapshot.replace(
+    await expectLater(
+      RecoverySnapshot.replace(
         prepared,
         target,
         afterInstall: () => throw StateError('failure'),
@@ -121,6 +113,32 @@ void main() {
     );
     expect(File('${target.path}/world').readAsStringSync(), 'old');
   });
+
+  test(
+    'the caller keeps running while a snapshot is made and checked',
+    () async {
+      final Directory source = Directory('${root.path}/source')..createSync();
+      File('${source.path}/world').writeAsStringSync('data');
+      final Directory snapshot = Directory('${root.path}/snapshot');
+      Future<bool> waited(Future<Object?> work) async {
+        final bool free = await Future.any<bool>(<Future<bool>>[
+          work.then((Object? _) => false),
+          Future<bool>.delayed(Duration.zero, () => true),
+        ]);
+        await work;
+        return free;
+      }
+
+      expect(await waited(RecoverySnapshot.copy(source, snapshot)), isTrue);
+      final Future<List<Map<String, Object>>> entries =
+          RecoverySnapshot.entries(snapshot);
+      expect(await waited(entries), isTrue);
+      expect(
+        await waited(RecoverySnapshot.verify(snapshot, await entries)),
+        isTrue,
+      );
+    },
+  );
 
   test('consistent shutdown times out without forcing the process', () async {
     bool forced = false;

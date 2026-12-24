@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import '../utils/terminal/ansi.dart';
+import '../utils/prompt/prompt_layer.dart';
 import '../utils/terminal/frame_patch.dart';
 import '../utils/terminal/panel.dart';
 import '../utils/terminal/term_events.dart';
@@ -84,7 +85,7 @@ final class NativeConsoleTerminal {
        _sendCommand = sendCommand,
        _lateral = lateral,
        _terminal = terminal ?? const DartIoNativeConsoleTerminalIo(),
-       _theme = theme ?? MonitorTheme.cached,
+       _theme = theme ?? PromptLayer.current?.theme ?? MonitorTheme.cached,
        _logReader = logReader ?? readLogTail,
        _refreshInterval = refreshInterval,
        _yieldInterval = yieldInterval,

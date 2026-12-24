@@ -62,8 +62,6 @@ void main() {
         'tasks': <String>['assemble'],
         'arguments': <String>[],
         'java': 25,
-        'memoryMiB': 512,
-        'workers': 1,
         'dependsOn': <String>[],
         'artifacts': <Object?>[
           <String, Object?>{
@@ -110,9 +108,9 @@ done
 
   void write(String directory, String input, Map<String, Object?> declared) {
     File(p.join(directory, 'input.txt')).writeAsStringSync(input);
-    File(
-      p.join(directory, 'targets.json'),
-    ).writeAsStringSync(jsonEncode(declared['targets']));
+    File(p.join(directory, 'gradle', 'targets.json'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync(jsonEncode(declared['targets']));
     File gradlew = File(p.join(directory, 'gradlew'))
       ..writeAsStringSync(wrapper(declared));
     Process.runSync('chmod', <String>['755', gradlew.path]);

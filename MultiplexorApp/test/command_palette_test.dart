@@ -58,6 +58,37 @@ void main() {
     }
   });
 
+  test('a name can be typed the way it is written', () {
+    for (final String query in <String>[
+      'iris-caves',
+      'iris-caves-paper-26',
+      'paper-26.4',
+      'iris / caves',
+    ]) {
+      final CommandPalette menu = CommandPalette(const <PaletteEntry>[
+        PaletteEntry('other', 'iris-loot-spigot-26-3'),
+        PaletteEntry('caves', 'iris-caves-paper-26.4'),
+      ]);
+      for (final String c in query.split('')) {
+        menu.handle(TermEvent(TermEventKind.char, char: c));
+      }
+      expect(
+        menu.handle(const TermEvent(TermEventKind.enter)),
+        'caves',
+        reason: query,
+      );
+    }
+  });
+
+  test('Enter runs what was typed even before a frame was drawn', () {
+    final CommandPalette menu = CommandPalette(commands);
+    draw(menu);
+    for (final String c in 'proj'.split('')) {
+      menu.handle(TermEvent(TermEventKind.char, char: c));
+    }
+    expect(menu.handle(const TermEvent(TermEventKind.enter)), 'projects');
+  });
+
   test('shortcut reference only reads and Escape consumes one layer', () {
     final help = CommandPalette(commands, reference: true);
     draw(help);
@@ -85,7 +116,12 @@ void main() {
   test(
     'narrow cards keep the frame bounds and expose long errors with scrolling',
     () {
-      final error = CommandPalette.message('${'Long message   ' * 30}End.');
+      final error = CommandPalette.text(
+        title: 'Error',
+        lines: <PaletteLine>[
+          (text: '${'Long message   ' * 30}End.', failed: true),
+        ],
+      );
       for (final (w, h) in [(80, 24), (56, 18), (24, 5), (16, 4)]) {
         final rows = draw(error, w: w, h: h);
         expect(rows, hasLength(h));
@@ -95,4 +131,79 @@ void main() {
       expect(draw(error, w: 24, h: 6).join(), contains('End.'));
     },
   );
+
+  group('tabs and chips', () {
+    const List<PaletteEntry> grouped = <PaletteEntry>[
+      PaletteEntry('stop', 'Stop', 'S', 'Server'),
+      PaletteEntry('logs', 'Open logs', '', 'Server'),
+      PaletteEntry('new', 'New server', 'n', 'Workspace'),
+    ];
+    String? click(CommandPalette menu, List<String> rows, String text) {
+      final int row = rows.indexWhere((String line) => line.contains(text));
+      expect(row, isNonNegative, reason: '$text\n${rows.join('\n')}');
+      final int col = rows[row].indexOf(text) + 1;
+      menu.handle(TermEvent(TermEventKind.mouseDown, row: row + 1, col: col));
+      return menu.handle(
+        TermEvent(TermEventKind.mouseUp, row: row + 1, col: col),
+      );
+    }
+
+    test('Tab and Shift+Tab walk the groups', () {
+      final CommandPalette menu = CommandPalette(grouped);
+      expect(draw(menu).join('\n'), contains('[All]'));
+      menu.handle(const TermEvent(TermEventKind.tab));
+      String text = draw(menu).join('\n');
+      expect(text, contains('[Server]'));
+      expect(text, contains('Open logs'));
+      expect(text, isNot(contains('New server')));
+      menu.handle(const TermEvent(TermEventKind.tab, shift: true));
+      menu.handle(const TermEvent(TermEventKind.tab, shift: true));
+      text = draw(menu).join('\n');
+      expect(text, contains('[Workspace]'));
+      expect(menu.handle(const TermEvent(TermEventKind.enter)), 'new');
+    });
+
+    test('a click on a tab shows its group without closing', () {
+      final CommandPalette menu = CommandPalette(grouped);
+      expect(click(menu, draw(menu), 'Workspace'), isNull);
+      expect(menu.closed, isFalse);
+      expect(draw(menu).join('\n'), isNot(contains('Open logs')));
+    });
+
+    test('the chips run the selected row and leave', () {
+      final CommandPalette menu = CommandPalette(grouped);
+      expect(click(menu, draw(menu), 'Enter Run'), 'stop');
+      expect(menu.closed, isTrue);
+      final CommandPalette other = CommandPalette(grouped);
+      expect(click(other, draw(other), 'Esc Back'), isNull);
+      expect(other.closed, isTrue);
+      final CommandPalette help = CommandPalette(grouped, reference: true);
+      expect(draw(help).join(), isNot(contains('Enter Run')));
+    });
+
+    test('a short card keeps every group reachable without tabs', () {
+      final CommandPalette menu = CommandPalette(grouped);
+      menu.handle(const TermEvent(TermEventKind.tab));
+      final String text = draw(menu, h: 10).join('\n');
+      expect(text, isNot(contains('[All]')), reason: text);
+      expect(text, contains('New server'));
+    });
+
+    test('only what the pointer lights counts as pointed', () {
+      final CommandPalette menu = CommandPalette(grouped);
+      final List<String> rows = draw(menu);
+      final (int, String?) before = menu.pointed;
+      menu.handle(const TermEvent(TermEventKind.mouseMove, row: 1, col: 1));
+      expect(menu.pointed, before);
+      final int row = rows.indexWhere((String r) => r.contains('Esc Back'));
+      menu.handle(
+        TermEvent(
+          TermEventKind.mouseMove,
+          row: row + 1,
+          col: rows[row].indexOf('Back') + 1,
+        ),
+      );
+      expect(menu.pointed, isNot(before));
+    });
+  });
 }

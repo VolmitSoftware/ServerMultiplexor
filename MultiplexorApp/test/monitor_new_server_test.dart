@@ -242,7 +242,7 @@ void main() {
       for (final (w, h) in [(48, 16), (56, 18), (80, 24), (120, 36)]) {
         draw(w, h);
         expect(text(), contains('Mohist 1.20.2 #170'));
-        expect(text(), contains('Cache current'));
+        expect(text(), contains('Up to date'));
         expect(text(), contains('#174  #173'));
       }
     },
@@ -322,8 +322,9 @@ void main() {
       ]) {
         draw(w, h, MonitorTheme.plainAscii());
         for (final (id, label) in [
-          ('refresh', 'r Refresh latest'),
-          ('download', 'd Download'),
+          ('refresh', 'Refresh'),
+          ('download', 'Download'),
+          ('back', 'Back'),
         ]) {
           final hit = frame.hitboxes.singleWhere((b) => b.id == id);
           final offset = frame.rows[hit.row].indexOf(label);
@@ -338,7 +339,6 @@ void main() {
               id,
             );
           }
-          if (h >= 24) expect(hit.height, 3);
         }
         key(TermEventKind.end);
         draw(w, h);
@@ -381,7 +381,7 @@ void main() {
       await jobs.settle();
       await flush();
       draw();
-      expect(text(), contains('Cache current'));
+      expect(text(), contains('Up to date'));
       expect(frame.hitboxes.map((b) => b.id), isNot(contains('download')));
       key(TermEventKind.char, 'd');
       await flush();
@@ -503,4 +503,76 @@ void main() {
       expect(dialog.draft.version, '26.4');
     },
   );
+
+  group('the form', () {
+    Future<void> configure() async {
+      click('0');
+      await flush();
+      draw();
+    }
+
+    TermEvent over(String id) {
+      final MonitorHitbox box = frame.hitboxes.firstWhere(
+        (MonitorHitbox box) => box.id == id,
+      );
+      return TermEvent(
+        TermEventKind.mouseMove,
+        row: box.row + 1,
+        col: box.colStart + 1,
+        button: 3,
+      );
+    }
+
+    test('the version opens every version in a dropdown', () async {
+      open(load: (String type) async => paper());
+      draw();
+      await configure();
+      click('version');
+      draw();
+      expect(text(), contains('1.21.11'));
+      key(TermEventKind.end);
+      key(TermEventKind.enter);
+      draw();
+      expect(text(), contains('paper-1.21.11'));
+      key(TermEventKind.char, ' ');
+      draw();
+      key(TermEventKind.escape);
+      draw();
+      expect(text(), contains('Create server'));
+      expect(text(), contains('paper-1.21.11'));
+    });
+
+    test('Shift+Tab walks back and the Back chip leaves the form', () async {
+      await configure();
+      dialog.handle(
+        const TermEvent(TermEventKind.tab, shift: true),
+        frame.hitboxes,
+      );
+      expect(key(TermEventKind.enter), NewServerResult.submit);
+      expect(click('back'), NewServerResult.pending);
+      draw();
+      expect(text(), contains('Platform'));
+      expect(click('back'), NewServerResult.cancel);
+    });
+
+    test('the pointer lights a control without moving the focus', () async {
+      await configure();
+      final (String?, String?) before = dialog.pointed;
+      final List<String> rows = frame.rows;
+      dialog.handle(over('1'), frame.hitboxes);
+      expect(dialog.pointed, isNot(before));
+      draw();
+      expect(frame.rows, isNot(rows));
+      key(TermEventKind.char, '9');
+      draw();
+      expect(text(), contains('Name        paper-9'));
+    });
+
+    test('a frame carries labels and values, no instructions', () async {
+      await configure();
+      for (final String hint in <String>['Type a', 'Space ', 'Tab next']) {
+        expect(text(), isNot(contains(hint)));
+      }
+    });
+  });
 }

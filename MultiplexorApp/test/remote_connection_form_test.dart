@@ -225,9 +225,9 @@ void main() {
     () async {
       final form = _Terminal([
         ...draft,
-        const TermEvent(TermEventKind.mouseDown, row: 20, col: 10),
-        const TermEvent(TermEventKind.mouseUp, row: 22, col: 45),
-        const TermEvent(TermEventKind.mouseDown, row: 20, col: 10),
+        const TermEvent(TermEventKind.mouseDown, row: 22, col: 6),
+        const TermEvent(TermEventKind.mouseUp, row: 22, col: 26),
+        const TermEvent(TermEventKind.mouseDown, row: 22, col: 6),
         const TermEvent(TermEventKind.mouseUp, row: 22, col: 12),
         escape,
       ]);

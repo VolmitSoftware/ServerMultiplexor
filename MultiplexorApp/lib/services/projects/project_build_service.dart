@@ -176,14 +176,14 @@ class ProjectBuildService {
     ProjectBuildLimits limits,
   ) async {
     final host = await ProjectHostProbe().sample({});
-    final governor = ProjectGovernor()..decide(host, limits, Duration.zero);
+    final governor = ProjectGovernor()..observe(host, limits, Duration.zero);
     return {
       ...governor.snapshot,
       'thermal': host.thermal,
       'running': 0,
       'ready': 0,
-      'workersUsed': 0,
-      'workers': min(host.cores, limits.workers),
+      'coresUsed': 0,
+      'paused': <String>[],
       'memoryAvailableMiB': host.availableMiB,
       'memoryPressure': host.pressure,
       'waiting': <String, int>{},
@@ -289,8 +289,7 @@ class ProjectBuildService {
           );
           return 0;
         case 'build':
-          (ProjectPlan, Map<String, ProjectSource>) planned = await _plan(args);
-          String id = await _start(planned.$1, args, sources: planned.$2);
+          String id = await _build(args);
           _emit(<String, Object?>{'id': id, 'status': 'queued'}, args, output);
           return args.flag('wait') ? await _wait(id) : 0;
         case 'retry':
@@ -426,6 +425,30 @@ class ProjectBuildService {
       if (arguments.firstOrNull == 'worker') error('$trace');
       return 1;
     }
+  }
+
+  /// Queues a build and returns its run id. [selection] picks the targets as
+  /// `projects build` does. [skipTests] leaves out Gradle's Test tasks and
+  /// marks the results untested; [rebuild] never reuses an earlier build.
+  Future<String> build(
+    List<String> selection, {
+    bool skipTests = false,
+    bool rebuild = false,
+  }) => _build(
+    ProjectArguments(<String>[
+      'build',
+      ...selection,
+      if (skipTests) '--skip-tests',
+      if (rebuild) '--rebuild',
+    ]),
+  );
+
+  Future<String> _build(ProjectArguments args) async {
+    if (args.flag('changed') && args.flag('rebuild')) {
+      throw const FormatException('Choose --changed or --rebuild');
+    }
+    (ProjectPlan, Map<String, ProjectSource>) planned = await _plan(args);
+    return _start(planned.$1, args, sources: planned.$2);
   }
 
   Future<ProjectBuildLimits> _configureLimits(ProjectArguments args) async {
@@ -707,13 +730,6 @@ class ProjectBuildService {
     if (!<String>{'local', 'compact'}.contains(packaging)) {
       throw const FormatException('Packaging must be local or compact');
     }
-    for (String key in plan.keys) {
-      if (plan.targetFor(key).memoryMiB > memory) {
-        throw FormatException(
-          '$key needs ${plan.targetFor(key).memoryMiB} MiB; increase --memory',
-        );
-      }
-    }
     String id = 'run-${DateTime.now().toUtc().microsecondsSinceEpoch}-$pid';
     List<Map<String, Object?>> jobsState = <Map<String, Object?>>[
       for (String key in plan.keys)
@@ -738,12 +754,13 @@ class ProjectBuildService {
       'jobs': jobsState,
       'auto': configured.auto,
       if (ceilings.isNotEmpty) 'ceilings': ceilings,
-      if (ceilings.containsKey('workers')) 'explicitWorkerCeiling': true,
       'jobsLimit': jobs,
       'memoryMiB': memory,
       'workers': workers,
       'packaging': packaging,
       'changed': args.flag('changed') || previous != null,
+      'rebuild': args.flag('rebuild'),
+      'skipTests': args.flag('skip-tests') || previous?['skipTests'] == true,
       'retryOf': ?previous?['id'],
     };
     projectAtomicJson(store.runFile(id), run);
@@ -958,6 +975,8 @@ class ProjectArguments {
             'preview',
             'dropins',
             'changed',
+            'rebuild',
+            'skip-tests',
             'remove',
             'apply',
             'restart',

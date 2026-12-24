@@ -10,6 +10,8 @@ import 'package:multiplexor/utils/terminal/ansi.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:test/test.dart';
 
+import 'support/console_controls.dart';
+
 final DateTime _now = DateTime.utc(2026, 11, 11, 12);
 
 /// Control characters left after SGR styling is removed: any of them in a
@@ -127,7 +129,10 @@ void main() {
       final MonitorFrame frame = buildDetailFrame(
         instance: 'plugin/lobby',
         history: <MetricSample>[_sample('plugin/lobby')],
-        logLines: const <String>['\x1B[31mred\x1B[0m\tTab\x07', 'a\rb'],
+        controls: consoleControls(const <String>[
+          '\x1B[31mred\x1B[0m\tTab\x07',
+          'a\rb',
+        ]),
         frame: -1,
         columns: 120,
         lines: 40,

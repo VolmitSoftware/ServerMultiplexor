@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:multiplexor/services/projects/project_files.dart';
+import 'package:multiplexor/services/projects/project_source.dart';
 import 'package:multiplexor/services/projects/project_store.dart';
 import 'package:multiplexor/services/projects/project_workspace.dart';
 import 'package:path/path.dart' as p;
@@ -152,6 +153,92 @@ void main() {
     expect(git(copy, <String>['describe', '--tags']), 'api-1.1.0');
     expect(git(copy, <String>['status', '--porcelain']), isEmpty);
     expect(await projectGitHead(source('plain').path), isNull);
+  }, skip: Platform.isWindows);
+
+  test('git history is left alone while the commit and tags match', () async {
+    Directory app = source('app');
+    git(app.path, <String>['init', '-q']);
+    git(app.path, <String>['add', '.']);
+    git(app.path, <String>['commit', '-q', '-m', 'first']);
+    git(app.path, <String>['tag', 'api-1.0.0']);
+    String head = git(app.path, <String>['rev-parse', 'HEAD']);
+    ProjectWorkspace workspace = ProjectWorkspace(store, 'app', 'one');
+    await workspace.sync(<String, ProjectSourceTree>{'app': await index(app)});
+    String copy = p.join(workspace.tree, 'app');
+    File fetched = File(p.join(copy, '.git', 'FETCH_HEAD'));
+    Future<bool> refetched() async {
+      if (fetched.existsSync()) fetched.deleteSync();
+      expect(
+        await workspace.attachGit(
+          app.path,
+          'app',
+          head,
+          tags: await projectTagFingerprint(app.path),
+        ),
+        isNull,
+      );
+      expect(git(copy, <String>['rev-parse', 'HEAD']), head);
+      expect(git(copy, <String>['status', '--porcelain']), isEmpty);
+      return fetched.existsSync();
+    }
+
+    expect(await refetched(), isTrue);
+    expect(await refetched(), isFalse);
+
+    git(app.path, <String>['tag', 'api-1.1.0']);
+    expect(await refetched(), isTrue);
+    expect(git(copy, <String>['tag']), 'api-1.0.0\napi-1.1.0');
+
+    git(copy, <String>['tag', 'made-by-a-build']);
+    expect(await refetched(), isTrue);
+    expect(git(copy, <String>['tag']), 'api-1.0.0\napi-1.1.0');
+
+    git(copy, <String>['commit', '-q', '--allow-empty', '-m', 'stray']);
+    expect(await refetched(), isTrue);
+
+    File(p.join(copy, '.git', 'index')).deleteSync();
+    expect(await refetched(), isTrue);
+
+    git(app.path, <String>['tag', '-d', 'api-1.0.0']);
+    git(app.path, <String>['tag', '-d', 'api-1.1.0']);
+    expect(await refetched(), isTrue);
+    expect(await refetched(), isFalse);
+  }, skip: Platform.isWindows);
+
+  test('sources attach their history at the same time', () async {
+    Map<String, String> heads = <String, String>{};
+    Map<String, ProjectSourceTree> trees = <String, ProjectSourceTree>{};
+    for (String name in <String>['app', 'lib', 'shared']) {
+      Directory directory = source(name);
+      git(directory.path, <String>['init', '-q']);
+      git(directory.path, <String>['add', '.']);
+      git(directory.path, <String>['commit', '-q', '-m', name]);
+      heads[name] = git(directory.path, <String>['rev-parse', 'HEAD']);
+      trees[name] = await index(directory);
+    }
+    ProjectWorkspace workspace = ProjectWorkspace(store, 'app', 'one');
+    await workspace.sync(trees);
+    List<String?> notes = await Future.wait<String?>(<Future<String?>>[
+      for (MapEntry<String, String> entry in heads.entries)
+        workspace.attachGit(
+          p.join(fixture.path, 'sources', entry.key),
+          entry.key,
+          entry.value,
+        ),
+    ]);
+    expect(notes, everyElement(isNull));
+    for (MapEntry<String, String> entry in heads.entries) {
+      String copy = p.join(workspace.tree, entry.key);
+      expect(git(copy, <String>['rev-parse', 'HEAD']), entry.value);
+      expect(git(copy, <String>['log', '--format=%s']), entry.key);
+    }
+    expect(
+      workspace.root
+          .listSync()
+          .map((FileSystemEntity entry) => p.basename(entry.path))
+          .where((String name) => name.startsWith('git-clone')),
+      isEmpty,
+    );
   }, skip: Platform.isWindows);
 
   test('eviction removes least recently built workspaces first', () async {

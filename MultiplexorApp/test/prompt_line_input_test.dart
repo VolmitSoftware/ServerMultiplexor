@@ -1,5 +1,6 @@
 import 'dart:collection';
 
+import 'package:multiplexor/utils/prompt/line_editor.dart';
 import 'package:multiplexor/utils/prompt/line_input.dart';
 import 'package:multiplexor/utils/prompt/menu.dart';
 import 'package:multiplexor/utils/terminal/term_events.dart';
@@ -9,8 +10,7 @@ String read(List<TermEvent> events) {
   final Queue<TermEvent> pending = Queue<TermEvent>.of(events);
   return readPromptLine(
     readEvent: pending.removeFirst,
-    redraw: (List<String> _, int _) {},
-    onInterrupt: () => throw StateError('interrupted'),
+    redraw: (LineEditor _, String? _) {},
   );
 }
 
@@ -90,14 +90,35 @@ void main() {
     );
   });
 
-  test('Ctrl-C invokes interrupt instead of accepting a value', () {
+  test('Ctrl-C cancels like Escape', () {
     expect(
       () => read(<TermEvent>[
         ...text('secret'),
         const TermEvent(TermEventKind.ctrlC),
       ]),
-      throwsStateError,
+      throwsA(isA<PromptBackNavigation>()),
     );
+  });
+
+  test('a rejected line keeps its text and drops the error on an edit', () {
+    final Queue<TermEvent> pending = Queue<TermEvent>.of(<TermEvent>[
+      enter,
+      ...text('0'),
+      enter,
+    ]);
+    final List<(String, String?)> drawn = <(String, String?)>[];
+    final String value = readPromptLine(
+      initial: '2556',
+      validate: (String line) => line.length == 5 ? null : 'Use 5 digits',
+      readEvent: pending.removeFirst,
+      redraw: (LineEditor line, String? error) => drawn.add((line.text, error)),
+    );
+    expect(value, '25560');
+    expect(drawn, <(String, String?)>[
+      ('2556', null),
+      ('2556', 'Use 5 digits'),
+      ('25560', null),
+    ]);
   });
 
   group('word moves', () {
@@ -162,9 +183,8 @@ void main() {
     ]);
     final String value = readPromptLine(
       readEvent: pending.removeFirst,
-      redraw: (List<String> characters, int _) =>
-          drawn.add(List<String>.of(characters)),
-      onInterrupt: () => throw StateError('interrupted'),
+      redraw: (LineEditor line, String? _) =>
+          drawn.add(List<String>.of(line.characters)),
     );
     expect(drawn[5], <String>['J', 'o', 's', 'e\u0301']);
     expect(value, 'Jos');

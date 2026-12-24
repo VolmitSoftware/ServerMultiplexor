@@ -62,10 +62,79 @@ void main() {
   }) async =>
       (await run(action, input, options: options))['result'] as List<Object?>?;
 
+  test('b builds the checked targets without asking', () async {
+    Map<String, Object?> state = await run('build', const <String>[]);
+    expect((state['result'] as List<Object?>).take(3), <String>[
+      'build',
+      '--targets',
+      'wormholes:bukkit,wormholes:fabric',
+    ]);
+    expect(state['output'], isEmpty);
+  });
+
+  test('b builds the focused target when nothing is checked', () async {
+    expect(
+      await prompt(
+        'build',
+        const <String>[],
+        options: <String>['unchecked', 'auto'],
+      ),
+      <String>[
+        'build',
+        'wormholes',
+        '--packaging',
+        'compact',
+        '--target',
+        'bukkit',
+      ],
+    );
+  });
+
+  test('b on a project builds what its destinations take, else all', () async {
+    expect(
+      await prompt(
+        'build',
+        const <String>[],
+        options: <String>['project', 'auto'],
+      ),
+      <String>['build', 'wormholes', '--packaging', 'compact', '--all-targets'],
+    );
+    expect(
+      (await prompt(
+        'build',
+        const <String>[],
+        options: <String>['project', 'destinations'],
+      ))!.take(3),
+      <String>['build', '--targets', 'wormholes:bukkit'],
+    );
+  });
+
+  test('b on a workspace without projects says how to add one', () async {
+    expect(
+      await prompt('build', const <String>[], options: <String>['empty']),
+      <String>['notice', 'No projects. Press i to convert or s to scan.'],
+    );
+  });
+
+  test('a full log opens only for a target that has one', () async {
+    expect(
+      await prompt('logs', const <String>[], options: <String>['logged']),
+      <String>['log'],
+    );
+    expect(await prompt('logs', const <String>[]), <String>[
+      'notice',
+      'Wormholes bukkit has no build log.',
+    ]);
+    expect(
+      await prompt('logs', const <String>[], options: <String>['project']),
+      <String>['notice', 'Select a target to see its log.'],
+    );
+  });
+
   test(
     'checked targets default to running Gradle and compact packaging',
     () async {
-      expect(await prompt('build', <String>['1']), <String>[
+      expect(await prompt('buildMenu', <String>['1']), <String>[
         'build',
         '--targets',
         'wormholes:bukkit,wormholes:fabric',
@@ -82,7 +151,7 @@ void main() {
   );
 
   test('automatic dashboard builds inherit the allocator', () async {
-    expect(await prompt('build', ['1'], options: ['auto']), [
+    expect(await prompt('buildMenu', ['1'], options: ['auto']), [
       'build',
       '--targets',
       'wormholes:bukkit,wormholes:fabric',
@@ -92,17 +161,42 @@ void main() {
     expect(await prompt('limits', ['a']), ['limits', '--auto']);
   });
 
+  test('automatic limits show no numbers until one is entered', () async {
+    String output =
+        (await run(
+              'limits',
+              <String>['q'],
+              options: <String>['auto'],
+            ))['output']
+            as String;
+    expect('automatic'.allMatches(output), hasLength(3));
+
+    Map<String, Object?> edited = await run(
+      'limits',
+      <String>['1', '7', '4'],
+      options: <String>['auto'],
+    );
+    output = edited['output'] as String;
+    expect(output, matches(RegExp(r'Parallel builds\s+\(7\)')));
+    expect((edited['result']! as List<Object?>).take(3), <String>[
+      'limits',
+      '--jobs',
+      '7',
+    ]);
+  });
+
   test('governor controls preserve the current limits', () async {
     expect(await prompt('limits', ['w']), ['limits', '--mode', 'quiet']);
     expect(await prompt('limits', ['h']), ['limits', '--mode', 'hold']);
   });
 
-  test('local packaging and reuse toggles retain the checked scope', () async {
-    expect(await prompt('build', <String>['5', '6', '1']), <String>[
+  test('the build switches retain the checked scope', () async {
+    expect(await prompt('buildMenu', <String>['5', '6', '7', '1']), <String>[
       'build',
       '--targets',
       'wormholes:bukkit,wormholes:fabric',
       '--changed',
+      '--skip-tests',
       '--packaging',
       'local',
       '--jobs',
@@ -115,7 +209,7 @@ void main() {
   });
 
   test('Back from limits returns to the build menu', () async {
-    List<Object?>? result = await prompt('build', <String>['7', '5', '1']);
+    List<Object?>? result = await prompt('buildMenu', <String>['8', '5', '1']);
     expect(result, isNotNull);
     expect(result!.take(3), <String>[
       'build',
@@ -124,33 +218,15 @@ void main() {
     ]);
   });
 
-  test('Back from build returns to the actions menu', () async {
-    List<Object?>? result = await prompt('actions', <String>[
-      '1',
-      '8',
-      'p',
-      '4',
-    ]);
-    expect(result, <String>[
-      'limits',
-      '--jobs',
-      '3',
-      '--memory',
-      '16384',
-      '--workers',
-      '6',
-    ]);
-  });
-
   test('q returns from each Projects menu without dispatching', () async {
-    for (String action in <String>['actions', 'build', 'limits', 'history']) {
+    for (String action in <String>['buildMenu', 'limits', 'history']) {
       expect(await prompt(action, <String>['q']), isNull, reason: action);
     }
   });
 
   test('q returns one level and discards unsaved limits', () async {
     expect(
-      await prompt('actions', <String>['1', 'q', 'p', '1', '7', 'q', 'p', '4']),
+      await prompt('buildMenu', <String>['8', '1', '7', 'q', '8', '4']),
       <String>['limits', '--jobs', '3', '--memory', '16384', '--workers', '6'],
     );
   });
@@ -160,12 +236,16 @@ void main() {
   });
 
   test('Back from build dispatches nothing', () async {
-    expect(await prompt('build', <String>['8']), isNull);
+    expect(await prompt('buildMenu', <String>['9']), isNull);
   });
 
   test('my destinations are the default build scope for checks', () async {
     expect(
-      await prompt('build', <String>['1'], options: <String>['destinations']),
+      await prompt(
+        'buildMenu',
+        <String>['1'],
+        options: <String>['destinations'],
+      ),
       <String>[
         'build',
         '--targets',
@@ -184,7 +264,7 @@ void main() {
 
   test('a project builds for my destinations on Enter', () async {
     List<Object?>? result = await prompt(
-      'build',
+      'buildMenu',
       <String>[''],
       options: <String>['destinations', 'project'],
     );
@@ -196,7 +276,7 @@ void main() {
     () async {
       expect(
         (await prompt(
-          'build',
+          'buildMenu',
           <String>['3'],
           options: <String>['destinations', 'project'],
         ))!.take(3),
@@ -204,7 +284,7 @@ void main() {
       );
       expect(
         (await prompt(
-          'build',
+          'buildMenu',
           <String>['2'],
           options: <String>['destinations', 'project'],
         ))!.take(3),
@@ -214,7 +294,11 @@ void main() {
   );
 
   test('build switches persist in the shared options', () async {
-    Map<String, Object?> state = await run('build', <String>['5', '6', 'q']);
+    Map<String, Object?> state = await run('buildMenu', <String>[
+      '5',
+      '7',
+      'q',
+    ]);
     expect(state['result'], isNull);
     expect(state['options'], <String, Object?>{
       'reuseUnchanged': true,
@@ -270,14 +354,14 @@ void main() {
   });
 
   test('target counts read naturally', () async {
-    Map<String, Object?> state = await run('build', <String>['q']);
+    Map<String, Object?> state = await run('buildMenu', <String>['q']);
     expect(state['output'], contains('Wormholes, all 2 targets'));
     expect(state['output'], contains('Everything, all 3 targets'));
   });
 
   test('filtered build scopes say how many targets they take', () async {
     Map<String, Object?> state = await run(
-      'build',
+      'buildMenu',
       <String>['q'],
       options: <String>['destinations', 'project'],
     );
@@ -289,16 +373,7 @@ void main() {
       state['output'],
       contains('Wormholes, targets my destinations take (1 of 2)'),
     );
-    expect(state['output'], contains('Reuse unchanged builds'));
-    expect(state['output'], contains('Off: Gradle runs for every target'));
-  });
-
-  test('the actions menu toggles reuse in one entry', () async {
-    Map<String, Object?> state = await run('reuse', <String>[]);
-    expect((state['result'] as List<Object?>).first, 'notice');
-    expect(state['options'], <String, Object?>{
-      'reuseUnchanged': true,
-      'packaging': 'compact',
-    });
+    expect(state['output'], contains('Reuse unchanged builds  (Off)'));
+    expect(state['output'], contains('Run tests  (On)'));
   });
 }

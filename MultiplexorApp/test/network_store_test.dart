@@ -524,23 +524,19 @@ void main() {
     },
   );
 
-  test(
-    'symlink configuration is rejected before any instance is changed',
-    () {
-      final File target = File(p.join(root.path, 'shared.yml'))
-        ..writeAsStringSync('settings:\n  bungeecord: true\n');
-      file('survival', 'spigot.yml').deleteSync();
-      Link(file('survival', 'spigot.yml').path).createSync(target.path);
-      expect(() => store.create(definition()), throwsStateError);
-      expect(
-        file('lobby', 'server.properties').readAsStringSync(),
-        contains('online-mode=true'),
-      );
-      expect(target.readAsStringSync(), 'settings:\n  bungeecord: true\n');
-      expect(store.list(), isEmpty);
-    },
-    skip: Platform.isWindows,
-  );
+  test('symlink configuration is rejected before any instance is changed', () {
+    final File target = File(p.join(root.path, 'shared.yml'))
+      ..writeAsStringSync('settings:\n  bungeecord: true\n');
+    file('survival', 'spigot.yml').deleteSync();
+    Link(file('survival', 'spigot.yml').path).createSync(target.path);
+    expect(() => store.create(definition()), throwsStateError);
+    expect(
+      file('lobby', 'server.properties').readAsStringSync(),
+      contains('online-mode=true'),
+    );
+    expect(target.readAsStringSync(), 'settings:\n  bungeecord: true\n');
+    expect(store.list(), isEmpty);
+  }, skip: Platform.isWindows);
 
   test('offline mode requires isolated members and modern Paper versions', () {
     backend('lobby', isolated: false);

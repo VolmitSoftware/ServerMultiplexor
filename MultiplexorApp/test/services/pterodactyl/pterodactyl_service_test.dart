@@ -131,6 +131,23 @@ void main() {
     expect(fixture.transports.single.requests.single.body, contains('stop'));
   });
 
+  test('a console command reaches the server it names', () async {
+    final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
+      _ServiceTransport(<_ServiceReply>[const _ServiceReply(204, '')]),
+    ]);
+    addTearDown(fixture.close);
+    await fixture.service.sendConsoleCommand(
+      fixture.profile.id,
+      'server01',
+      'say hello',
+    );
+    final request = fixture.transports.single.requests.single;
+    expect(request.uri.path, '/api/client/servers/server01/command');
+    expect(jsonDecode(request.body!), <String, Object?>{
+      'command': 'say hello',
+    });
+  });
+
   test('remote stop returns when the server shuts down cleanly', () async {
     final _ServiceFixture fixture = _serviceFixture(<_ServiceTransport>[
       _ServiceTransport(<_ServiceReply>[

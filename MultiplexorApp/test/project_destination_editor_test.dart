@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:multiplexor/services/projects/project_build_limits.dart';
 import 'package:multiplexor/services/projects/project_dashboard_prompts.dart';
+import 'package:multiplexor/services/projects/project_dashboard_selection.dart';
 import 'package:multiplexor/services/projects/project_destination_editor.dart';
 import 'package:multiplexor/services/projects/project_remote.dart';
 import 'package:multiplexor/services/projects/project_terminal.dart';
@@ -153,12 +154,92 @@ void main() {
         expect(selected.result!.arguments, contains('/tmp/chosen'));
         expect(
           Ansi.strip(selected.terminal.frames.first).split('\r\n')[5],
-          contains('[ ... ]'),
+          contains(width < 64 ? '[Browse]' : '[f Browse]'),
         );
       }
       expect(opened, 3);
     },
   );
+
+  test('the whole Browse chip opens the folder picker', () async {
+    for (final int width in <int>[48, 80, 140]) {
+      final _Outcome shown = await _run(
+        <TermEvent>[_escape],
+        columns: width,
+        lines: 14,
+      );
+      final String row = Ansi.strip(
+        shown.terminal.frames.first,
+      ).split('\r\n')[5];
+      final int start = row.lastIndexOf('[');
+      final int end = row.lastIndexOf(']');
+      expect(row.substring(start, end + 1), contains('Browse'));
+      for (final int column in <int>[start, end]) {
+        int opened = 0;
+        await _run(
+          <TermEvent>[
+            TermEvent(TermEventKind.mouseDown, row: 6, col: column + 1),
+            TermEvent(TermEventKind.mouseUp, row: 6, col: column + 1),
+            _escape,
+          ],
+          columns: width,
+          lines: 14,
+          directoryPicker: ({String? initialDirectory}) async {
+            opened++;
+            return null;
+          },
+        );
+        expect(opened, 1, reason: 'column $column of $width');
+      }
+    }
+  });
+
+  test('controls light up under the pointer until a key is pressed', () async {
+    final MonitorTheme theme = MonitorTheme.detect(
+      env: <String, String>{'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
+      isTty: true,
+    );
+    final String lit = '${theme.bold}${theme.textStrong}Browse';
+    final _Outcome outcome = await _run(
+      <TermEvent>[
+        const TermEvent(TermEventKind.mouseMove, row: 6, col: 72, button: 3),
+        _tab,
+        _escape,
+      ],
+      columns: 80,
+      lines: 14,
+      theme: theme,
+      gap: const Duration(milliseconds: 60),
+    );
+    final List<bool> hovered = <bool>[
+      for (final String frame in outcome.terminal.frames)
+        if (frame.contains('Browse')) frame.contains(lit),
+    ];
+    expect(hovered, <bool>[false, true, false]);
+  });
+
+  test('an edit can be accepted or cancelled by its chips', () async {
+    for (final (int column, String answer) in <(int, String)>[
+      (5, 'Path: enter an export directory.'),
+      (20, 'Name: use lowercase'),
+    ]) {
+      final _Outcome outcome = await _run(
+        <TermEvent>[
+          _char('a'),
+          ..._text('nightly'),
+          TermEvent(TermEventKind.mouseDown, row: 13, col: column),
+          TermEvent(TermEventKind.mouseUp, row: 13, col: column),
+          _char('s'),
+          _escape,
+          _char('y'),
+        ],
+        columns: 80,
+        lines: 14,
+      );
+      expect(outcome.terminal.output, contains('[Enter Accept] [Esc Cancel]'));
+      expect(outcome.terminal.output, contains(answer));
+    }
+  });
 
   test('non-directory destinations do not open the folder picker', () async {
     int opened = 0;
@@ -186,7 +267,7 @@ void main() {
   });
 
   test(
-    'version field explains its delivery meaning for every destination kind',
+    'a blank version says what it means for every destination kind',
     () async {
       for (String kind in <String>['directory', 'instance', 'dropins']) {
         _Outcome outcome = await _run(
@@ -214,14 +295,6 @@ void main() {
             'directory' => 'Any version (optional)',
             'instance' => 'Use instance version',
             _ => 'Required, e.g. 26.3',
-          }),
-        );
-        expect(
-          outcome.terminal.output,
-          contains(switch (kind) {
-            'directory' => 'Delivery filter; blank allows any MC version.',
-            'instance' => 'Blank = instance version; entered must match.',
-            _ => 'Delivery filter; exact MC version is required.',
           }),
         );
       }
@@ -430,14 +503,16 @@ void main() {
         '26.3',
       ]);
     }
-    _Outcome discarded = await _run(<TermEvent>[
-      _tab,
-      _tab,
-      ..._edit('/tmp/changed', previous: '/tmp/example-exports'),
-      _char('q'),
-      _char('y'),
-    ]);
-    expect(discarded.result, isNull);
+    for (TermEvent confirm in <TermEvent>[_enter, _char('y')]) {
+      _Outcome discarded = await _run(<TermEvent>[
+        _tab,
+        _tab,
+        ..._edit('/tmp/changed', previous: '/tmp/example-exports'),
+        _char('q'),
+        confirm,
+      ]);
+      expect(discarded.result, isNull);
+    }
   });
 
   test('removal needs confirmation and only removes configuration', () async {
@@ -450,14 +525,16 @@ void main() {
       expect(outcome.result!.action, ProjectDestinationEditAction.save);
       expect(outcome.result!.arguments, _savedArguments);
     }
-    _Outcome removed = await _run(<TermEvent>[_char('r'), _char('y')]);
-    expect(removed.result!.action, ProjectDestinationEditAction.remove);
-    expect(removed.result!.arguments, <String>[
-      'destination',
-      'exports',
-      '--remove',
-    ]);
-    expect(removed.terminal.output.toLowerCase(), contains('files'));
+    for (TermEvent confirm in <TermEvent>[_enter, _char('y')]) {
+      _Outcome removed = await _run(<TermEvent>[_char('r'), confirm]);
+      expect(removed.result!.action, ProjectDestinationEditAction.remove);
+      expect(removed.result!.arguments, <String>[
+        'destination',
+        'exports',
+        '--remove',
+      ]);
+      expect(removed.terminal.output.toLowerCase(), contains('files'));
+    }
   });
 
   test(
@@ -558,28 +635,25 @@ void main() {
     },
   );
 
-  test(
-    'Ice destinations accept a click across the full height of Save',
-    () async {
-      final theme = MonitorTheme.detect(
-        env: {'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
-        isTty: true,
-      );
-      final saved = await _run(
-        [
-          const TermEvent(TermEventKind.mouseDown, row: 32, col: 54),
-          const TermEvent(TermEventKind.mouseUp, row: 34, col: 54),
-          _escape,
-        ],
-        columns: 120,
-        lines: 36,
-        theme: theme,
-      );
-      expect(saved.result?.arguments, _savedArguments);
-      expect(saved.terminal.frames.first, contains(theme.primaryButton));
-      expect(saved.terminal.frames.first, contains(theme.selectionBar));
-    },
-  );
+  test('Ice destinations mark Save and accept a click on it', () async {
+    final theme = MonitorTheme.detect(
+      env: {'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
+      isTty: true,
+    );
+    final saved = await _run(
+      [
+        const TermEvent(TermEventKind.mouseDown, row: 34, col: 25),
+        const TermEvent(TermEventKind.mouseUp, row: 34, col: 27),
+        _escape,
+      ],
+      columns: 120,
+      lines: 36,
+      theme: theme,
+    );
+    expect(saved.result?.arguments, _savedArguments);
+    expect(saved.terminal.frames.first, contains(theme.primaryButton));
+    expect(saved.terminal.frames.first, contains(theme.selectionBar));
+  });
 
   test('all editable fields fit together at 48 columns and 14 rows', () async {
     for (bool newDestination in <bool>[false, true]) {
@@ -610,11 +684,11 @@ void main() {
         );
       }
       for (String label in <String>[
-        'BACK',
-        'NEW',
-        'SAVE',
-        'REMOVE',
-        'DELIVER',
+        'Back',
+        'New',
+        'Save',
+        'Remove',
+        'Deliver',
       ]) {
         expect(lines[11], contains(label));
       }
@@ -747,7 +821,7 @@ void main() {
       'Folder',
       'Restart',
       'Auto deliver',
-      'SAVE',
+      'Save',
     ]) {
       expect(
         lines.any((String line) => line.contains(label)),
@@ -871,8 +945,9 @@ Future<_Outcome> _run(
   ProjectDirectoryPicker? directoryPicker,
   List<ProjectRemoteConnection> connections = const <ProjectRemoteConnection>[],
   ProjectServerPicker? pickServer,
+  Duration gap = Duration.zero,
 }) async {
-  _Terminal terminal = _Terminal(columns: columns, lines: lines)
+  _Terminal terminal = _Terminal(columns: columns, lines: lines, gap: gap)
     ..input.addAll(events);
   Future<ProjectDestinationEdit?> running = ProjectDestinationEditor(
     destinations: destinations,
@@ -904,8 +979,15 @@ class _Outcome {
 }
 
 class _Terminal implements ProjectTerminal {
-  _Terminal({required this.columns, required this.lines});
+  _Terminal({
+    required this.columns,
+    required this.lines,
+    this.gap = Duration.zero,
+  });
 
+  /// The time that passes between two events.
+  final Duration gap;
+  final Stopwatch _sinceEvent = Stopwatch()..start();
   final Queue<TermEvent> input = Queue<TermEvent>();
   final List<String> frames = <String>[];
   int activations = 0;
@@ -922,8 +1004,12 @@ class _Terminal implements ProjectTerminal {
   @override
   void activate() => activations++;
   @override
-  TermEvent? readEventTimeout(Duration timeout) =>
-      input.isEmpty ? null : input.removeFirst();
+  TermEvent? readEventTimeout(Duration timeout) {
+    if (input.isEmpty || _sinceEvent.elapsed < gap) return null;
+    _sinceEvent.reset();
+    return input.removeFirst();
+  }
+
   @override
   void write(String text) => frames.add(text);
   @override

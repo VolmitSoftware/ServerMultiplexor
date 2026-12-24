@@ -28,6 +28,7 @@ void main() {
     () async {
       var now = DateTime.utc(2026);
       var ticks = 18.0;
+      int players = 1;
       var state = RuntimeState.running;
       final feed = LocalMonitorFeed(
         captureMetrics: (p) async => p != ConsumerProfile.plugin
@@ -36,6 +37,7 @@ void main() {
                 name: 'test',
                 state: state,
                 tps: ticks,
+                players: players,
                 locked: false,
                 isolated: true,
               ),
@@ -51,6 +53,11 @@ void main() {
         await feed.sweep();
       }
       expect(feed.buildHealth?.tps, 18);
+      players = 0;
+      now = now.add(const Duration(seconds: 2));
+      await feed.sweep();
+      expect(feed.buildHealth?.tps, isNull);
+      players = 1;
       ticks = 20;
       now = now.add(const Duration(seconds: 2));
       await feed.sweep();

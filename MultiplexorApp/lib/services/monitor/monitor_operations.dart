@@ -1,7 +1,7 @@
 import 'dart:async';
 
+import '../instance_bulk.dart';
 import 'monitor_frame_util.dart';
-import 'monitor_keymap.dart';
 import 'monitor_modal.dart';
 
 /// Dashboard actions which can finish without acquiring the terminal.
@@ -24,16 +24,18 @@ enum MonitorCommand {
     InstanceModalAction.start => start,
     InstanceModalAction.stop => stop,
     InstanceModalAction.restart => restart,
+    InstanceModalAction.forceStop => kill,
     InstanceModalAction.makeActive when !remote => makeActive,
     InstanceModalAction.motd when !remote => motd,
     InstanceModalAction.folder when !remote => folder,
     _ => null,
   };
 
-  static MonitorCommand? forKey(MonitorAction action) => switch (action) {
-    MonitorAction.stop => stop,
-    MonitorAction.restart => restart,
-    MonitorAction.kill => kill,
+  static MonitorCommand? forBulk(InstanceBulkAction action) => switch (action) {
+    InstanceBulkAction.start => start,
+    InstanceBulkAction.stop => stop,
+    InstanceBulkAction.restart => restart,
+    InstanceBulkAction.forceStop => kill,
     _ => null,
   };
 }

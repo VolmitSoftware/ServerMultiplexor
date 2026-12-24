@@ -1,20 +1,34 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import '../utils/delete_path.dart';
+
 /// Recovery trees contain regular files and directories only. External links
 /// are captured by value so cache pruning and shared-data edits cannot alter a
-/// saved recovery point.
+/// saved recovery point. Whole servers take a while to copy and hash, so that
+/// work runs in its own isolate and the dashboard keeps drawing.
 class RecoverySnapshot {
   static const int version = 2;
 
-  static void copy(
+  static Future<void> copy(
     Directory source,
     Directory destination, {
     bool includeLogs = true,
+  }) {
+    final String from = source.path;
+    final String to = destination.path;
+    return Isolate.run(() => _copy(from, to, includeLogs: includeLogs));
+  }
+
+  static void _copy(
+    String source,
+    String destination, {
+    required bool includeLogs,
   }) {
     void visit(String from, String to, Set<String> ancestors) {
       final String resolved =
@@ -47,7 +61,7 @@ class RecoverySnapshot {
       }
     }
 
-    visit(source.path, destination.path, <String>{});
+    visit(source, destination, <String>{});
   }
 
   static String fileHash(File file) {
@@ -72,7 +86,12 @@ class RecoverySnapshot {
     }
   }
 
-  static List<Map<String, Object>> entries(Directory root) {
+  static Future<List<Map<String, Object>>> entries(Directory root) {
+    final String path = root.path;
+    return Isolate.run(() => _entries(Directory(path)));
+  }
+
+  static List<Map<String, Object>> _entries(Directory root) {
     final List<Map<String, Object>> result = <Map<String, Object>>[];
     for (final FileSystemEntity entry in root.listSync(
       recursive: true,
@@ -107,7 +126,12 @@ class RecoverySnapshot {
     return result;
   }
 
-  static void verify(Directory root, Object? expected) {
+  static Future<void> verify(Directory root, Object? expected) {
+    final String path = root.path;
+    return Isolate.run(() => _verify(Directory(path), expected));
+  }
+
+  static void _verify(Directory root, Object? expected) {
     if (!root.existsSync() || expected is! List) {
       throw const FormatException('Invalid recovery snapshot manifest');
     }
@@ -146,18 +170,18 @@ class RecoverySnapshot {
       (Map<String, Object> a, Map<String, Object> b) =>
           (a['path']! as String).compareTo(b['path']! as String),
     );
-    if (jsonEncode(entries(root)) != jsonEncode(normalized)) {
+    if (jsonEncode(_entries(root)) != jsonEncode(normalized)) {
       throw const FormatException('Recovery snapshot integrity mismatch');
     }
   }
 
   /// Both directories must be on the same filesystem. The old tree remains
   /// available until installation and post-install bookkeeping succeed.
-  static void replace(
+  static Future<void> replace(
     Directory prepared,
     Directory target, {
     void Function()? afterInstall,
-  }) {
+  }) async {
     final Directory previous = Directory('${prepared.path}.previous');
     final bool existed = target.existsSync();
     if (existed) target.renameSync(previous.path);
@@ -167,13 +191,13 @@ class RecoverySnapshot {
       installed = true;
       afterInstall?.call();
     } catch (_) {
-      if (installed) Directory(target.path).deleteSync(recursive: true);
+      if (installed) await deletePath(target.path);
       if (existed) previous.renameSync(target.path);
       rethrow;
     }
     if (existed) {
       try {
-        previous.deleteSync(recursive: true);
+        await deletePath(previous.path);
       } on FileSystemException {
         // The committed target is valid; retaining the previous tree is safe.
       }

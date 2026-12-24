@@ -654,8 +654,10 @@ class ProjectDeployment {
             'project': artifact['project'],
             'target': artifact['target'],
             'source': ?artifact['buildSource'],
+            'untested': ?artifact['untested'],
           },
       ],
+      if (_untested(chosen.$1)) 'untested': true,
       'skipped': chosen.$2,
     };
     if (preview) return result;
@@ -787,6 +789,7 @@ class ProjectDeployment {
           'target': entry['target'],
           'sha256': entry['sha256'],
           'source': ?entry['buildSource'],
+          'untested': ?entry['untested'],
         },
     ];
     if (!preview) {
@@ -812,6 +815,7 @@ class ProjectDeployment {
             key: artifact[key],
           'type': ?artifact['type'],
           'runId': artifact['runId'],
+          'untested': ?artifact['untested'],
         });
       }
       File pending = File(p.join(stage!.path, 'manifest.json'));
@@ -861,9 +865,14 @@ class ProjectDeployment {
       'preview': preview,
       'path': directory,
       'actions': actions,
+      if (_untested(selected)) 'untested': true,
       'skipped': skipped,
     };
   }
+
+  bool _untested(List<Map<String, Object?>> artifacts) => artifacts.any(
+    (Map<String, Object?> artifact) => artifact['untested'] == true,
+  );
 
   List<Map<String, Object?>> _readManifest(File manifest) {
     if (!manifest.existsSync()) return <Map<String, Object?>>[];

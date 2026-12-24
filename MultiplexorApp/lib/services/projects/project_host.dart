@@ -18,6 +18,8 @@ class ProjectHostSample {
     this.cpuPercent,
     this.residentMiB, {
     this.buildCores,
+    this.treeCores = const <int, double>{},
+    this.load,
     this.thermal = 0,
   });
 
@@ -28,6 +30,12 @@ class ProjectHostSample {
   final double? cpuPercent;
   final double? buildCores;
 
+  /// Cores used by the process tree below each requested process.
+  final Map<int, double> treeCores;
+
+  /// Processes wanting a core, averaged over the last minute.
+  final double? load;
+
   /// NSProcessInfo thermal state. 2 is serious and 3 is critical.
   final int thermal;
   final Map<int, int> residentMiB;
@@ -35,6 +43,12 @@ class ProjectHostSample {
 }
 
 class ProjectHostProbe {
+  /// Starts measuring right away, so the first sample knows the CPU load.
+  ProjectHostProbe() {
+    if (Platform.isMacOS) _macCpu();
+    if (Platform.isLinux) _linuxCpu();
+  }
+
   (int, int)? _ticks;
   final _clock = Stopwatch()..start();
   Duration? _previousTime;
@@ -47,6 +61,28 @@ class ProjectHostProbe {
     return (100 * (busy - previous.$1) / (total - previous.$2))
         .clamp(0, 100)
         .toDouble();
+  }
+
+  double? _macCpu() => using((Arena arena) {
+    final Pointer<Uint32> ticks = arena<Uint32>(4);
+    final Pointer<Uint32> count = arena<Uint32>()..value = 4;
+    if (_hostStatistics(_hostPort, 3, ticks, count) != 0) return null;
+    final int busy = ticks[0] + ticks[1] + ticks[3];
+    return _cpu(busy, busy + ticks[2]);
+  });
+
+  double? _linuxCpu() {
+    final List<int> ticks = File('/proc/stat')
+        .readAsLinesSync()
+        .first
+        .trim()
+        .split(RegExp(r'\s+'))
+        .skip(1)
+        .take(8)
+        .map(int.parse)
+        .toList();
+    final int sum = ticks.fold(0, (int a, int b) => a + b);
+    return _cpu(sum - ticks[3] - ticks[4], sum);
   }
 
   Future<ProjectHostSample> sample(Set<int> roots) async {
@@ -105,17 +141,7 @@ class ProjectHostProbe {
         if (dir.path == '/sys/fs/cgroup') break;
         dir = dir.parent;
       }
-      final ticks = File('/proc/stat')
-          .readAsLinesSync()
-          .first
-          .trim()
-          .split(RegExp(r'\s+'))
-          .skip(1)
-          .take(8)
-          .map(int.parse)
-          .toList();
-      final sum = ticks.fold(0, (a, b) => a + b);
-      cpu = _cpu(sum - ticks[3] - ticks[4], sum);
+      cpu = _linuxCpu();
       String psi = read('/proc/pressure/memory') ?? '';
       pressure =
           (double.tryParse(
@@ -160,17 +186,7 @@ class ProjectHostProbe {
                 page) >>
             20;
       }
-      final ticks = calloc<Uint32>(4);
-      final count = calloc<Uint32>()..value = 4;
-      try {
-        if (_hostStatistics(_hostPort, 3, ticks, count) == 0) {
-          final busy = ticks[0] + ticks[1] + ticks[3];
-          cpu = _cpu(busy, busy + ticks[2]);
-        }
-      } finally {
-        calloc.free(ticks);
-        calloc.free(count);
-      }
+      cpu = _macCpu();
     } else if (Platform.isWindows) {
       final probe = await runProjectTool('powershell.exe', [
         '-NoProfile',
@@ -197,7 +213,7 @@ class ProjectHostProbe {
         }
       }
     }
-    if (!Platform.isWindows && roots.isNotEmpty) {
+    if (!Platform.isWindows) {
       final ps = await runProjectTool('ps', ['-axo', 'pid=,ppid=,rss=,time=']);
       for (final line in (ps?.output ?? '').trim().split('\n')) {
         final cols = line.trim().split(RegExp(r'\s+'));
@@ -217,8 +233,10 @@ class ProjectHostProbe {
       (children[r.$2] ??= []).add((r.$1, r.$3));
     }
     final rss = <int, int>{};
+    final trees = <int, Set<int>>{};
     final owned = <int>{};
-    for (final root in roots) {
+    // Hashing, copying and Git run in or below this process, not a target's.
+    for (final root in {...roots, pid}) {
       int sum = rows.where((r) => r.$1 == root).firstOrNull?.$3 ?? 0;
       final queue = [root];
       final seen = {root};
@@ -230,7 +248,10 @@ class ProjectHostProbe {
           queue.add(child.$1);
         }
       }
-      rss[root] = sum ~/ 1024;
+      if (roots.contains(root)) {
+        rss[root] = sum ~/ 1024;
+        trees[root] = seen;
+      }
       owned.addAll(seen);
     }
     final now = _clock.elapsed;
@@ -241,16 +262,22 @@ class ProjectHostProbe {
       for (final pid in owned)
         if (cpuMillis.containsKey(pid)) pid: cpuMillis[pid]!,
     };
-    double? buildCores;
-    if (roots.isEmpty) {
-      buildCores = 0;
-    } else if (elapsed > 0 && current.keys.any(_previousCpu.containsKey)) {
+    final Map<int, int> previous = _previousCpu;
+    double used(Iterable<int> pids) {
       int busy = 0;
-      for (final entry in current.entries) {
-        busy += max(0, entry.value - (_previousCpu[entry.key] ?? 0));
+      for (final int pid in pids) {
+        busy += max(0, (current[pid] ?? 0) - (previous[pid] ?? 0));
       }
-      buildCores = (busy / elapsed).clamp(0.0, cores.toDouble());
+      return (busy / elapsed).clamp(0.0, cores.toDouble());
     }
+
+    final bool measured = elapsed > 0 && current.keys.any(previous.containsKey);
+    final double? buildCores = measured ? used(owned) : null;
+    final Map<int, double> treeCores = <int, double>{
+      if (measured)
+        for (final MapEntry<int, Set<int>> tree in trees.entries)
+          tree.key: used(tree.value),
+    };
     _previousTime = now;
     _previousCpu = current;
     return ProjectHostSample(
@@ -261,6 +288,8 @@ class ProjectHostProbe {
       cpu,
       rss,
       buildCores: buildCores,
+      treeCores: treeCores,
+      load: _loadAverage(),
       thermal: Platform.isMacOS ? _thermalState() : 0,
     );
   }
@@ -274,6 +303,21 @@ final _hostStatistics = DynamicLibrary.process()
       Int32 Function(Uint32, Int32, Pointer<Uint32>, Pointer<Uint32>),
       int Function(int, int, Pointer<Uint32>, Pointer<Uint32>)
     >('host_statistics');
+
+double? Function() _loadReader() {
+  if (Platform.isWindows) return () => null;
+  final int Function(Pointer<Double>, int) read = DynamicLibrary.process()
+      .lookupFunction<
+        Int32 Function(Pointer<Double>, Int32),
+        int Function(Pointer<Double>, int)
+      >('getloadavg');
+  return () => using((Arena arena) {
+    final Pointer<Double> average = arena<Double>();
+    return read(average, 1) == 1 ? average.value : null;
+  });
+}
+
+final double? Function() _loadAverage = _loadReader();
 
 /// macOS prints mm:ss.cc, Linux also supports dd-hh:mm:ss.
 int? projectCpuMillis(String value) {

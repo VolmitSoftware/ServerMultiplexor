@@ -1,9 +1,9 @@
 import 'dart:convert';
 
+import 'package:multiplexor/utils/terminal/popup_menu.dart';
+import 'package:multiplexor/services/monitor/monitor_menus.dart';
 import 'package:multiplexor/services/interactive_wizard.dart';
-import 'package:multiplexor/services/monitor/monitor_hitbox.dart';
 import 'package:multiplexor/services/monitor/monitor_modal.dart';
-import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:test/test.dart';
 
 Map<String, Object?> network() => <String, Object?>{
@@ -253,24 +253,17 @@ void main() {
   });
 
   test('Networks workspace action is available only when enabled locally', () {
-    Set<String> buttons({required bool networks, required bool remote}) {
-      final MonitorFrame frame = overlayModal(
-        base: MonitorFrame(
-          rows: List<String>.filled(24, ' ' * 80),
-          hitboxes: const <MonitorHitbox>[],
-        ),
-        modal: const WorkspaceModal(),
-        latest: null,
-        locked: false,
-        isolated: false,
-        networks: networks,
-        remote: remote,
-        theme: MonitorTheme.plain(),
-        columns: 80,
-        lines: 24,
-      );
-      return frame.hitboxes.map((MonitorHitbox box) => box.id).toSet();
-    }
+    Set<String> buttons({required bool networks, required bool remote}) =>
+        <String>{
+          for (final PopupItem item in workspaceMenuItems(
+            remote: remote,
+            networks: networks,
+            software: true,
+            consoles: true,
+            update: true,
+          ))
+            item.id,
+        };
 
     final String id = workspaceModalHitId(WorkspaceModalAction.networks);
     expect(buttons(networks: true, remote: false), contains(id));

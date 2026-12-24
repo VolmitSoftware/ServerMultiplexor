@@ -1,3 +1,5 @@
+import 'package:multiplexor/utils/prompt/prompt_pointer.dart';
+import 'package:multiplexor/utils/terminal/term_events.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 // Re-exports the menu library and the Ansi helpers alongside the Ui facade.
 import 'package:multiplexor/utils/user_prompt.dart';
@@ -12,46 +14,97 @@ List<MenuEntry<String>> menuEntries() => <MenuEntry<String>>[
     badgeColor: Ansi.yellow,
     detail: ':25565  active',
   ),
-  const MenuEntry<String>.separator('actions'),
   const MenuEntry<String>(
     'Create many',
     value: 'many',
     shortcut: 'm',
-    detail: 'one server per type, all at once',
+    detail: 'one server per type',
   ),
   const MenuEntry<String>(
     'Wipe everything',
     value: 'wipe',
     labelColor: Ansi.red,
-    detail: 'delete all instances across all consumers',
+    detail: 'every consumer',
   ),
 ];
 
-const String menuTitle = 'Multiplexor';
-const String menuHint =
-    '↑↓ move · enter open · Shift+R repaint · S stop · X kill · O console · esc back';
-const String menuFooter =
-    'builds  paper 4d · purpur 4d · folia 4d · canvas 4d · leaf 4d · '
-    'spigot 28d  ·  auto-refresh after 24h';
+/// [menuEntries] with a second titled section, so both become tabs.
+List<MenuEntry<String>> tabbedEntries() => <MenuEntry<String>>[
+  ...menuEntries(),
+  const MenuEntry<String>.separator('jvm'),
+  const MenuEntry<String>('Heap size', value: 'heap', detail: '6G'),
+  const MenuEntry<String>('Flag profile', value: 'flags', detail: 'aikar'),
+];
 
-/// A 256-color, unicode-glyph theme: what an interactive terminal resolves to.
+List<MenuEntry<int>> numbered(int count) => <MenuEntry<int>>[
+  for (int i = 0; i < count; i++) MenuEntry<int>('Entry $i', value: i),
+];
+
+const List<PromptKey> chips = <PromptKey>[
+  (key: 'Enter', label: 'Select', event: TermEvent(TermEventKind.enter)),
+  (key: 'Esc', label: 'Back', event: TermEvent(TermEventKind.escape)),
+];
+
+/// What an interactive terminal resolves to: 256 colors, unicode glyphs.
 MonitorTheme colorTheme() => MonitorTheme.detect(
   env: const <String, String>{'TERM': 'xterm-256color', 'LANG': 'en_US.UTF-8'},
   isTty: true,
 );
 
-/// A 16-color theme, where the selection bar has no 256-color background to
-/// fall back on.
+/// 16 colors: no fills, and a selection bar in inverse video.
 MonitorTheme basicTheme() => MonitorTheme.detect(
   env: const <String, String>{'TERM': 'xterm', 'LANG': 'en_US.UTF-8'},
   isTty: true,
 );
 
-/// The content of a framed row: everything between the vertical rules and
-/// their padding spaces.
-String inner(String row) {
-  final String plain = Ansi.strip(row);
-  return plain.substring(2, plain.length - 2);
+MenuFrame render<T>(
+  MenuList<T> list, {
+  String title = 'Multiplexor',
+  int columns = 100,
+  int lines = 40,
+  MonitorTheme? theme,
+  String? footer,
+  List<String> notes = const <String>[],
+  bool padded = false,
+  int? windowStart,
+  MenuTarget? hovered,
+}) => renderMenu<T>(
+  list,
+  title: title,
+  chips: chips,
+  columns: columns,
+  lines: lines,
+  theme: theme ?? MonitorTheme.plain(),
+  footer: footer,
+  notes: notes,
+  padded: padded,
+  windowStart: windowStart,
+  hovered: hovered,
+);
+
+/// The content of card row [row], between the borders and their padding.
+String inner(MenuFrame frame, int row) {
+  final String plain = Ansi.strip(frame.rows[row]);
+  return plain.substring(2, plain.length - 2).trimRight();
+}
+
+/// What a click on the first cell showing [text] would hit.
+MenuTarget? under(MenuFrame frame, String text) {
+  for (final (int row, String line) in frame.rows.indexed) {
+    final String plain = Ansi.strip(line);
+    final int offset = plain.indexOf(text);
+    if (offset < 0) continue;
+    final PromptPointer<MenuTarget> pointer = PromptPointer<MenuTarget>()
+      ..areas = frame.areas;
+    return pointer.at(
+      TermEvent(
+        TermEventKind.mouseDown,
+        row: row + 1,
+        col: Ansi.visibleLength(plain.substring(0, offset)) + 1,
+      ),
+    );
+  }
+  fail('"$text" is not on screen');
 }
 
 void main() {
@@ -69,55 +122,6 @@ void main() {
       expect(Ui.theme.glyphs.isAscii, isTrue);
       Ui.themeOverride = null;
       expect(identical(Ui.theme, detected), isTrue);
-    });
-  });
-
-  group('menuEntryAtRow', () {
-    const MenuWindow all4 = MenuWindow.all(4);
-
-    // Frame at row 10: 10 is the top border, 11..14 the four entries, 15 the
-    // footer, 16 the bottom border.
-    test('maps the row under the top border to the first entry', () {
-      expect(menuEntryAtRow(row: 11, frameTop: 10, window: all4), 0);
-    });
-
-    test('maps the last entry row', () {
-      expect(menuEntryAtRow(row: 14, frameTop: 10, window: all4), 3);
-    });
-
-    test('ignores the top border', () {
-      expect(menuEntryAtRow(row: 10, frameTop: 10, window: all4), isNull);
-    });
-
-    test('ignores the footer and the bottom border below the entries', () {
-      expect(menuEntryAtRow(row: 15, frameTop: 10, window: all4), isNull);
-      expect(menuEntryAtRow(row: 16, frameTop: 10, window: all4), isNull);
-    });
-
-    test('ignores rows above the frame', () {
-      expect(menuEntryAtRow(row: 9, frameTop: 10, window: all4), isNull);
-      expect(menuEntryAtRow(row: 1, frameTop: 10, window: all4), isNull);
-    });
-  });
-
-  group('menuEntryAtRow in a scrolled window', () {
-    // Entries 10..15 shown below a "more above" row, with "more below" last:
-    // row 20 is the top border, 21 the upper indicator, 22..27 the entries.
-    const MenuWindow window = MenuWindow(
-      start: 10,
-      end: 16,
-      moreAbove: true,
-      moreBelow: true,
-    );
-
-    test('offsets entry rows by the window start', () {
-      expect(menuEntryAtRow(row: 22, frameTop: 20, window: window), 10);
-      expect(menuEntryAtRow(row: 27, frameTop: 20, window: window), 15);
-    });
-
-    test('ignores the indicator rows', () {
-      expect(menuEntryAtRow(row: 21, frameTop: 20, window: window), isNull);
-      expect(menuEntryAtRow(row: 28, frameTop: 20, window: window), isNull);
     });
   });
 
@@ -247,39 +251,6 @@ void main() {
     });
   });
 
-  group('menuClearBand', () {
-    test('covers the frame from its top border to its bottom border', () {
-      expect(menuClearBand(top: 5, frameHeight: 6), (top: 5, bottom: 10));
-    });
-
-    test('is a single row for a one-row frame', () {
-      expect(menuClearBand(top: 5, frameHeight: 1), (top: 5, bottom: 5));
-    });
-  });
-
-  group('menuClearMoves', () {
-    test('walks up from the frame\'s last row and back to its first', () {
-      final ({int up, int erase, int back}) moves = menuClearMoves(
-        frameHeight: 6,
-      );
-      expect(moves.up, 5);
-      expect(moves.erase, 6);
-      expect(moves.back, 6);
-    });
-
-    test('erases as many rows as the frame is tall', () {
-      for (final int height in <int>[3, 8, 34]) {
-        final ({int up, int erase, int back}) moves = menuClearMoves(
-          frameHeight: height,
-        );
-        // Up to the top row, erase downward from there, back to the top row.
-        expect(moves.up + 1, height);
-        expect(moves.erase, height);
-        expect(moves.back, moves.erase);
-      }
-    });
-  });
-
   group('renderPromptResult', () {
     test('reports the prompt and its answer', () {
       final String line = renderPromptResult(
@@ -341,587 +312,266 @@ void main() {
     });
   });
 
-  group('clampFrameTop', () {
-    test('leaves a frame that fits where it is', () {
-      expect(
-        clampFrameTop(desiredTop: 5, frameHeight: 16, terminalLines: 27),
-        5,
+  group('renderMenu', () {
+    test('is one card with its chips in the bottom border', () {
+      final MenuFrame frame = render(
+        MenuList<String>(menuEntries(), initialIndex: 2),
+        title: 'Pick one',
+        columns: 60,
+        lines: 9,
+        footer: '3 in total',
       );
+      expect(frame.rows, <String>[
+        '┌─ Pick one ──────────────────────────────────────────────┐',
+        '│ Servers ─────────────────────────────────────────────── │',
+        '│        leaf-26.2        ◐ starting  :25565  active      │',
+        '│ ▸ [m]  Create many                  one server per type │',
+        '│        Wipe everything              every consumer      │',
+        '│ 3 in total                                              │',
+        '└─ [Enter Select] [Esc Back] ─────────────────────────────┘',
+      ]);
     });
 
-    test('lifts a frame that would run past the last row', () {
-      expect(
-        clampFrameTop(desiredTop: 20, frameHeight: 16, terminalLines: 27),
-        12,
-      );
-    });
-
-    test('pins a frame taller than the screen to the first row', () {
-      expect(
-        clampFrameTop(desiredTop: 4, frameHeight: 30, terminalLines: 27),
-        1,
-      );
-    });
-
-    test('never returns a row above the screen', () {
-      expect(
-        clampFrameTop(desiredTop: -3, frameHeight: 4, terminalLines: 27),
-        1,
-      );
-    });
-
-    test('tolerates a terminal that reports no height', () {
-      expect(clampFrameTop(desiredTop: 3, frameHeight: 4, terminalLines: 0), 1);
-    });
-  });
-
-  group('staleBandTop', () {
-    test('erases nothing while the frame stays put', () {
-      expect(
-        staleBandTop(
-          top: 12,
-          previousTop: 12,
-          frameHeight: 16,
-          displaced: false,
-          cursorAtBottom: true,
-        ),
-        12,
-      );
-    });
-
-    test('erases the rows a pushed-down frame vacated', () {
-      expect(
-        staleBandTop(
-          top: 14,
-          previousTop: 12,
-          frameHeight: 16,
-          displaced: true,
-          cursorAtBottom: false,
-        ),
-        12,
-      );
-    });
-
-    test('erases a frame height above a frame the terminal scrolled', () {
-      expect(
-        staleBandTop(
-          top: 20,
-          previousTop: 20,
-          frameHeight: 6,
-          displaced: true,
-          cursorAtBottom: true,
-        ),
-        14,
-      );
-    });
-
-    test('never erases above the first row', () {
-      expect(
-        staleBandTop(
-          top: 12,
-          previousTop: 12,
-          frameHeight: 16,
-          displaced: true,
-          cursorAtBottom: true,
-        ),
-        1,
-      );
-    });
-
-    test('erases nothing before the first repaint', () {
-      expect(
-        staleBandTop(
-          top: 5,
-          previousTop: null,
-          frameHeight: 16,
-          displaced: false,
-          cursorAtBottom: false,
-        ),
-        5,
-      );
-    });
-  });
-
-  group('staleBandBottom', () {
-    test('erases nothing below a frame that stayed put', () {
-      expect(
-        staleBandBottom(
-          top: 12,
-          previousTop: 12,
-          frameHeight: 16,
-          terminalLines: 27,
-          displaced: true,
-        ),
-        27,
-      );
-    });
-
-    test('erases the tail a frame moved up left behind', () {
-      expect(
-        staleBandBottom(
-          top: 4,
-          previousTop: 6,
-          frameHeight: 8,
-          terminalLines: 27,
-          displaced: true,
-        ),
-        13,
-      );
-    });
-
-    test('never erases past the last row', () {
-      expect(
-        staleBandBottom(
-          top: 4,
-          previousTop: 6,
-          frameHeight: 8,
-          terminalLines: 10,
-          displaced: true,
-        ),
-        10,
-      );
-    });
-  });
-
-  group('renderMenuRows in a window', () {
-    List<MenuEntry<int>> manyEntries() => <MenuEntry<int>>[
-      for (int i = 0; i < 32; i++) MenuEntry<int>('Entry $i', value: i),
-      const MenuEntry<int>('Back to dashboard', value: -1),
-    ];
-
-    test('draws only the window, with counted indicator rows', () {
-      final List<MenuEntry<int>> entries = manyEntries();
-      const MenuWindow window = MenuWindow(
-        start: 10,
-        end: 19,
-        moreAbove: true,
-        moreBelow: true,
-      );
-      final List<String> rows = renderMenuRows<int>(
-        entries,
-        selected: 12,
-        title: menuTitle,
-        hint: menuHint,
-        footer: menuFooter,
-        columns: 200,
-        theme: colorTheme(),
-        window: window,
-      );
-      expect(rows, hasLength(window.rows + 3));
-      expect(inner(rows[1]).trim(), '↑ 10 more');
-      expect(inner(rows[2]), contains('Entry 10'));
-      expect(inner(rows[10]), contains('Entry 18'));
-      expect(inner(rows[11]).trim(), '↓ 14 more');
-      expect(Ansi.strip(rows[12]), contains('builds'));
-    });
-
-    test('keeps the box as wide as the full menu while scrolling', () {
-      final List<MenuEntry<int>> entries = manyEntries();
-      final List<String> full = renderMenuRows<int>(
-        entries,
-        selected: 0,
-        title: menuTitle,
-        hint: 'esc back',
-        footer: null,
-        columns: 200,
-        theme: colorTheme(),
-      );
-      final List<String> windowed = renderMenuRows<int>(
-        entries,
-        selected: 0,
-        title: menuTitle,
-        hint: 'esc back',
-        footer: null,
-        columns: 200,
-        theme: colorTheme(),
-        window: const MenuWindow(start: 0, end: 5, moreBelow: true),
-      );
-      expect(
-        Ansi.visibleLength(windowed.first),
-        Ansi.visibleLength(full.first),
-      );
-      expect(inner(windowed[6]).trim(), '↓ 28 more');
-    });
-
-    test('uses ascii arrows without unicode glyphs', () {
-      final List<String> rows = renderMenuRows<int>(
-        manyEntries(),
-        selected: 0,
-        title: menuTitle,
-        hint: 'esc back',
-        footer: null,
-        columns: 200,
+    test('draws with ascii glyphs when unicode is unavailable', () {
+      final MenuFrame frame = render(
+        MenuList<String>(const <MenuEntry<String>>[
+          MenuEntry<String>('alpha', value: 'a'),
+        ]),
+        title: 'Pick one',
+        lines: 5,
         theme: MonitorTheme.plainAscii(),
-        window: const MenuWindow(start: 0, end: 5, moreBelow: true),
       );
-      expect(inner(rows[6]).trim(), 'v 28 more');
-    });
-  });
-
-  group('renderMenuRows with wide text', () {
-    test('aligns columns by terminal width, not code units', () {
-      final List<String> rows = renderMenuRows<String>(
-        <MenuEntry<String>>[
-          const MenuEntry<String>('生存服务器', value: 'a', detail: 'detail'),
-          const MenuEntry<String>('lobby', value: 'b', detail: 'detail'),
-        ],
-        selected: 0,
-        title: menuTitle,
-        hint: 'esc back',
-        footer: null,
-        columns: 200,
-        theme: colorTheme(),
-      );
-      final int width = Ansi.visibleLength(rows.first);
-      for (final String row in rows) {
-        expect(Ansi.visibleLength(row), width);
-      }
-      String beforeDetail(String row) {
-        final String text = inner(row);
-        return text.substring(0, text.indexOf('detail'));
-      }
-
-      expect(
-        Ansi.visibleLength(beforeDetail(rows[1])),
-        Ansi.visibleLength(beforeDetail(rows[2])),
-      );
-    });
-  });
-
-  group('renderMenuRows', () {
-    test('separates the menu surface from its heading and shortcuts', () {
-      final List<MenuEntry<String>> entries = menuEntries();
-      final List<String> rows = renderMenuRows<String>(
-        entries,
-        selected: 1,
-        title: menuTitle,
-        hint: menuHint,
-        footer: null,
-        columns: 140,
-        theme: colorTheme(),
-      );
-      expect(rows, hasLength(entries.length + 2));
-      expect(rows.first, contains(colorTheme().canvas));
-      expect(rows.last, contains(colorTheme().canvas));
-      for (final String row in rows.sublist(1, rows.length - 1)) {
-        expect(Ansi.strip(row), startsWith('  '));
-        expect(Ansi.strip(row), endsWith('  '));
-        expect(
-          row,
-          anyOf(
-            contains(colorTheme().panel),
-            contains(colorTheme().selectionBar),
-          ),
-        );
-      }
+      expect(frame.rows, <String>[
+        '+- Pick one -------------------------------------+',
+        '| >  alpha                                       |',
+        '+- [Enter Select] [Esc Back] --------------------+',
+      ]);
     });
 
-    test(
-      'spaced menu rows use one click target per option, skipping headings',
-      () {
-        final entries = menuEntries();
-        final window = MenuWindow.all(entries.length);
-        for (final (slots, height) in [(5, 1), (10, 2), (20, 3)]) {
-          expect(menuItemHeight(entries.length, 3, slots), height);
-          final rows = renderMenuRows(
-            entries,
-            selected: 1,
-            title: menuTitle,
-            hint: menuHint,
-            footer: null,
-            columns: 76,
-            theme: colorTheme(),
-            itemHeight: height,
-          );
-          expect(rows.length, 4 + 3 * height);
-          int? at(int offset) => menuEntryAtRow(
-            row: 7 + offset,
-            frameTop: 7,
-            window: window,
-            entries: entries,
-            itemHeight: height,
-          );
-          for (int y = 2; y < 2 + height; y++) {
-            expect(at(y), 1);
-            expect(rows[y], contains(colorTheme().selectionBar));
-          }
-          expect(at(2 + height), 2);
-          expect(at(3 + height), 3);
-          expect(at(rows.length - 2), 4);
-          expect(at(rows.length - 1), isNull);
-        }
-      },
-    );
-
-    test('inlays the uppercased menu title in the top border', () {
-      final List<String> rows = renderMenuRows<String>(
-        menuEntries(),
-        selected: 1,
-        title: menuTitle,
-        hint: menuHint,
-        footer: null,
-        columns: 140,
-        theme: colorTheme(),
-      );
-      expect(Ansi.strip(rows.first), contains('MULTIPLEXOR'));
-      expect(rows.first, contains(colorTheme().textStrong));
-    });
-
-    test('inlays the hint in the bottom border instead of its own row', () {
-      final List<MenuEntry<String>> entries = menuEntries();
-      final List<String> rows = renderMenuRows<String>(
-        entries,
-        selected: 1,
-        title: menuTitle,
-        hint: menuHint,
-        footer: null,
-        columns: 140,
-        theme: colorTheme(),
-      );
-      expect(Ansi.strip(rows.last), contains('enter open'));
-      // The hint lives in the border, so no entry row repeats it.
-      for (final String row in rows.sublist(1, rows.length - 1)) {
-        expect(Ansi.strip(row), isNot(contains('enter open')));
-      }
-    });
-
-    test('keeps the footer as the last content row above the border', () {
-      final List<MenuEntry<String>> entries = menuEntries();
-      final List<String> rows = renderMenuRows<String>(
-        entries,
-        selected: 1,
-        title: menuTitle,
-        hint: menuHint,
-        footer: menuFooter,
-        columns: 140,
-        theme: colorTheme(),
-      );
-      expect(rows, hasLength(entries.length + 3));
-      expect(Ansi.strip(rows[rows.length - 2]), contains('auto-refresh'));
-      expect(rows[rows.length - 2], contains(colorTheme().panel));
-      expect(rows.last, contains(colorTheme().canvas));
-    });
-
-    // A row that reaches the final column soft-wraps into a second terminal
-    // line, which pushes every later row down and desynchronises the in-place
-    // repaint. Leaving the last column empty is what keeps a frame exactly
-    // [rows.length] terminal rows tall.
-    test('keeps every row clear of the last column', () {
-      for (final int columns in <int>[12, 24, 40, 80, 103, 104, 200]) {
-        final List<String> rows = renderMenuRows<String>(
-          menuEntries(),
-          selected: 1,
-          title: menuTitle,
-          hint: menuHint,
-          footer: menuFooter,
-          columns: columns,
-          theme: colorTheme(),
-        );
-        for (final String row in rows) {
-          expect(
-            Ansi.visibleLength(row),
-            lessThanOrEqualTo(columns - 1),
-            reason: 'row "${Ansi.strip(row)}" fills a $columns-column terminal',
-          );
-        }
-      }
-    });
-
-    test('renders every row at the same width so the box lines up', () {
-      for (final int columns in <int>[12, 24, 40, 80, 200]) {
-        final List<String> rows = renderMenuRows<String>(
-          menuEntries(),
-          selected: 1,
-          title: menuTitle,
-          hint: menuHint,
-          footer: menuFooter,
-          columns: columns,
-          theme: colorTheme(),
-        );
-        final Set<int> widths = rows.map(Ansi.visibleLength).toSet();
-        expect(widths, hasLength(1), reason: 'ragged box at $columns columns');
-      }
-    });
-
-    test('paints the selected row as a bar inside the frame', () {
-      final List<String> rows = renderMenuRows<String>(
-        menuEntries(),
-        selected: 1,
-        title: menuTitle,
-        hint: menuHint,
-        footer: menuFooter,
-        columns: 140,
-        theme: colorTheme(),
-      );
-      expect(rows[2], contains(Ansi.bgHighlight));
-      // Re-asserted after every inner reset, or the bar would break up.
-      expect(rows[2], contains('${Ansi.reset}${Ansi.bgHighlight}'));
-      // Erase-to-EOL would paint over the right-hand border.
-      expect(rows[2], isNot(contains(Ansi.eraseToEnd)));
-      expect(rows[4], isNot(contains(Ansi.bgHighlight)));
-    });
-
-    test('falls back to inverse video for the bar at basic depth', () {
-      final List<String> rows = renderMenuRows<String>(
-        menuEntries(),
-        selected: 1,
-        title: menuTitle,
-        hint: menuHint,
-        footer: menuFooter,
-        columns: 140,
-        theme: basicTheme(),
-      );
-      expect(rows[2], contains(Ansi.inverse));
-      expect(rows[2], isNot(contains(Ansi.bgHighlight)));
-      expect(rows[4], isNot(contains(Ansi.inverse)));
-    });
-
-    test('accents the shortcut chip on the selected row only', () {
-      final MonitorTheme theme = colorTheme();
-      final List<MenuEntry<String>> entries = <MenuEntry<String>>[
-        const MenuEntry<String>('first', value: 'a', shortcut: 'f'),
-        const MenuEntry<String>('second', value: 'b', shortcut: 's'),
+    test('keeps its rows even and inside the terminal at every size', () {
+      final List<MenuList<Object?>> menus = <MenuList<Object?>>[
+        MenuList<String>(tabbedEntries()),
+        MenuList<int>(numbered(40), initialIndex: 25),
+        MenuList<int>(numbered(40))
+          ..openFilter()
+          ..edit(const TermEvent(TermEventKind.char, char: '3')),
+        MenuList<String>(<MenuEntry<String>>[
+          MenuEntry<String>('生存服务器' * 12, detail: 'détail 界'),
+          const MenuEntry<String>('lobby', detail: 'short'),
+        ]),
       ];
-      final List<String> rows = renderMenuRows<String>(
-        entries,
-        selected: 0,
-        title: menuTitle,
-        hint: 'esc back',
-        footer: null,
-        columns: 80,
+      final List<MonitorTheme> themes = <MonitorTheme>[
+        colorTheme(),
+        basicTheme(),
+        MonitorTheme.plain(),
+        MonitorTheme.plainAscii(),
+      ];
+      for (final (int, int) size in <(int, int)>[
+        (26, 7),
+        (59, 20),
+        (79, 24),
+        (139, 44),
+      ]) {
+        for (final MenuList<Object?> menu in menus) {
+          for (final MonitorTheme theme in themes) {
+            final MenuFrame frame = render(
+              menu,
+              columns: size.$1,
+              lines: size.$2,
+              theme: theme,
+              footer: 'paper 4d · purpur 4d · folia 4d · spigot 28d',
+              notes: const <String>['Review'],
+              padded: true,
+            );
+            final String reason = '$size ${theme.depth.name}';
+            expect(
+              frame.rows.map(Ansi.visibleLength).toSet(),
+              hasLength(1),
+              reason: reason,
+            );
+            expect(
+              Ansi.visibleLength(frame.rows.first),
+              lessThanOrEqualTo(size.$1),
+              reason: reason,
+            );
+            expect(
+              frame.rows.length,
+              lessThanOrEqualTo(size.$2),
+              reason: reason,
+            );
+            if (theme.depth == ColorDepth.none) {
+              expect(frame.rows.join(), isNot(contains('\x1B')));
+            }
+          }
+        }
+      }
+    });
+
+    test('shows a window of a long menu with counted markers', () {
+      final MenuFrame frame = render(
+        MenuList<int>(numbered(9), initialIndex: 4),
+        lines: 7,
+      );
+      expect(
+        <String>[for (int row = 1; row < 6; row++) inner(frame, row)],
+        <String>[
+          '↑ 3 more',
+          '   Entry 3',
+          '▸  Entry 4',
+          '   Entry 5',
+          '↓ 3 more',
+        ],
+      );
+      expect(under(frame, '3 more'), isNull);
+      expect(under(frame, 'Entry 5'), (part: MenuPart.entry, index: 5));
+    });
+
+    test('gives an entry the rows it has to spare, all clickable', () {
+      final MenuFrame frame = render(
+        MenuList<String>(menuEntries(), initialIndex: 2),
+        lines: 40,
+        theme: colorTheme(),
+      );
+      for (int row = 5; row < 8; row++) {
+        expect(frame.rows[row], contains(colorTheme().selectionBar));
+        expect(
+          frame.areas
+              .singleWhere(
+                (PromptArea<MenuTarget> area) =>
+                    area.row == row && area.target.part == MenuPart.entry,
+              )
+              .target
+              .index,
+          2,
+        );
+      }
+      expect(under(frame, 'Servers'), isNull);
+    });
+
+    test('adds blank rows only when every entry still fits', () {
+      List<String> rows(int lines) => render(
+        MenuList<int>(numbered(5)),
+        lines: lines,
+        footer: '5 left',
+        notes: const <String>['Review'],
+        padded: true,
+      ).rows;
+      expect(rows(9), hasLength(9));
+      expect(Ansi.strip(rows(9)[1]), contains('Review'));
+      expect(rows(13), hasLength(13));
+      expect(rows(13)[1].substring(1, 40).trim(), isEmpty);
+    });
+
+    test('paints the selected row as one bar', () {
+      final MonitorTheme theme = colorTheme();
+      final MenuFrame frame = render(
+        MenuList<String>(menuEntries()),
+        lines: 9,
         theme: theme,
       );
-      expect(rows[1], contains('${theme.accent}f'));
-      expect(rows[2], contains('${theme.faint}s'));
-      expect(rows[2], isNot(contains('${theme.accent}s')));
+      // Re-asserted after every inner reset, or the bar would break up.
+      expect(
+        frame.rows[2],
+        contains('${Ansi.reset}${theme.selectionBar}${theme.text}'),
+      );
+      expect(frame.rows[3], isNot(contains(theme.selectionBar)));
     });
 
-    test('renders labelled separators as inlaid rules', () {
-      final List<String> rows = renderMenuRows<String>(
-        menuEntries(),
-        selected: 1,
-        title: menuTitle,
-        hint: menuHint,
-        footer: menuFooter,
-        columns: 140,
-        theme: colorTheme(),
+    test('uses inverse video for the bar at 16 colors', () {
+      final MenuFrame frame = render(
+        MenuList<String>(menuEntries()),
+        lines: 9,
+        theme: basicTheme(),
       );
-      expect(inner(rows[1]), startsWith('── SERVERS ──'));
-      expect(inner(rows[3]), startsWith('── ACTIONS ──'));
-      // The rule fills the frame.
-      expect(inner(rows[1]), endsWith('─'));
+      expect(frame.rows[2], contains(Ansi.inverse));
+      expect(frame.rows[3], isNot(contains(Ansi.inverse)));
     });
 
-    test('renders unlabelled separators as a full-width rule', () {
-      final List<String> rows = renderMenuRows<String>(
-        <MenuEntry<String>>[
-          const MenuEntry<String>('first', value: 'a'),
-          const MenuEntry<String>.separator(),
-          const MenuEntry<String>('second', value: 'b'),
-        ],
-        selected: 0,
-        title: menuTitle,
-        hint: 'esc back',
-        footer: null,
-        columns: 80,
-        theme: colorTheme(),
+    test('aligns details past wide labels', () {
+      final MenuFrame frame = render(
+        MenuList<int>(const <MenuEntry<int>>[
+          MenuEntry<int>('生存服务器', detail: 'detail'),
+          MenuEntry<int>('lobby', detail: 'detail'),
+        ]),
+        lines: 6,
       );
-      final String rule = inner(rows[2]);
-      expect(rule, matches(RegExp(r'^─+$')));
-      expect(rule.length, inner(rows[1]).length);
-    });
-
-    test('aligns details past the widest label and badge', () {
-      final List<String> rows = renderMenuRows<String>(
-        menuEntries(),
-        selected: 1,
-        title: menuTitle,
-        hint: menuHint,
-        footer: menuFooter,
-        columns: 200,
-        theme: colorTheme(),
-      );
-      final int badgeRowDetail = inner(rows[2]).indexOf(':25565');
-      final int plainRowDetail = inner(rows[4]).indexOf('one server');
-      expect(badgeRowDetail, greaterThan(0));
-      expect(badgeRowDetail, plainRowDetail);
-    });
-
-    test('omits the hotkey column when no entry has a shortcut', () {
-      final List<String> rows = renderMenuRows<String>(
-        <MenuEntry<String>>[
-          const MenuEntry<String>('first', value: 'a'),
-          const MenuEntry<String>('second', value: 'b'),
-        ],
-        selected: 0,
-        title: menuTitle,
-        hint: 'esc back',
-        footer: null,
-        columns: 80,
-        theme: colorTheme(),
-      );
-      // Marker column, no hotkey chip column, then the label.
-      expect(inner(rows[2]).trimRight(), '   second');
-    });
-
-    test('emits no escape bytes at all with a colorless theme', () {
-      final List<String> rows = renderMenuRows<String>(
-        menuEntries(),
-        selected: 1,
-        title: menuTitle,
-        hint: menuHint,
-        footer: menuFooter,
-        columns: 140,
-        theme: MonitorTheme.plain(),
-      );
-      for (final String row in rows) {
-        expect(row, isNot(contains('\x1B')));
+      int column(int row) {
+        final String text = inner(frame, row);
+        return Ansi.visibleLength(text.substring(0, text.indexOf('detail')));
       }
+
+      expect(column(1), column(2));
     });
 
-    test('renders a structurally plain box at colour depth none', () {
-      final List<String> rows = renderMenuRows<String>(
-        <MenuEntry<String>>[
-          const MenuEntry<String>.separator('group'),
-          const MenuEntry<String>(
-            'alpha',
-            value: 'a',
-            shortcut: 'a',
-            detail: 'first',
-          ),
-          const MenuEntry<String>('beta', value: 'b'),
-        ],
-        selected: 1,
-        title: 'Pick one',
-        hint: 'esc back',
-        footer: null,
-        columns: 41,
-        theme: MonitorTheme.plain(),
+    test('marks a checkbox apart from its label', () {
+      final MenuFrame frame = render(
+        MenuList<int>(const <MenuEntry<int>>[
+          MenuEntry<int>('paper', checked: true),
+          MenuEntry<int>('folia', checked: false),
+        ]),
+        lines: 6,
       );
-      expect(rows, <String>[
-        '┌─ PICK ONE ──────────┐',
-        '│ ── GROUP ────────── │',
-        '│ ▸ [a]  alpha  first │',
-        '│        beta         │',
-        '└─ esc back ──────────┘',
-      ]);
+      expect(inner(frame, 1), '▸  [x] paper');
+      expect(inner(frame, 2), '   [ ] folia');
+    });
+  });
+
+  group('renderMenu with tabs', () {
+    test('shows the headings as tabs and only the active section', () {
+      final MenuList<String> list = MenuList<String>(tabbedEntries());
+      final MenuFrame frame = render(list, lines: 9);
+      expect(inner(frame, 1), '[Servers]  JVM');
+      expect(inner(frame, 2), matches(RegExp(r'^─+$')));
+      expect(frame.rows.join(), isNot(contains('Heap size')));
+      expect(under(frame, 'JVM'), (part: MenuPart.tab, index: 1));
     });
 
-    test('draws the box with ascii glyphs when unicode is unavailable', () {
-      final List<String> rows = renderMenuRows<String>(
-        <MenuEntry<String>>[const MenuEntry<String>('alpha', value: 'a')],
-        selected: 0,
-        title: 'Pick one',
-        hint: 'esc back',
-        footer: null,
-        columns: 41,
-        theme: MonitorTheme.plainAscii(),
+    test('keeps its size on every tab', () {
+      final MenuList<String> list = MenuList<String>(tabbedEntries());
+      final List<String> first = render(list).rows;
+      final List<String> second = render(list..stepTab(1)).rows;
+      expect(second, hasLength(first.length));
+      expect(second.first, first.first);
+      expect(second.join(), contains('Heap size'));
+    });
+
+    test('gives up the rule below them on a short terminal', () {
+      final MenuFrame frame = render(
+        MenuList<String>(tabbedEntries()),
+        lines: 5,
       );
-      expect(rows, <String>[
-        '+- PICK ONE --+',
-        '| >  alpha    |',
-        '+- esc back --+',
-      ]);
+      expect(frame.rows, hasLength(5));
+      expect(inner(frame, 1), '[Servers]  JVM');
+      expect(inner(frame, 2), contains('leaf-26.2'));
+    });
+  });
+
+  group('renderMenu with a filter', () {
+    test('has a field that opens it', () {
+      final MenuFrame frame = render(MenuList<int>(numbered(12)), lines: 16);
+      expect(frame.rows, hasLength(16));
+      expect(inner(frame, 14), '   Entry 11');
+      expect(inner(frame, 1), ' / Filter');
+      expect(under(frame, 'Filter'), (part: MenuPart.filter, index: 0));
+    });
+
+    test('shows the query and how many entries match', () {
+      final MenuList<int> list = MenuList<int>(numbered(12))..openFilter();
+      final int height = render(list, lines: 16).rows.length;
+      list.edit(const TermEvent(TermEventKind.char, char: '1'));
+      final MenuFrame frame = render(list, lines: 16);
+      expect(inner(frame, 1), matches(RegExp(r'^ / 1_ +3$')));
+      expect(inner(frame, 2), isEmpty);
+      expect(inner(frame, 3), '▸  Entry 1');
+      expect(inner(frame, 5), '   Entry 11');
+      expect(frame.rows, hasLength(height));
+    });
+
+    test('says when nothing matches', () {
+      final MenuList<int> list = MenuList<int>(numbered(12))
+        ..openFilter()
+        ..edit(const TermEvent(TermEventKind.char, char: 'z'));
+      expect(inner(render(list), 3), ' No matches');
     });
   });
 }

@@ -2,7 +2,7 @@ import 'package:multiplexor/models/consumer_profile.dart';
 import 'package:multiplexor/services/interactive_wizard.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_credential.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_create_push.dart';
-import 'package:multiplexor/services/monitor/monitor_keymap.dart';
+import 'package:multiplexor/services/monitor/monitor_operations.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_models.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_errors.dart';
 import 'package:multiplexor/services/pterodactyl/pterodactyl_profile.dart';
@@ -73,7 +73,6 @@ void main() {
           RemoteTransferDestination.linked,
           RemoteTransferDestination.existing,
           RemoteTransferDestination.createNew,
-          RemoteTransferDestination.done,
         ],
       );
     });
@@ -81,14 +80,13 @@ void main() {
     test('does not offer dead-end target choices', () {
       expect(
         remoteTransferDestinations(hasLink: false, hasProfiles: false),
-        <RemoteTransferDestination>[RemoteTransferDestination.done],
+        isEmpty,
       );
       expect(
         remoteTransferDestinations(hasLink: false, hasProfiles: true),
         <RemoteTransferDestination>[
           RemoteTransferDestination.existing,
           RemoteTransferDestination.createNew,
-          RemoteTransferDestination.done,
         ],
       );
     });
@@ -565,68 +563,44 @@ void main() {
     });
   });
 
-  group('Remote quick-action runtime policy', () {
-    test('offline restart starts instead', () {
+  group('Remote power signal', () {
+    test('restarting an offline server starts it', () {
       expect(
-        remoteQuickActionEffect(
-          action: MonitorAction.restart,
-          currentState: ' OFFLINE ',
-        ),
-        RemoteQuickActionEffect.start,
+        remotePowerSignal(MonitorCommand.restart, currentState: ' OFFLINE '),
+        PterodactylPowerSignal.start,
       );
     });
 
-    test('offline stop and kill are no-ops', () {
-      for (final MonitorAction action in <MonitorAction>[
-        MonitorAction.stop,
-        MonitorAction.kill,
+    test('stopping or killing an offline server sends nothing', () {
+      for (final MonitorCommand command in <MonitorCommand>[
+        MonitorCommand.stop,
+        MonitorCommand.kill,
       ]) {
         expect(
-          remoteQuickActionEffect(action: action, currentState: 'offline'),
-          RemoteQuickActionEffect.none,
-          reason: action.name,
+          remotePowerSignal(command, currentState: 'offline'),
+          isNull,
+          reason: command.name,
         );
       }
     });
 
-    test('offline console still attaches so logs can be read', () {
+    test('a live server gets every signal except start', () {
       expect(
-        remoteQuickActionEffect(
-          action: MonitorAction.console,
-          currentState: 'offline',
-        ),
-        RemoteQuickActionEffect.console,
-      );
-    });
-
-    test('live shortcuts preserve their requested effects', () {
-      expect(
-        remoteQuickActionEffect(
-          action: MonitorAction.restart,
-          currentState: 'running',
-        ),
-        RemoteQuickActionEffect.restart,
-      );
-      expect(
-        remoteQuickActionEffect(
-          action: MonitorAction.stop,
-          currentState: 'running',
-        ),
-        RemoteQuickActionEffect.stop,
-      );
-      expect(
-        remoteQuickActionEffect(
-          action: MonitorAction.kill,
-          currentState: 'running',
-        ),
-        RemoteQuickActionEffect.kill,
-      );
-      expect(
-        remoteQuickActionEffect(
-          action: MonitorAction.console,
-          currentState: 'running',
-        ),
-        RemoteQuickActionEffect.console,
+        <PterodactylPowerSignal?>[
+          for (final MonitorCommand command in <MonitorCommand>[
+            MonitorCommand.start,
+            MonitorCommand.restart,
+            MonitorCommand.stop,
+            MonitorCommand.kill,
+          ])
+            remotePowerSignal(command, currentState: 'running'),
+        ],
+        <PterodactylPowerSignal?>[
+          null,
+          PterodactylPowerSignal.restart,
+          PterodactylPowerSignal.stop,
+          PterodactylPowerSignal.kill,
+        ],
       );
     });
   });
@@ -788,38 +762,12 @@ void main() {
 
     test('start and live power actions retain only actionable states', () {
       expect(
-        _ids(
-          remoteBulkTargets(
-            fleet: fleet,
-            action: RemoteBulkAction.start,
-            scope: RemoteBulkTargetScope.all,
-          ),
-        ),
+        _ids(remoteBulkTargets(fleet: fleet, action: RemoteBulkAction.start)),
         <String>['offline1'],
       );
       expect(
-        _ids(
-          remoteBulkTargets(
-            fleet: fleet,
-            action: RemoteBulkAction.restart,
-            scope: RemoteBulkTargetScope.all,
-          ),
-        ),
+        _ids(remoteBulkTargets(fleet: fleet, action: RemoteBulkAction.restart)),
         <String>['running1', 'starting'],
-      );
-    });
-
-    test('selected scope follows the dashboard selection exactly', () {
-      expect(
-        _ids(
-          remoteBulkTargets(
-            fleet: fleet,
-            action: RemoteBulkAction.delete,
-            scope: RemoteBulkTargetScope.selected,
-            selectedIdentifier: 'RUNNING1',
-          ),
-        ),
-        <String>['running1'],
       );
     });
 
@@ -828,11 +776,7 @@ void main() {
       () {
         expect(
           _ids(
-            remoteBulkTargets(
-              fleet: fleet,
-              action: RemoteBulkAction.reinstall,
-              scope: RemoteBulkTargetScope.all,
-            ),
+            remoteBulkTargets(fleet: fleet, action: RemoteBulkAction.reinstall),
           ),
           <String>[
             'offline1',
@@ -843,16 +787,6 @@ void main() {
             'install1',
             'unknown1',
           ],
-        );
-        expect(
-          _ids(
-            remoteBulkTargets(
-              fleet: fleet,
-              action: RemoteBulkAction.delete,
-              scope: RemoteBulkTargetScope.running,
-            ),
-          ),
-          <String>['running1', 'starting', 'suspend1', 'maintain'],
         );
       },
     );
@@ -890,17 +824,14 @@ void main() {
     test('zero-server panels offer egg creation instead of dead-ending', () {
       expect(
         remoteCreateSources(hasPanelEggs: true, hasTemplates: false),
-        <RemoteCreateSource>[
-          RemoteCreateSource.panelEgg,
-          RemoteCreateSource.done,
-        ],
+        <RemoteCreateSource>[RemoteCreateSource.panelEgg],
       );
     });
 
     test('a truly empty catalog has no synthetic credential-repair source', () {
       expect(
         remoteCreateSources(hasPanelEggs: false, hasTemplates: false),
-        <RemoteCreateSource>[RemoteCreateSource.done],
+        isEmpty,
       );
     });
 
@@ -916,10 +847,7 @@ void main() {
           hasPanelEggs: remoteCreateUsableEggs(catalog).isNotEmpty,
           hasTemplates: catalog.templates.isNotEmpty,
         ),
-        <RemoteCreateSource>[
-          RemoteCreateSource.cloneExisting,
-          RemoteCreateSource.done,
-        ],
+        <RemoteCreateSource>[RemoteCreateSource.cloneExisting],
       );
       expect(
         remoteCreatePartialEggInventoryNote(catalog),
@@ -935,7 +863,6 @@ void main() {
         <RemoteCreateSource>[
           RemoteCreateSource.panelEgg,
           RemoteCreateSource.cloneExisting,
-          RemoteCreateSource.done,
         ],
       );
     });
@@ -953,10 +880,7 @@ void main() {
           hasPanelEggs: remoteCreateUsableEggs(catalog).isNotEmpty,
           hasTemplates: catalog.templates.isNotEmpty,
         ),
-        <RemoteCreateSource>[
-          RemoteCreateSource.panelEgg,
-          RemoteCreateSource.done,
-        ],
+        <RemoteCreateSource>[RemoteCreateSource.panelEgg],
       );
     });
 

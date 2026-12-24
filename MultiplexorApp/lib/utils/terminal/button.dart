@@ -1,6 +1,5 @@
-/// Button-chip rendering for the interactive monitor dashboard: a single
-/// `[ LABEL ]` chip in any of its interaction states, and a row layout that
-/// packs chips left to right and reports where each one landed.
+/// Buttons for the full-screen views: one-row chips, three-row dialog
+/// buttons, and the layouts that place them and report where each one landed.
 ///
 /// Everything in this library is pure: no clock reads, no IO, no mutation.
 library;
@@ -20,6 +19,8 @@ class ButtonSpec {
     this.shortcut,
     this.danger = false,
     this.enabled = true,
+    this.menu = false,
+    this.on,
   });
 
   final String id;
@@ -28,55 +29,78 @@ class ButtonSpec {
   final bool danger;
   final bool enabled;
 
-  String get displayLabel =>
-      shortcut == null ? label : '${shortcut!.toUpperCase()} $label';
+  /// Opens a dropdown.
+  final bool menu;
 
-  String labelFor({required bool showShortcut}) =>
-      showShortcut ? displayLabel : label;
+  /// The state of a toggle, null for a plain button.
+  final bool? on;
 }
 
-/// Renders [label] as a `[ LABEL ]` chip in [state], with zero background
-/// SGR codes at any color depth and identical plain text at
-/// [ColorDepth.none]. Visible width is always `label.length + 4`.
-///
-/// Tone composition:
-/// - [ButtonState.normal]: the brackets are painted [MonitorTheme.frame]
-///   and the label is painted [MonitorTheme.text] (or [MonitorTheme.danger]
-///   when [danger] is true).
-/// - [ButtonState.hover]: the whole chip is painted [MonitorTheme.accent]
-///   (or [MonitorTheme.danger] when [danger] is true) plus
-///   [MonitorTheme.bold].
-/// - [ButtonState.pressed]: the whole chip is painted
-///   [MonitorTheme.textStrong] plus [MonitorTheme.bold], regardless of
-///   [danger] — the press flash is uniform.
-/// - [ButtonState.disabled]: the whole chip is painted [MonitorTheme.faint],
-///   regardless of [danger].
-String renderButton({
-  required String label,
-  required MonitorTheme theme,
+/// Columns [button] takes as a chip.
+int chipWidth(
+  ButtonSpec button,
+  MonitorTheme theme, {
+  bool showShortcut = true,
+}) => Ansi.visibleLength(_chipText(button, theme, showShortcut)) + 2;
+
+/// The label of [button] with its toggle mark and dropdown arrow.
+String buttonLabel(ButtonSpec button, MonitorTheme theme) {
+  final MonitorGlyphs glyphs = theme.glyphs;
+  final bool? on = button.on;
+  return '${on == null ? '' : '${on ? glyphs.bulletOn : glyphs.bulletOff} '}'
+      '${button.label}${button.menu ? ' ${glyphs.dropdown}' : ''}';
+}
+
+String _chipText(ButtonSpec button, MonitorTheme theme, bool showShortcut) =>
+    '${showShortcut && button.shortcut != null ? '${button.shortcut} ' : ''}'
+    '${buttonLabel(button, theme)}';
+
+/// Renders [button] as a one-row chip: a filled ` key Label ` block, or
+/// `[key Label]` in a theme without background fills. Both take the same
+/// columns.
+String renderChip(
+  ButtonSpec button,
+  MonitorTheme theme, {
   ButtonState state = ButtonState.normal,
-  bool danger = false,
+  bool primary = false,
+  bool showShortcut = true,
 }) {
-  const String open = '[ ';
-  const String close = ' ]';
-  switch (state) {
-    case ButtonState.normal:
-      final String labelTone = danger ? theme.danger : theme.text;
-      return '${theme.paint(open, theme.frame)}'
-          '${theme.paint(label, labelTone)}'
-          '${theme.paint(close, theme.frame)}';
-    case ButtonState.hover:
-      final String chipTone =
-          '${theme.bold}${danger ? theme.danger : theme.accent}';
-      return theme.paint('$open$label$close', chipTone);
-    case ButtonState.pressed:
-      return theme.paint(
-        '$open$label$close',
-        '${theme.bold}${theme.textStrong}',
-      );
-    case ButtonState.disabled:
-      return theme.paint('$open$label$close', theme.faint);
+  final String text = _chipText(button, theme, showShortcut);
+  final bool filled = theme.alternateRow.isNotEmpty;
+  final String open = filled ? ' ' : '[';
+  final String close = filled ? ' ' : ']';
+  if (state == ButtonState.disabled) {
+    final String chip = theme.paint('$open$text$close', theme.faint);
+    return filled ? theme.surface(chip, theme.alternateRow) : chip;
   }
+  if (state == ButtonState.pressed ||
+      primary && filled && state == ButtonState.normal) {
+    return theme.paint(
+      '$open$text$close',
+      '${theme.bold}${theme.primaryButton}',
+    );
+  }
+  final bool hot = state == ButtonState.hover;
+  final String key = showShortcut && button.shortcut != null
+      ? theme.paint('${button.shortcut} ', '${theme.bold}${theme.accent}')
+      : '';
+  final String ink = button.danger
+      ? theme.danger
+      : hot || primary
+      ? theme.textStrong
+      : button.on == true
+      ? theme.accent
+      : theme.text;
+  final String label = theme.paint(
+    buttonLabel(button, theme),
+    hot || primary ? '${theme.bold}$ink' : ink,
+  );
+  final String chip =
+      '${theme.paint(open, theme.frame)}$key$label'
+      '${theme.paint(close, theme.frame)}';
+  return hot
+      ? theme.surface(chip, theme.selectionBar)
+      : theme.surface(chip, theme.alternateRow);
 }
 
 /// Where one placed chip landed within a [ButtonRowRender.row]: half-open
@@ -93,8 +117,8 @@ class ButtonSpan {
   final int colEnd;
 }
 
-/// The result of [layoutButtonRow]: the rendered [row] text and a [ButtonSpan]
-/// for every clickable chip placed within it.
+/// A row of placed buttons: the rendered [row] text and a [ButtonSpan] for
+/// every clickable one within it.
 class ButtonRowRender {
   const ButtonRowRender({required this.row, required this.spans});
 
@@ -123,74 +147,96 @@ ButtonState buttonStateFor(
   return ButtonState.normal;
 }
 
-/// Lays [buttons] out left to right into a single row exactly [width]
-/// visible columns wide: `[indent]` leading spaces, each chip from
-/// [renderButton], and `[gap]` spaces between consecutive chips.
-///
-/// A button whose chip would not fully fit within [width] is dropped whole
-/// — never clipped mid-chip — along with every button after it, since a
-/// left-to-right pack only ever runs out of room on the right. A disabled
-/// button is still rendered (in its faint state) but never gets a
-/// [ButtonSpan], since it is not clickable. [hoveredId] and [pressedId]
-/// select the rendered state of the chip whose id matches; a press wins over
-/// a hover on the same id.
+/// Lays [buttons] out left to right as chips, in a row no wider than
+/// [width]. When they do not all fit, the shortcuts go first, then whole
+/// chips from the end. A disabled chip gets no [ButtonSpan].
+ButtonRowRender layoutChips({
+  required List<ButtonSpec> buttons,
+  required int width,
+  required MonitorTheme theme,
+  String? hoveredId,
+  String? pressedId,
+  String? primaryId,
+  bool showShortcuts = true,
+  int gap = 1,
+}) {
+  int total(bool keys) => buttons.fold(
+    -gap,
+    (int sum, ButtonSpec button) =>
+        sum + gap + chipWidth(button, theme, showShortcut: keys),
+  );
+  final bool keys = showShortcuts && total(true) <= width;
+  final StringBuffer buffer = StringBuffer();
+  final List<ButtonSpan> spans = <ButtonSpan>[];
+  int cursor = 0;
+  for (final ButtonSpec button in buttons) {
+    final int start = cursor == 0 ? 0 : cursor + gap;
+    final int end = start + chipWidth(button, theme, showShortcut: keys);
+    if (end > width) break;
+    buffer
+      ..write(' ' * (start - cursor))
+      ..write(
+        renderChip(
+          button,
+          theme,
+          state: buttonStateFor(button, hoveredId, pressedId),
+          primary: button.id == primaryId,
+          showShortcut: keys,
+        ),
+      );
+    if (button.enabled) {
+      spans.add(ButtonSpan(id: button.id, colStart: start, colEnd: end));
+    }
+    cursor = end;
+  }
+  return ButtonRowRender(row: buffer.toString(), spans: spans);
+}
+
+/// [layoutChips] in a row exactly [width] columns wide, [indent] in from the
+/// left.
 ButtonRowRender layoutButtonRow({
   required List<ButtonSpec> buttons,
   required int width,
   required MonitorTheme theme,
   String? hoveredId,
   String? pressedId,
+  String? primaryId,
   bool showShortcuts = true,
   int gap = 1,
   int indent = 1,
 }) {
   final int safeWidth = width < 0 ? 0 : width;
-  final int safeIndent = indent < 0 ? 0 : indent;
-  final int safeGap = gap < 0 ? 0 : gap;
-
-  final StringBuffer buffer = StringBuffer(' ' * safeIndent);
-  final List<ButtonSpan> spans = <ButtonSpan>[];
-  int cursor = safeIndent;
-  bool first = true;
-
-  for (final ButtonSpec button in buttons) {
-    final String label = button.labelFor(showShortcut: showShortcuts);
-    final int chipWidth = Ansi.visibleLength(label) + 4;
-    final int gapBefore = first ? 0 : safeGap;
-    final int start = cursor + gapBefore;
-    final int end = start + chipWidth;
-    if (end > safeWidth) {
-      break;
-    }
-
-    if (gapBefore > 0) {
-      buffer.write(' ' * gapBefore);
-    }
-    final ButtonState state = buttonStateFor(button, hoveredId, pressedId);
-    buffer.write(
-      renderButton(
-        label: label,
-        theme: theme,
-        state: state,
-        danger: button.danger,
-      ),
-    );
-    if (state != ButtonState.disabled) {
-      spans.add(ButtonSpan(id: button.id, colStart: start, colEnd: end));
-    }
-
-    cursor = end;
-    first = false;
-  }
-
-  final String row = Ansi.padVisible(
-    Ansi.clipVisible(buffer.toString(), safeWidth),
-    safeWidth,
+  final ButtonRowRender chips = layoutChips(
+    buttons: buttons,
+    width: safeWidth - indent,
+    theme: theme,
+    hoveredId: hoveredId,
+    pressedId: pressedId,
+    primaryId: primaryId,
+    showShortcuts: showShortcuts,
+    gap: gap,
   );
-  return ButtonRowRender(row: row, spans: spans);
+  return ButtonRowRender(
+    row: Ansi.padVisible(
+      Ansi.clipVisible('${' ' * indent}${chips.row}', safeWidth),
+      safeWidth,
+    ),
+    spans: shiftSpans(chips.spans, indent),
+  );
 }
 
-/// A three-row dashboard control. All three rows share the same hit area.
+/// [spans] moved [columns] to the right.
+List<ButtonSpan> shiftSpans(List<ButtonSpan> spans, int columns) =>
+    <ButtonSpan>[
+      for (final ButtonSpan span in spans)
+        ButtonSpan(
+          id: span.id,
+          colStart: span.colStart + columns,
+          colEnd: span.colEnd + columns,
+        ),
+    ];
+
+/// A three-row dialog button. All three rows share the same hit area.
 List<String> renderActionButton({
   required ButtonSpec button,
   required String key,
@@ -251,65 +297,38 @@ List<String> renderActionButton({
   });
 }
 
-/// Lays out actions in a compact strip or spreads the available space
-/// between full-height buttons, keeping the shortcut and its label together.
-List<ButtonRowRender> layoutActions({
-  required List<ButtonSpec> buttons,
+/// One answer to a question, three rows tall: filled while [marked], outlined
+/// otherwise. A theme without colors points at the marked one instead.
+List<String> renderChoiceButton({
+  required String key,
+  required String label,
   required int width,
   required MonitorTheme theme,
-  required bool tall,
-  required bool showShortcuts,
-  required String primaryId,
-  String? pressedId,
+  required bool marked,
+  bool danger = false,
 }) {
-  if (!tall) {
-    return [
-      layoutButtonRow(
-        buttons: buttons,
-        width: width,
-        theme: theme,
-        showShortcuts: showShortcuts,
-        pressedId: pressedId,
-        indent: 0,
-      ),
-    ];
-  }
-  int minimum(ButtonSpec button) =>
-      Ansi.visibleLength(button.labelFor(showShortcut: showShortcuts)) + 4;
-  int spare = width + 1;
-  final shown = <ButtonSpec>[];
-  for (final button in buttons) {
-    if (minimum(button) + 1 > spare) break;
-    spare -= minimum(button) + 1;
-    shown.add(button);
-  }
-  final gap = spare >= 2 * shown.length ? 3 : 1;
-  spare -= (gap - 1) * (shown.length - 1);
-  final spans = <ButtonSpan>[];
-  final rows = List.filled(3, '');
-  int x = 0;
-  for (final button in shown) {
-    final slot = minimum(button) + (spare ~/ shown.length).clamp(0, 12);
-    final cells = renderActionButton(
-      button: button,
-      key: showShortcuts ? button.shortcut ?? '' : '',
-      text: button.label,
-      width: slot,
+  final bool fill = marked && theme.depth != ColorDepth.none;
+  if (!fill || width < 3) {
+    return renderActionButton(
+      button: ButtonSpec(id: label, label: label, danger: danger),
+      key: key,
+      text: marked ? '${theme.glyphs.selector} $label' : label,
+      width: width,
       theme: theme,
-      primary: button.id == primaryId,
-      active: pressedId == button.id,
+      primary: false,
+      active: false,
     );
-    for (int i = 0; i < rows.length; i++) {
-      rows[i] = Ansi.padVisible(rows[i], x) + cells[i];
-    }
-    if (button.enabled) {
-      spans.add(ButtonSpan(id: button.id, colStart: x, colEnd: x + slot));
-    }
-    x += slot + gap;
   }
-  return [
-    for (final row in rows)
-      ButtonRowRender(row: Ansi.padVisible(row, width), spans: spans),
+  final String text = Ansi.clipVisible('$key  $label', width);
+  final int lead = (width - Ansi.visibleLength(text)) ~/ 2;
+  final String style =
+      theme.bold +
+      (danger ? '${theme.danger}${Ansi.inverse}' : theme.primaryButton);
+  final String blank = theme.paint(' ' * width, style);
+  return <String>[
+    blank,
+    theme.paint(Ansi.padVisible('${' ' * lead}$text', width), style),
+    blank,
   ];
 }
 
@@ -336,4 +355,74 @@ List<String> renderTreeToggle({
         pressed ? theme.primaryButton : '${theme.bold}${theme.accent}',
       ),
   ];
+}
+
+/// A key, what it does, and the id a click on it reports. No id, no click.
+typedef KeyHint = (String key, String label, String id);
+
+/// Lays [hints] out from column [indent] up to [width]. One that does not
+/// fit is skipped, so a shorter one behind it still shows. [hotId] is under
+/// the pointer.
+ButtonRowRender layoutHints({
+  required List<KeyHint> hints,
+  required int width,
+  required MonitorTheme theme,
+  String? hotId,
+  int indent = 2,
+  int gap = 2,
+}) {
+  final int reach = gap > 1 && indent > 0 ? 1 : 0;
+  final StringBuffer row = StringBuffer();
+  final List<ButtonSpan> spans = <ButtonSpan>[];
+  int written = 0;
+  int start = indent;
+  for (final (String key, String label, String id) in hints) {
+    final int size = Ansi.visibleLength(key) + 1 + Ansi.visibleLength(label);
+    if (start + size > width) continue;
+    final bool hot = id.isNotEmpty && id == hotId;
+    final String text =
+        theme.paint(
+          '$key ',
+          '${theme.bold}${id.isEmpty ? theme.textStrong : theme.accent}',
+        ) +
+        theme.paint(
+          label,
+          hot ? '${theme.bold}${theme.textStrong}' : theme.muted,
+        );
+    final int edge = hot && theme.alternateRow.isNotEmpty ? reach : 0;
+    final String pad = ' ' * edge;
+    row
+      ..write(' ' * (start - edge - written))
+      ..write(hot ? theme.surface('$pad$text$pad', theme.selectionBar) : text);
+    written = start + size + edge;
+    if (id.isNotEmpty) {
+      spans.add(
+        ButtonSpan(
+          id: id,
+          colStart: start - reach,
+          colEnd: start + size + reach,
+        ),
+      );
+    }
+    start += size + gap;
+  }
+  return ButtonRowRender(row: row.toString(), spans: spans);
+}
+
+/// As many keys and what they do as fit [width], dropped whole from the end.
+String renderKeyHints(
+  List<(String, String)> hints,
+  int width,
+  MonitorTheme theme, {
+  String gap = ' ',
+}) {
+  final List<String> shown = <String>[
+    for (final (String key, String name) in hints)
+      theme.paint(key, '${theme.bold}${theme.textStrong}') +
+          theme.paint(' $name', theme.muted),
+  ];
+  while (shown.length > 1 && Ansi.visibleLength(shown.join(gap)) > width) {
+    shown.removeLast();
+  }
+  return shown.join(gap);
 }

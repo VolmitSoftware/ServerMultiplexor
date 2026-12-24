@@ -4,8 +4,10 @@ import 'dart:math' as math;
 import '../../models/build_cache.dart';
 import '../../models/build_version_catalog.dart';
 import '../../utils/terminal/ansi.dart';
-import '../../utils/terminal/panel.dart';
+import '../../utils/terminal/button.dart';
 import '../../utils/terminal/modal_surface.dart';
+import '../../utils/terminal/panel.dart';
+import '../../utils/terminal/popup_menu.dart';
 import '../../utils/terminal/term_events.dart';
 import '../../utils/terminal/theme.dart';
 import 'monitor_hitbox.dart';
@@ -95,9 +97,13 @@ class NewServerDialog {
   BuildVersionCatalog? _catalog;
   List<String> _versions = const [];
   int _request = 0;
-  String? _error, _pressed;
+  String? _error, _pressed, _hovered;
+  PopupMenu? _menu;
   bool _replace = true;
   late ServerDraft draft;
+
+  /// What the pointer has lit, to redraw only when that changes.
+  (String?, String?) get pointed => (_hovered, _menu?.selectedId);
 
   Future<void> _readAges() async {
     try {
@@ -192,7 +198,7 @@ class NewServerDialog {
         : await _check(type);
     if (_request != request) return;
     if (catalog == null) {
-      _error = 'Could not load versions. Press r to retry.';
+      _error = 'Could not load the versions';
     } else {
       _catalog = catalog;
       _versions = catalog.versions;
@@ -212,30 +218,60 @@ class NewServerDialog {
 
   void _cycle(int delta) {
     if (_versions.isEmpty) return;
+    final int current = _versions.indexOf(_version);
+    _pick(_versions[current < 0 ? 0 : (current + delta) % _versions.length]);
+  }
+
+  void _pick(String version) {
     _versionEdited = true;
-    final current = _versions.indexOf(_version);
-    _version =
-        _versions[current < 0 ? 0 : (current + delta) % _versions.length];
+    _version = version;
     _replace = true;
     _error = null;
   }
 
+  /// Every version, under the one the form holds.
+  void _openVersions(List<MonitorHitbox> hits) {
+    final MonitorHitbox? box = hits
+        .where((MonitorHitbox box) => box.id == 'version')
+        .firstOrNull;
+    if (box == null) return;
+    _hovered = null;
+    _menu = PopupMenu(
+      title: 'Minecraft',
+      items: <PopupItem>[
+        for (final String version in _versions)
+          PopupItem(id: version, label: version, checked: version == _version),
+      ],
+      anchor: (
+        top: box.row,
+        bottom: box.row + 1,
+        start: box.colStart,
+        end: box.colEnd,
+      ),
+    );
+  }
+
   NewServerResult handle(TermEvent event, List<MonitorHitbox> hits) {
-    const pending = NewServerResult.pending;
-    final key = event.kind;
+    const NewServerResult pending = NewServerResult.pending;
+    final TermEventKind key = event.kind;
     if (key == TermEventKind.ctrlC) return NewServerResult.cancel;
-    if (key == TermEventKind.escape) {
-      if (!_setup) return NewServerResult.cancel;
-      _request++;
-      _setup = false;
-      _pressed = null;
+    if (_menu case final PopupMenu menu) {
+      final String? picked = menu.handle(event);
+      if (menu.closed) _menu = null;
+      if (picked != null) _pick(picked);
       return pending;
     }
+    if (key == TermEventKind.escape) return _back();
     if (hits.isEmpty) return pending;
     String? clicked;
+    if (key == TermEventKind.mouseMove) {
+      final String? id = hitTest(hits, row: event.row - 1, col: event.col - 1);
+      _hovered = id == 'dismiss' ? null : id;
+      return pending;
+    }
     if (key == TermEventKind.mouseDown || key == TermEventKind.mouseUp) {
       if (event.button != 0) return pending;
-      final id = hitTest(hits, row: event.row - 1, col: event.col - 1);
+      final String? id = hitTest(hits, row: event.row - 1, col: event.col - 1);
       if (key == TermEventKind.mouseDown) {
         _pressed = id;
         return pending;
@@ -244,15 +280,19 @@ class NewServerDialog {
       _pressed = null;
       if (clicked == null || clicked != id) return pending;
       if (clicked == 'dismiss') return NewServerResult.cancel;
+      if (clicked == 'back') return _back();
+    } else {
+      _hovered = null;
     }
-    final delta = switch (key) {
+    final int delta = switch (key) {
       TermEventKind.arrowUp || TermEventKind.wheelUp => -1,
+      TermEventKind.tab when event.shift => -1,
       TermEventKind.arrowDown ||
       TermEventKind.wheelDown ||
       TermEventKind.tab => 1,
       _ => 0,
     };
-    final shortcut = key == TermEventKind.char ? event.char : '';
+    final String shortcut = key == TermEventKind.char ? event.char : '';
     if (clicked == 'refresh' || shortcut == 'r' && _canUseShortcut) {
       if (!_setup) {
         _refreshList();
@@ -266,7 +306,7 @@ class NewServerDialog {
         _download();
         return pending;
       }
-      if (clicked != null) _index = int.parse(clicked);
+      if (clicked != null && clicked != 'select') _index = int.parse(clicked);
       if (key == TermEventKind.home) _index = 0;
       if (key == TermEventKind.end) _index = platforms.length - 1;
       _index = (_index + delta).clamp(0, platforms.length - 1);
@@ -283,6 +323,12 @@ class NewServerDialog {
     if (clicked == 'prev' || clicked == 'next') {
       _focus(0);
       _cycle(clicked == 'prev' ? -1 : 1);
+      return pending;
+    }
+    if (clicked == 'version' ||
+        _field == 0 && shortcut == ' ' && _versions.length > 1) {
+      _focus(0);
+      _openVersions(hits);
       return pending;
     }
     if (clicked != null) {
@@ -359,302 +405,101 @@ class NewServerDialog {
     return pending;
   }
 
+  /// Leaves the form for the platforms, and the platforms for the dashboard.
+  NewServerResult _back() {
+    if (!_setup) return NewServerResult.cancel;
+    _request++;
+    _setup = false;
+    _pressed = _hovered = null;
+    return NewServerResult.pending;
+  }
+
   MonitorFrame render(
     MonitorFrame base,
     int columns,
     int lines,
     MonitorTheme theme,
   ) {
-    final glyphs = theme.glyphs;
-    final width = math.min(columns - 2, _showVersions && !_setup ? 76 : 64);
-    final inner = width - 4;
-    final x = (columns - width) ~/ 2;
-    final hits = <MonitorHitbox>[];
-    final content = <String>[];
-    final strong = theme.bold + theme.textStrong;
-    String paint(String s, String tone) => theme.paint(s, tone);
-    String fit(String s, int size) =>
-        Ansi.padVisible(Ansi.ellipsize(s, size, glyphs.ellipsis), size);
+    final MonitorGlyphs glyphs = theme.glyphs;
+    final int width = math.min(columns - 2, _showVersions && !_setup ? 76 : 64);
+    final int inner = width - 4;
+    final int x = (columns - width) ~/ 2;
+    final List<MonitorHitbox> hits = <MonitorHitbox>[];
+    final List<String> content = <String>[];
+    final String strong = theme.bold + theme.textStrong;
+    String paint(String text, String tone) => theme.paint(text, tone);
+    String fit(String text, int size) =>
+        Ansi.padVisible(Ansi.ellipsize(text, size, glyphs.ellipsis), size);
     if (columns < 38 || lines < 10) {
       return MonitorFrame(
         rows: modalSurface(
           base: base.rows,
-          card: [fit('Needs 38x10. Esc back', columns)],
+          card: <String>[fit('Needs 38x10. Esc back', columns)],
           columns: columns,
           lines: lines,
           theme: theme,
         ),
-        hitboxes: const [],
+        hitboxes: const <MonitorHitbox>[],
       );
     }
+    void hit(String id, int row, int start, int end) => hits.add(
+      MonitorHitbox(
+        id: id,
+        row: row,
+        colStart: 2 + start,
+        colEnd: 2 + end,
+        kind: MonitorHitKind.button,
+      ),
+    );
     void add(String text, {String? id, String? bg}) {
-      if (id != null) {
-        hits.add(
-          MonitorHitbox(
-            id: id,
-            row: content.length + 1,
-            colStart: 2,
-            colEnd: width - 2,
-            kind: MonitorHitKind.button,
-          ),
-        );
-      }
+      if (id != null) hit(id, content.length + 1, 0, inner);
       content.add(theme.surface(fit(text, inner), bg ?? theme.panel));
     }
 
-    final roomy = lines >= 20;
-    String? badge = _software || inner < (_setup ? 46 : 50) ? 'Esc Back' : null;
-    final type = _platform.type;
-    final checking = _checking.containsKey(type);
-    final loading = _setup ? checking : _refreshing;
-
-    final pad = inner < 48 ? ' ' : '  ';
-    final refresh = loading
-        ? paint('${pad}Checking...$pad', theme.muted)
-        : paint(
-            '$pad${_canUseShortcut ? 'r ' : ''}Refresh latest$pad',
-            theme.bold + theme.primaryButton,
-          );
-    // Never split a build number or a patch release in a short row.
-    String recent(Iterable<String> values, int available) {
-      final result = <String>[];
-      for (final value in values.take(6)) {
-        if (value.length > available) break;
-        result.add(value);
-        available -= value.length + 2;
-      }
-      return result.join('  ');
-    }
-
-    void actions(String other, {bool download = false, bool tall = false}) {
-      final size = Ansi.visibleLength(refresh);
-      final gap = inner - size - Ansi.visibleLength(other);
-      final row = content.length + (tall ? 2 : 1);
-      void action(String id, int start, int end) => hits.add(
-        MonitorHitbox(
-          id: id,
-          row: row,
-          height: tall ? 3 : 1,
-          colStart: 2 + start,
-          colEnd: 2 + end,
-          kind: MonitorHitKind.button,
-        ),
-      );
-      if (!loading) action('refresh', 0, size);
-      if (download) action('download', size + gap, inner);
-      if (tall) add('');
-      add(refresh + ' ' * math.max(1, gap) + other);
-      if (tall) add('');
-    }
+    final bool roomy = lines >= 20;
+    final String type = _platform.type;
+    final bool checking = _checking.containsKey(type);
+    final ButtonSpec refresh = ButtonSpec(
+      id: 'refresh',
+      label: (_setup ? checking : _refreshing)
+          ? 'Checking'
+          : _setup && _catalog == null
+          ? 'Retry'
+          : 'Refresh',
+      shortcut: _canUseShortcut ? 'r' : null,
+      enabled: !(_setup ? checking : _refreshing),
+    );
+    final List<ButtonSpec> chips = <ButtonSpec>[
+      if (!_setup && _software) _downloadChip(type),
+      if (!_setup && !_software)
+        const ButtonSpec(id: 'select', label: 'Select', shortcut: 'Enter'),
+      refresh,
+      const ButtonSpec(id: 'back', label: 'Back', shortcut: 'Esc'),
+    ];
+    String? badge;
 
     if (!_setup) {
-      final compare = _showVersions;
-      final wide = inner >= 64;
-      final stride = compare
-          ? 1
-          : ((lines - 10) ~/ platforms.length).clamp(1, 3);
-      final tall = compare && lines >= 23;
-      final installed = lines >= 14 ? _installed : null;
-      final fullLabels = inner >= 48;
-      final showHint = _software && lines >= 18;
-      final topPadding = installed != null || roomy;
-      // Reserve the frame, headings, details and controls before scrolling.
-      final listSpace = lines - 3 - (topPadding ? 1 : 0) - (roomy ? 1 : 0);
-      final details = (fullLabels ? 2 : 3) + (showHint ? 1 : 0);
-      final available = compare
-          ? listSpace - details - (tall ? 3 : 1)
-          : lines - 6;
-      final count = math.min(platforms.length, available ~/ stride);
-      final start = (_index - count + 1).clamp(0, _index);
-      if (count < platforms.length) {
-        badge = '${start + 1}-${start + count}/${platforms.length}  Esc';
-      }
-      final nameWidth = compare ? (wide ? 15 : 12) : (inner >= 46 ? 16 : 13);
-      final versionWidth = (inner - nameWidth - (wide ? 10 : 0)) ~/ 2;
-      String cell(String text, {bool short = false}) {
-        if (short && text.contains(' ')) {
-          // A long loader version or build ID distinguishes the two columns.
-          text = text.split(' ').last;
-        }
-        return '${fit(text, versionWidth - 1)} ';
-      }
-
-      if (installed != null) {
-        final label = platforms
-            .firstWhere((p) => p.type == installed.type)
-            .label;
-        final lead = inner < 54 ? 'Installed  ' : '   Installed      ';
-        add(
-          paint(lead, theme.muted) +
-              paint('$label ${installed.version}', strong) +
-              paint('   ${installed.name}', theme.muted),
-        );
-      } else if (roomy) {
-        add('');
-      }
-      final headings = compare
-          ? cell('Cached') + cell('Latest') + (wide ? 'Status' : '')
-          : '${inner >= 46 ? 'Content'.padRight(18) : ''}Build cache';
-      add(paint(fit('   Platform', nameWidth) + headings, theme.muted));
-      for (int i = start; i < start + count; i++) {
-        final p = platforms[i];
-        final selected = _index == i;
-        final name =
-            paint(selected ? ' ${glyphs.selector} ' : '   ', theme.accent) +
-            paint(fit(p.label, nameWidth - 3), selected ? strong : theme.text);
-        final String detail;
-        if (compare) {
-          final cat = _catalogs[p.type];
-          final cached = cat?.cachedLabel;
-          final busy = _checking.containsKey(p.type);
-          final latest = cat?.latestLabel;
-          final short =
-              (cached?.length ?? 0) >= versionWidth ||
-              (latest?.length ?? 0) >= versionWidth;
-          final (status, tone) = switch (cat) {
-            _ when downloads?.pending(p.type) != null => (
-              'Fetching',
-              theme.accent,
-            ),
-            _ when busy => ('Checking', theme.muted),
-            _ when _failedDownloads.contains(p.type) => ('Failed', theme.crit),
-            null ||
-            BuildVersionCatalog(latest: null) => ('Offline', theme.warn),
-            BuildVersionCatalog(latestCached: true) => ('Current', theme.ok),
-            _ when cached == null => ('Available', theme.muted),
-            BuildVersionCatalog(latestBuild: null) => ('Unknown', theme.muted),
-            _ => ('New build', theme.accent),
-          };
-          detail =
-              paint(
-                cell(cached ?? (busy ? glyphs.dash : 'None'), short: short),
-                theme.muted,
-              ) +
-              paint(
-                cell(
-                  busy && !wide
-                      ? status
-                      : latest ?? (wide ? glyphs.dash : 'Offline'),
-                  short: short,
-                ),
-                tone,
-              ) +
-              (wide ? paint(status, tone) : '');
-        } else {
-          final age = _ages?[p.type];
-          final label = _ageError
-              ? 'Unavailable'
-              : _ages == null
-              ? 'Checking...'
-              : age == null
-              ? 'Not cached'
-              : formatBuildAge(age);
-          final tone = age == null
-              ? theme.faint
-              : age <= BuildCachePolicy.ttl
-              ? theme.ok
-              : theme.warn;
-          detail =
-              (inner >= 46 ? paint(p.content.padRight(18), theme.muted) : '') +
-              paint(label, tone);
-        }
-        for (int k = 0; k < stride; k++) {
-          add(
-            k == stride ~/ 2 ? name + detail : '',
-            id: '$i',
-            bg: selected
-                ? theme.selectionBar
-                : i.isEven
-                ? theme.alternateRow
-                : theme.panel,
-          );
-        }
-      }
-      if (roomy) add('');
-      final cat = _catalogs[type];
-      if (compare) {
-        String dataRow(String label, Iterable<String> values) {
-          final indent = inner < 54 ? 0 : 3;
-          final head = ' ' * indent + label.padRight(15);
-          final list = recent(values, inner - head.length);
-          return paint(head, theme.muted) +
-              paint(list.isEmpty ? glyphs.dash : list, theme.text);
-        }
-
-        if (!fullLabels) {
-          add(
-            paint(
-              'Latest   ${cat?.latestLabel ?? (checking ? 'Checking...' : 'Unavailable')}',
-              strong,
-            ),
-          );
-        }
-        add(dataRow('Recent MC', cat?.supported.reversed ?? const []));
-        if (cat != null && cat.recentBuilds.isNotEmpty) {
-          add(dataRow('${cat.latest} builds', cat.recentBuilds));
-        } else {
-          final hint = checking
-              ? 'Checking ${_platform.label}...'
-              : cat?.latest == null
-              ? 'Latest unavailable. Press r to retry.'
-              : type == 'spigot'
-              ? 'BuildTools can take several minutes.'
-              : '${_platform.label}   ${cat!.latestLabel}';
-          add(paint(inner < 54 ? hint : '   $hint', theme.muted));
-        }
-        if (showHint) {
-          add(
-            paint(
-              inner < 54
-                  ? 'Downloads only update the cache.'
-                  : '   Cache only. Apply from a stopped server with Update.',
-              theme.muted,
-            ),
-          );
-        }
-      }
-      if (_software) {
-        final fetching = downloads?.pending(type) != null;
-        final canDownload = _canDownload(type);
-        final label = switch (cat) {
-          _ when fetching => type == 'spigot' ? 'Building...' : 'Fetching...',
-          _ when checking => '',
-          _ when _failedDownloads.contains(type) && canDownload => 'd Retry',
-          BuildVersionCatalog(latestCached: true) => 'Cache current',
-          _ when !canDownload => '',
-          _ when type == 'spigot' => inner < 43 ? 'd Build' : 'd Build Spigot',
-          _ => inner < 43 ? 'd Download' : 'd Download latest',
-        };
-        final other = canDownload
-            ? paint(' $label ', theme.bold + theme.selectionBar + theme.accent)
-            : paint(label, theme.muted);
-        actions(other, download: canDownload, tall: tall);
-      } else {
-        actions(
-          paint(
-            inner >= 50 ? 'Enter  Select     Esc  Back' : 'Enter Pick',
-            theme.muted,
-          ),
-        );
-      }
+      badge = _platformRows(
+        inner: inner,
+        lines: lines,
+        roomy: roomy,
+        theme: theme,
+        fit: fit,
+        add: add,
+      );
     } else if (_catalog == null) {
       add('');
       add(
         paint(
-          _error ?? 'Loading Minecraft versions...',
+          _error ?? 'Loading the versions${glyphs.ellipsis}',
           _error == null ? theme.muted : theme.warn,
         ),
       );
       add('');
-      if (_error == null) {
-        add(paint('Esc back', theme.muted));
-      } else {
-        actions('');
-      }
     } else {
-      final catalog = _catalog!;
-      final cached = catalog.cachedFor(_version);
-      final info = [
+      final BuildVersionCatalog catalog = _catalog!;
+      final BuildCacheEntry? cached = catalog.cachedFor(_version);
+      final String info = <String>[
         if (catalog.latestLabel != null) 'Latest ${catalog.latestLabel}',
         if (catalog.metadataUnavailable) 'Latest unavailable',
         if (cached != null)
@@ -662,46 +507,51 @@ class NewServerDialog {
       ].join('   ');
       if (roomy) add('');
       void field(int n, String label) {
-        final focused = _field == n;
-        final text =
-            paint(focused ? ' ${glyphs.selector} ' : '   ', theme.accent) +
-            paint(label, focused ? strong : theme.text);
-        final bg = focused
-            ? theme.selectionBar
-            : n == _submit
-            ? theme.alternateRow
-            : n.isEven
-            ? theme.alternateRow
-            : theme.panel;
-        if (roomy && n == _submit) add('', id: '$n', bg: bg);
-        add(text, id: '$n', bg: bg);
-        if (roomy && n == _submit) add('', id: '$n', bg: bg);
+        final bool focused = _field == n;
+        add(
+          paint(focused ? ' ${glyphs.selector} ' : '   ', theme.accent) +
+              (Ansi.strip(label) == label
+                  ? paint(label, focused ? strong : theme.text)
+                  : label),
+          id: '$n',
+          bg: focused
+              ? theme.selectionBar
+              : _hovered == '$n'
+              ? theme.hoverBar
+              : theme.alternateRow,
+        );
       }
 
-      String value(String s, int n) {
-        final max = inner - (n == 0 ? 24 : 16);
-        final caret = _field == n && !_replace ? '_' : '';
-        final text = s + caret;
-        return text.length <= max
-            ? text
-            : glyphs.ellipsis + text.substring(text.length - max + 1);
+      String value(String text, int n) {
+        final int max = inner - (n == 0 ? 24 : 16);
+        final String shown = text + (_field == n && !_replace ? '_' : '');
+        return shown.length <= max
+            ? shown
+            : glyphs.ellipsis + shown.substring(shown.length - max + 1);
       }
 
-      final version = value(_version, 0);
-      final cycling = _versions.length > 1;
-      field(0, 'Minecraft   ${cycling ? '<  $version  >' : version}');
-      if (cycling) {
-        for (final (id, col) in [('prev', 17), ('next', 22 + version.length)]) {
-          hits.add(
-            MonitorHitbox(
-              id: id,
-              row: content.length,
-              colStart: col - 1,
-              colEnd: col + 2,
-              kind: MonitorHitKind.button,
-            ),
-          );
+      final String version = value(_version, 0);
+      if (_versions.length > 1) {
+        final ButtonRowRender picker = layoutChips(
+          buttons: <ButtonSpec>[
+            const ButtonSpec(id: 'prev', label: '<'),
+            ButtonSpec(id: 'version', label: version, menu: true),
+            const ButtonSpec(id: 'next', label: '>'),
+          ],
+          width: inner - 15,
+          theme: theme,
+          hoveredId: _hovered,
+          pressedId: _pressed,
+        );
+        field(
+          0,
+          paint('Minecraft   ', _field == 0 ? strong : theme.text) + picker.row,
+        );
+        for (final ButtonSpan span in picker.spans) {
+          hit(span.id, content.length, 15 + span.colStart, 15 + span.colEnd);
         }
+      } else {
+        field(0, 'Minecraft   $version');
       }
       if (lines >= 12) {
         add(
@@ -713,11 +563,6 @@ class NewServerDialog {
           ),
         );
       }
-      final list = recent(
-        catalog.supported.reversed.take(4),
-        inner - Ansi.visibleLength(refresh) - 11,
-      );
-      actions(list.isEmpty ? '' : paint('Recent  $list', theme.muted));
       if (roomy) add('');
       field(1, 'Name        ${value(_name, 1)}');
       if (roomy) add('');
@@ -726,32 +571,34 @@ class NewServerDialog {
         '[${_shared ? "x" : " "}] ${_hybrid ? "Forge mods" : "Shared drop-ins and ops"}',
       );
       if (_hybrid) field(3, '[${_plugins ? "x" : " "}] Plugin drop-ins');
-      if (lines >= 15) add('');
-      field(
-        _submit,
-        !_hybrid && !_shared ? 'Continue to isolated setup' : 'Create server',
-      );
       if (lines >= 14) add('');
-      final hint = _field == 0
-          ? (cycling ? 'Left/right or type a version' : 'Type a version')
-          : _field == 1
-          ? 'Type a server name'
-          : _field == _submit
-          ? 'Enter to continue'
-          : 'Space toggles sharing';
-      add(
-        paint(
-          _error ??
-              (inner >= 53
-                  ? '$hint    Tab next    Esc back'
-                  : inner < 46
-                  ? hint
-                  : '$hint    Esc back'),
-          _error == null ? theme.muted : theme.warn,
+      final List<String> submit = renderActionButton(
+        button: ButtonSpec(
+          id: '$_submit',
+          label: !_hybrid && !_shared
+              ? 'Continue to isolated setup'
+              : 'Create server',
         ),
+        key: '',
+        text: !_hybrid && !_shared
+            ? 'Continue to isolated setup'
+            : 'Create server',
+        width: inner,
+        theme: theme,
+        primary: _field == _submit,
+        active: _hovered == '$_submit',
       );
+      if (_field == _submit && theme.primaryButton.isEmpty) {
+        submit[1] = '${glyphs.selector}${Ansi.skipVisible(submit[1], 1)}';
+      }
+      for (final String row in lines >= 17 ? submit : <String>[submit[1]]) {
+        add(row, id: '$_submit');
+      }
+      if (_error != null || lines >= 14) {
+        add(paint(_error ?? '', theme.warn));
+      }
     }
-    final card = renderPanel(
+    final CardRender rendered = renderCard(
       title: _software
           ? 'Server software'
           : _setup
@@ -759,57 +606,248 @@ class NewServerDialog {
           : 'New server',
       badge: badge,
       content: content,
+      buttons: chips,
       width: width,
       theme: theme,
-      emphasis: PanelEmphasis.active,
+      primaryId: 'download',
+      hoveredId: _hovered,
+      pressedId: _pressed,
     );
-    final y = (lines - card.length) ~/ 2;
-    final output = modalSurface(
+    final List<String> card = rendered.rows;
+    for (final ButtonSpan span in rendered.spans) {
+      hit(span.id, card.length - 1, span.colStart - 2, span.colEnd - 2);
+    }
+    final int y = (lines - card.length) ~/ 2;
+    final List<String> output = modalSurface(
       base: base.rows,
       card: card,
       columns: columns,
       lines: lines,
       theme: theme,
     );
+    MonitorHitbox scrim(int row, int start, int end) => MonitorHitbox(
+      id: 'dismiss',
+      row: row,
+      colStart: start,
+      colEnd: end,
+      kind: MonitorHitKind.modalScrim,
+    );
     return MonitorFrame(
-      rows: output,
-      hitboxes: [
-        for (int i = 0; i < lines; i++) ...[
+      rows: _menu?.render(output, columns, lines, theme) ?? output,
+      hitboxes: <MonitorHitbox>[
+        for (int i = 0; i < lines; i++)
           if (i < y || i >= y + card.length)
-            MonitorHitbox(
-              id: 'dismiss',
-              row: i,
-              colStart: 0,
-              colEnd: columns,
-              kind: MonitorHitKind.modalScrim,
-            )
-          else ...[
-            MonitorHitbox(
-              id: 'dismiss',
-              row: i,
-              colStart: 0,
-              colEnd: x,
-              kind: MonitorHitKind.modalScrim,
-            ),
-            MonitorHitbox(
-              id: 'dismiss',
-              row: i,
-              colStart: x + width,
-              colEnd: columns,
-              kind: MonitorHitKind.modalScrim,
-            ),
-          ],
-        ],
-        for (final b in hits)
+            scrim(i, 0, columns)
+          else ...<MonitorHitbox>[scrim(i, 0, x), scrim(i, x + width, columns)],
+        for (final MonitorHitbox box in hits)
           MonitorHitbox(
-            id: b.id,
-            row: y + b.row,
-            height: b.height,
-            colStart: x + b.colStart,
-            colEnd: x + b.colEnd,
-            kind: b.kind,
+            id: box.id,
+            row: y + box.row,
+            colStart: x + box.colStart,
+            colEnd: x + box.colEnd,
+            kind: box.kind,
           ),
       ],
     );
+  }
+
+  ButtonSpec _downloadChip(String type) {
+    final bool can = _canDownload(type);
+    return ButtonSpec(
+      id: 'download',
+      label: downloads?.pending(type) != null
+          ? type == 'spigot'
+                ? 'Building'
+                : 'Fetching'
+          : _catalogs[type]?.latestCached == true
+          ? 'Up to date'
+          : can && _failedDownloads.contains(type)
+          ? 'Retry'
+          : type == 'spigot'
+          ? 'Build'
+          : 'Download',
+      shortcut: can ? 'd' : null,
+      enabled: can,
+    );
+  }
+
+  /// The platforms with their cached builds, or cached against latest once
+  /// the versions were asked for. Returns which rows are shown when not all.
+  String? _platformRows({
+    required int inner,
+    required int lines,
+    required bool roomy,
+    required MonitorTheme theme,
+    required String Function(String text, int size) fit,
+    required void Function(String text, {String? id, String? bg}) add,
+  }) {
+    final MonitorGlyphs glyphs = theme.glyphs;
+    final String strong = theme.bold + theme.textStrong;
+    String paint(String text, String tone) => theme.paint(text, tone);
+    final bool compare = _showVersions;
+    final bool wide = inner >= 64;
+    final bool fullLabels = inner >= 48;
+    final int stride = compare
+        ? 1
+        : ((lines - 10) ~/ platforms.length).clamp(1, 3);
+    final InstalledServerSoftware? installed = lines >= 14 ? _installed : null;
+    final bool topPadding = installed != null || roomy;
+    // Reserve the frame, headings and details before scrolling.
+    final int available =
+        lines -
+        3 -
+        (topPadding ? 1 : 0) -
+        (roomy ? 1 : 0) -
+        (compare ? (fullLabels ? 2 : 3) : 0);
+    final int count = math.min(platforms.length, available ~/ stride);
+    final int start = (_index - count + 1).clamp(0, _index);
+    final int nameWidth = compare ? (wide ? 15 : 12) : (inner >= 46 ? 16 : 13);
+    final int versionWidth = (inner - nameWidth - (wide ? 10 : 0)) ~/ 2;
+    String cell(String text, {bool short = false}) {
+      // A long loader version or build ID distinguishes the two columns.
+      final String shown = short ? text.split(' ').last : text;
+      return '${fit(shown, versionWidth - 1)} ';
+    }
+
+    if (installed != null) {
+      final String label = platforms
+          .firstWhere((ServerPlatform p) => p.type == installed.type)
+          .label;
+      add(
+        paint(inner < 54 ? 'Installed  ' : '   Installed      ', theme.muted) +
+            paint('$label ${installed.version}', strong) +
+            paint('   ${installed.name}', theme.muted),
+      );
+    } else if (roomy) {
+      add('');
+    }
+    final String headings = compare
+        ? cell('Cached') + cell('Latest') + (wide ? 'Status' : '')
+        : '${inner >= 46 ? 'Content'.padRight(18) : ''}Build cache';
+    add(paint(fit('   Platform', nameWidth) + headings, theme.muted));
+    for (int i = start; i < start + count; i++) {
+      final ServerPlatform platform = platforms[i];
+      final bool selected = _index == i;
+      final String name =
+          paint(selected ? ' ${glyphs.selector} ' : '   ', theme.accent) +
+          paint(
+            fit(platform.label, nameWidth - 3),
+            selected ? strong : theme.text,
+          );
+      final String detail;
+      if (compare) {
+        final BuildVersionCatalog? catalog = _catalogs[platform.type];
+        final String? cached = catalog?.cachedLabel;
+        final String? latest = catalog?.latestLabel;
+        final bool busy = _checking.containsKey(platform.type);
+        final bool short =
+            (cached?.length ?? 0) >= versionWidth ||
+            (latest?.length ?? 0) >= versionWidth;
+        final (String status, String tone) = switch (catalog) {
+          _ when downloads?.pending(platform.type) != null => (
+            'Fetching',
+            theme.accent,
+          ),
+          _ when busy => ('Checking', theme.muted),
+          _ when _failedDownloads.contains(platform.type) => (
+            'Failed',
+            theme.crit,
+          ),
+          null || BuildVersionCatalog(latest: null) => ('Offline', theme.warn),
+          BuildVersionCatalog(latestCached: true) => ('Current', theme.ok),
+          _ when cached == null => ('Available', theme.muted),
+          BuildVersionCatalog(latestBuild: null) => ('Unknown', theme.muted),
+          _ => ('New build', theme.accent),
+        };
+        detail =
+            paint(
+              cell(cached ?? (busy ? glyphs.dash : 'None'), short: short),
+              theme.muted,
+            ) +
+            paint(
+              cell(
+                busy && !wide
+                    ? status
+                    : latest ?? (wide ? glyphs.dash : 'Offline'),
+                short: short,
+              ),
+              tone,
+            ) +
+            (wide ? paint(status, tone) : '');
+      } else {
+        final Duration? age = _ages?[platform.type];
+        final String label = _ageError
+            ? 'Unavailable'
+            : _ages == null
+            ? 'Checking'
+            : age == null
+            ? 'Not cached'
+            : formatBuildAge(age);
+        final String tone = age == null
+            ? theme.faint
+            : age <= BuildCachePolicy.ttl
+            ? theme.ok
+            : theme.warn;
+        detail =
+            (inner >= 46
+                ? paint(platform.content.padRight(18), theme.muted)
+                : '') +
+            paint(label, tone);
+      }
+      for (int k = 0; k < stride; k++) {
+        add(
+          k == stride ~/ 2 ? name + detail : '',
+          id: '$i',
+          bg: selected
+              ? theme.selectionBar
+              : _hovered == '$i'
+              ? theme.hoverBar
+              : i.isEven
+              ? theme.alternateRow
+              : theme.panel,
+        );
+      }
+    }
+    if (roomy) add('');
+    if (compare) {
+      final BuildVersionCatalog? catalog = _catalogs[_platform.type];
+      final bool checking = _checking.containsKey(_platform.type);
+      void data(String label, Iterable<String> values) {
+        final String head = '${fullLabels ? '   ' : ''}${label.padRight(12)}';
+        final String list = _whole(values, inner - head.length);
+        add(
+          paint(head, theme.muted) +
+              paint(
+                list.isNotEmpty
+                    ? list
+                    : checking
+                    ? 'Checking'
+                    : glyphs.dash,
+                list.isEmpty ? theme.muted : theme.text,
+              ),
+        );
+      }
+
+      if (!fullLabels) {
+        data('Latest', <String>[?catalog?.latestLabel]);
+      }
+      data('Minecraft', catalog?.supported.reversed ?? const <String>[]);
+      data('Builds', catalog?.recentBuilds ?? const <String>[]);
+    }
+    return count < platforms.length
+        ? '${start + 1}-${start + count}/${platforms.length}'
+        : null;
+  }
+
+  /// As many of [values] as fit [room], never a split build number.
+  static String _whole(Iterable<String> values, int room) {
+    final List<String> shown = <String>[];
+    int left = room;
+    for (final String value in values.take(6)) {
+      if (value.length > left) break;
+      shown.add(value);
+      left -= value.length + 2;
+    }
+    return shown.join('  ');
   }
 }

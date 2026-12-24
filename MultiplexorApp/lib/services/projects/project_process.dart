@@ -402,11 +402,7 @@ Future<ProjectProcessResult> runProjectProcess({
   void record(String line) {
     // A fork can exit long before Gradle prints its generic exit-code
     // summary. Keep the cause even after it leaves the bounded tail.
-    if (line.contains(
-      'Terminating due to java.lang.OutOfMemoryError: Java heap space',
-    )) {
-      heapExhausted = true;
-    }
+    if (_heapExhausted.hasMatch(line)) heapExhausted = true;
     sink.writeln(line);
     tail.add(line);
     if (tail.length > 300) {
@@ -608,6 +604,11 @@ Future<ProjectToolResult?> runProjectTool(
     );
   }
 }
+
+final RegExp _heapExhausted = RegExp(
+  r'java\.lang\.OutOfMemoryError: (?:Java heap space|GC overhead limit|Metaspace)|'
+  r'JVM garbage collector is thrashing',
+);
 
 /// The "* What went wrong:" block of a failed Gradle build, at most 12 lines.
 String? projectGradleFailure(List<String> lines) {

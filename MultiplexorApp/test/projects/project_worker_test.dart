@@ -1,8 +1,12 @@
+@Timeout(Duration(minutes: 3))
+library;
+
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:multiplexor/services/projects/project_files.dart';
 import 'package:multiplexor/services/projects/project_deployment.dart';
+import 'package:multiplexor/services/projects/project_host.dart';
 import 'package:multiplexor/services/projects/project_model.dart';
 import 'package:multiplexor/services/projects/project_store.dart';
 import 'package:multiplexor/services/projects/project_worker.dart';
@@ -12,6 +16,10 @@ import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 import '../support/fake_project_remote.dart';
+
+/// A machine with nothing else to do, whatever the real one is up to.
+Future<ProjectHostSample> idleMachine(Set<int> _) async =>
+    const ProjectHostSample(8, 16384, 12000, false, 0, <int, int>{});
 
 void main() {
   late Directory fixture;
@@ -45,8 +53,6 @@ void main() {
     'tasks': <String>[command],
     'arguments': <String>[],
     'java': 25,
-    'memoryMiB': 512,
-    'workers': 1,
     'dependsOn': dependencies,
     'artifacts': <Object?>[
       <String, Object?>{
@@ -172,7 +178,10 @@ printf '> Task :assemble\\n'
         <BuildProject>[app],
         <String>['app:one', 'app:two'],
       );
-      expect(await ProjectWorker(store, state).execute(), 0);
+      expect(
+        await ProjectWorker(store, state, probe: idleMachine).execute(),
+        0,
+      );
       List<Map<String, Object?>> jobs = (state['jobs'] as List<Object?>)
           .map(projectObject)
           .toList();
@@ -287,7 +296,7 @@ printf '> Task :assemble\\n'
         'library:one',
         'app:one',
         'other:one',
-      ]);
+      ])..['rebuild'] = true;
       expect(await ProjectWorker(store, second).execute(), 0);
       for (BuildProject project in projects) {
         expect(stamps('second-stamps', project)['library'], libraryHash);
@@ -324,31 +333,38 @@ printf '> Task :assemble\\n'
     skip: Platform.isWindows,
   );
 
-  test('old queued project settings cannot serialize independent targets', () async {
-    BuildProject app = project('app', <Map<String, Object?>>[
-      target('one'),
-      target('two'),
-    ]);
-    Map<String, Object?> state = run(
-      'legacy-settings',
-      <BuildProject>[app],
-      <String>['app:one', 'app:two'],
-    );
-    (state['projects'] as List<Map<String, Object?>>).single.addAll({
-      'sandbox': 'project',
-      'parallelTargets': false,
-    });
-    expect(await ProjectWorker(store, state).execute(), 0);
-    List<Map<String, Object?>> jobs = (state['jobs'] as List<Object?>)
-        .map(projectObject)
-        .toList();
-    expect(
-      DateTime.parse(
-        jobs[1]['startedAt'] as String,
-      ).isBefore(DateTime.parse(jobs[0]['finishedAt'] as String)),
-      isTrue,
-    );
-  }, skip: Platform.isWindows);
+  test(
+    'old queued project settings cannot serialize independent targets',
+    () async {
+      BuildProject app = project('app', <Map<String, Object?>>[
+        target('one'),
+        target('two'),
+      ]);
+      Map<String, Object?> state = run(
+        'legacy-settings',
+        <BuildProject>[app],
+        <String>['app:one', 'app:two'],
+      );
+      (state['projects'] as List<Map<String, Object?>>).single.addAll({
+        'sandbox': 'project',
+        'parallelTargets': false,
+      });
+      expect(
+        await ProjectWorker(store, state, probe: idleMachine).execute(),
+        0,
+      );
+      List<Map<String, Object?>> jobs = (state['jobs'] as List<Object?>)
+          .map(projectObject)
+          .toList();
+      expect(
+        DateTime.parse(
+          jobs[1]['startedAt'] as String,
+        ).isBefore(DateTime.parse(jobs[0]['finishedAt'] as String)),
+        isTrue,
+      );
+    },
+    skip: Platform.isWindows,
+  );
 
   test('changed builds reuse only existing verified artifacts', () async {
     BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
@@ -687,6 +703,33 @@ printf '> Task :assemble\\n'
         )['deliveryWarning'],
         'Delivery to panel failed: Upload to Survival failed: no API key saved',
       );
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
+    'a running build names the task that runs, not the last printed',
+    () async {
+      BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
+      final String record = store.runFile('silent-task').path;
+      File(p.join(app.directory, 'gradlew')).writeAsStringSync('''
+touch "\$MULTIPLEXOR_TASKS/%3Apack%3Atest"
+sleep 0.1
+touch "\$MULTIPLEXOR_TASKS/%3Ajar"
+printf '> Task :assemble\\n'
+tries=0
+until grep -q '":pack:test +1"' "$record"; do
+  tries=\$((tries + 1))
+  if [ \$tries -gt 80 ]; then exit 9; fi
+  sleep 0.1
+done
+''', mode: FileMode.append);
+      Map<String, Object?> state = run(
+        'silent-task',
+        <BuildProject>[app],
+        <String>['app:one'],
+      );
+      expect(await ProjectWorker(store, state).execute(), 0);
     },
     skip: Platform.isWindows,
   );
@@ -1402,7 +1445,23 @@ fi
       <BuildProject>[app],
       <String>['app:one', 'app:two'],
     );
-    state['memoryMiB'] = 512;
+    projectAtomicJson(store.runFile('history'), <String, Object?>{
+      'schema': 1,
+      'id': 'history',
+      'status': 'succeeded',
+      'createdAt': '2026-01-01T00:00:00.000Z',
+      'jobs': <Object?>[
+        for (String id in <String>['one', 'two'])
+          <String, Object?>{
+            'key': 'app:$id',
+            'project': 'app',
+            'target': id,
+            'status': 'succeeded',
+            'peakMemoryMiB': 700,
+            'artifacts': <Object?>[],
+          },
+      ],
+    });
     expect(await ProjectWorker(store, state).execute(), 0);
     List<Map<String, Object?>> jobs = (state['jobs'] as List<Object?>)
         .map(projectObject)
@@ -1413,6 +1472,165 @@ fi
       ).isBefore(DateTime.parse(jobs[0]['finishedAt'] as String)),
       isFalse,
     );
+  }, skip: Platform.isWindows);
+
+  test('a build that ran out of memory starts again with more', () async {
+    BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
+    File(p.join(app.directory, 'gradlew')).writeAsStringSync(r'''#!/bin/sh
+printf 'FORK_HEAP=%s\n' "$MULTIPLEXOR_FORK_HEAP_MIB"
+if [ ! -f tried ]; then
+  touch tried
+  printf 'java.lang.OutOfMemoryError: Java heap space\n'
+  exit 1
+fi
+mkdir -p build
+printf jar > build/result.jar
+''');
+    Map<String, Object?> state = run(
+      'memory',
+      <BuildProject>[app],
+      <String>['app:one'],
+    )..['memoryMiB'] = 65536;
+    expect(await ProjectWorker(store, state).execute(), 0);
+    Map<String, Object?> job = projectObject(
+      (state['jobs'] as List<Object?>).single,
+    );
+    expect(job['status'], 'succeeded');
+    expect(job['error'], isNull);
+    expect(projectObject(job['allocation'])['heapScale'], 2);
+    List<int> heaps = RegExp(r'FORK_HEAP=(\d+)')
+        .allMatches(File(job['logPath'] as String).readAsStringSync())
+        .map((RegExpMatch match) => int.parse(match[1]!))
+        .toList();
+    expect(heaps, hasLength(2));
+    expect(heaps.last, greaterThan(heaps.first));
+  }, skip: Platform.isWindows);
+
+  test('a build that keeps running out of memory fails once', () async {
+    BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
+    File(p.join(app.directory, 'gradlew')).writeAsStringSync(r'''#!/bin/sh
+printf 'java.lang.OutOfMemoryError: Java heap space\n'
+exit 1
+''');
+    Map<String, Object?> state = run(
+      'memory',
+      <BuildProject>[app],
+      <String>['app:one'],
+    )..['memoryMiB'] = 65536;
+    expect(await ProjectWorker(store, state).execute(), 1);
+    Map<String, Object?> job = projectObject(
+      (state['jobs'] as List<Object?>).single,
+    );
+    expect(job['status'], 'failed');
+    expect(job['heapExhausted'], isTrue);
+    expect(
+      'java.lang.OutOfMemoryError'
+          .allMatches(File(job['logPath'] as String).readAsStringSync())
+          .length,
+      2,
+    );
+  }, skip: Platform.isWindows);
+
+  test('a project cannot size its own build', () async {
+    BuildProject app = project('app', <Map<String, Object?>>[
+      <String, Object?>{
+        ...target('one'),
+        'memoryMiB': 99999,
+        'workers': 77,
+        'arguments': <String>[
+          '--max-workers=77',
+          '-Dorg.gradle.jvmargs=-Xmx77g',
+          '-Pname=value',
+        ],
+      },
+    ]);
+    File(p.join(app.directory, 'gradle.properties')).writeAsStringSync(
+      'org.gradle.jvmargs=-Xmx77g -Dkept=yes\norg.gradle.workers.max=77\n',
+    );
+    File(p.join(app.directory, 'gradlew')).writeAsStringSync(r'''#!/bin/sh
+printf 'argument=%s\n' "$@"
+printf 'build=%s\n' "$MULTIPLEXOR_BUILD"
+mkdir -p build
+printf jar > build/result.jar
+''');
+    expect(app.toJson().toString(), isNot(contains('99999')));
+    Map<String, Object?> state = run(
+      'sized',
+      <BuildProject>[app],
+      <String>['app:one'],
+    );
+    expect(await ProjectWorker(store, state).execute(), 0);
+    Map<String, Object?> job = projectObject(
+      (state['jobs'] as List<Object?>).single,
+    );
+    String log = File(job['logPath'] as String).readAsStringSync();
+    expect(log, isNot(contains('77')));
+    expect(log, contains('argument=-Pname=value\n'));
+    expect(log, contains('-Dkept=yes'));
+    expect(
+      log,
+      contains(
+        'argument=--max-workers=${projectObject(job['allocation'])['workers']}\n',
+      ),
+    );
+    expect(log, contains('build=app/one\n'));
+  }, skip: Platform.isWindows);
+
+  test('memory pressure marks the newest build as paused', () async {
+    BuildProject app = project('app', <Map<String, Object?>>[
+      target('one'),
+      target('two'),
+    ]);
+    File gate = File(p.join(fixture.path, 'gate'));
+    File(p.join(app.directory, 'gradlew')).writeAsStringSync('''#!/bin/sh
+while [ ! -f '${gate.path}' ]; do sleep 0.1; done
+mkdir -p build
+printf jar > build/result.jar
+''');
+    Map<String, Object?> state = run(
+      'paused',
+      <BuildProject>[app],
+      <String>['app:one', 'app:two'],
+    );
+    bool pressure = false;
+    Future<int> result = ProjectWorker(
+      store,
+      state,
+      probe: (_) async =>
+          ProjectHostSample(8, 16384, 12000, pressure, 0, const <int, int>{}),
+    ).execute();
+    List<Map<String, Object?>> jobs() => (state['jobs'] as List<Object?>)
+        .map(projectObject)
+        .toList(growable: false);
+    Future<void> until(bool Function() ready) async {
+      DateTime deadline = DateTime.now().add(const Duration(seconds: 60));
+      while (!ready()) {
+        if (DateTime.now().isAfter(deadline)) fail(jsonEncode(state['jobs']));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+    }
+
+    try {
+      await until(
+        () => jobs().every(
+          (Map<String, Object?> job) => job['status'] == 'running',
+        ),
+      );
+      pressure = true;
+      await until(() => jobs()[1]['paused'] == true);
+      expect(jobs()[0]['paused'], isNull);
+      await until(() {
+        Map<String, Object?> allocation = projectObject(
+          projectReadJson(store.workerFile)['allocation'],
+        );
+        return (allocation['paused'] as List<Object?>).contains('app/two');
+      });
+    } finally {
+      pressure = false;
+      gate.writeAsStringSync('open');
+    }
+    expect(await result, 0);
+    expect(jobs()[1]['paused'], isNull);
   }, skip: Platform.isWindows);
 
   test('recorded durations start the longest target first', () async {
@@ -1698,6 +1916,53 @@ done
     skip: Platform.isWindows,
   );
 
+  test('sources edited while a run prepares are captured again', () async {
+    final BuildProject app = declare(
+      project('app', <Map<String, Object?>>[target('one')]),
+      declaration('app', <Map<String, Object?>>[
+        target('one', artifactPath: 'build/app-2.jar'),
+      ]),
+    );
+    projectAtomicJson(store.catalogFile, <String, Object?>{
+      'schema': 1,
+      'projects': <Object?>[app.toJson()],
+    });
+    final File input = File(p.join(app.directory, 'input.txt'));
+    final File script = File(p.join(app.directory, 'build.gradle'));
+    final File wrapper = File(p.join(app.directory, 'gradlew'));
+    wrapper.writeAsStringSync(
+      wrapper.readAsStringSync().replaceFirst(
+        '    printf',
+        "    printf 'edited meanwhile' > '${input.path}'\n"
+            "    printf '// edited' > '${script.path}'\n    printf",
+      ),
+    );
+    final Map<String, Object?> state = run(
+      'edited',
+      <BuildProject>[app],
+      <String>['app:one'],
+    );
+    final int exit = await ProjectWorker(store, state).execute();
+    final Map<String, Object?> job = jobsByKey(state)['app:one']!;
+    expect(exit, 0, reason: '${state['error']} ${job['error']}');
+    final Map<String, Object?> artifact = projectObject(
+      (job['artifacts'] as List<Object?>).single,
+    );
+    expect(p.basename(artifact['file'] as String), 'app-2.jar');
+    expect(
+      File(artifact['file'] as String).readAsStringSync(),
+      'edited meanwhile',
+    );
+    expect(
+      projectObject(state['sourceHashes'])['app'],
+      (await indexProjectSources(app.directory)).hash,
+    );
+    expect(
+      store.projects().single.targets.single.artifacts.single.path,
+      'build/app-2.jar',
+    );
+  }, skip: Platform.isWindows);
+
   test('unreadable declarations fail only their own targets', () async {
     BuildProject broken = declare(
       project('broken', <Map<String, Object?>>[target('one')]),
@@ -1723,6 +1988,101 @@ done
     expect(File(jobs['broken:one']!['logPath'] as String).existsSync(), isTrue);
     expect(jobs['consumer:one']!['status'], 'blocked');
     expect(jobs['app:one']!['status'], 'succeeded');
+  }, skip: Platform.isWindows);
+
+  test('changed declarations are read at the same time', () async {
+    List<BuildProject> projects = <BuildProject>[];
+    for ((String, String) pair in <(String, String)>[
+      ('app', 'lib'),
+      ('lib', 'app'),
+    ]) {
+      BuildProject declared = declare(
+        project(pair.$1, <Map<String, Object?>>[target('one')]),
+        declaration(pair.$1, <Map<String, Object?>>[target('one')]),
+      );
+      File wrapper = File(p.join(declared.directory, 'gradlew'));
+      // Each read waits for the other to start.
+      wrapper.writeAsStringSync(
+        wrapper.readAsStringSync().replaceFirst('    printf', '''
+    touch '${fixture.path}/${pair.$1}.started'
+    waited=0
+    while [ ! -f '${fixture.path}/${pair.$2}.started' ]; do
+      waited=\$((waited + 1))
+      if [ "\$waited" -gt 600 ]; then exit 9; fi
+      sleep 0.1
+    done
+    printf'''),
+      );
+      projects.add(declared);
+    }
+    Map<String, Object?> state = run('together', projects, <String>[
+      'app:one',
+      'lib:one',
+    ])..['memoryMiB'] = 8192;
+    int result = await ProjectWorker(
+      store,
+      state,
+      probe: (_) async =>
+          const ProjectHostSample(4, 16384, 12000, false, 0, <int, int>{}),
+    ).execute();
+    expect(result, 0, reason: jsonEncode(state['jobs']));
+  }, skip: Platform.isWindows);
+
+  test('finished jobs say where their time went', () async {
+    BuildProject app = project('app', <Map<String, Object?>>[
+      target('api'),
+      target('one', dependencies: <String>['app:api']),
+    ]);
+    Map<String, Object?> state = run(
+      'timed',
+      <BuildProject>[app],
+      <String>['app:one'],
+    );
+    expect(await ProjectWorker(store, state).execute(), 0);
+    Map<String, Object?> saved = projectReadJson(store.runFile('timed'));
+    expect(
+      projectObject(saved['phaseSeconds']).keys,
+      unorderedEquals(<String>['queue', 'prepare']),
+    );
+    Map<String, Map<String, Object?>> jobs = jobsByKey(saved);
+    for (Map<String, Object?> job in jobs.values) {
+      Map<String, Object?> phases = projectObject(job['phaseSeconds']);
+      expect(
+        phases.keys,
+        containsAll(<String>[
+          'queue',
+          'sync',
+          'git',
+          'gradle',
+          'collect',
+          'deliver',
+        ]),
+      );
+      expect(phases['gradle'], greaterThan(0));
+      expect(job['waitReason'], isNull);
+    }
+    Map<String, Object?> waits = projectObject(jobs['app:one']!['waitSeconds']);
+    expect(waits['dependency'], greaterThan(0));
+    expect(
+      projectObject(jobs['app:api']!['waitSeconds']).keys,
+      isNot(contains('dependency')),
+    );
+  }, skip: Platform.isWindows);
+
+  test('a killed run is not written back by its last cleanup', () async {
+    BuildProject app = project('app', <Map<String, Object?>>[target('one')]);
+    ProjectStore killed = _KilledStore(store.workspace, 'doomed');
+    Map<String, Object?> state = run(
+      'doomed',
+      <BuildProject>[app],
+      <String>['app:one'],
+    );
+    await ProjectWorker(killed, state).execute();
+    expect(
+      projectObject((state['jobs'] as List<Object?>).single)['status'],
+      'succeeded',
+    );
+    expect(store.runFile('doomed').parent.existsSync(), isFalse);
   }, skip: Platform.isWindows);
 
   test('declarations drop removed targets and add new requirements', () async {
@@ -1790,4 +2150,20 @@ done
     catalog.writeAsStringSync('[versions]\nminecraft = "26.3"\n');
     expect(await projectDefinitionHash(source), isNot(before));
   });
+}
+
+/// Deletes the run's record while the worker is still cleaning up, as
+/// `projects kill` does.
+class _KilledStore extends ProjectStore {
+  _KilledStore(super.workspace, this.run);
+
+  final String run;
+
+  @override
+  void discard(FileSystemEntity entry) {
+    super.discard(entry);
+    if (entry.path == runSnapshots(run).path) {
+      runFile(run).parent.deleteSync(recursive: true);
+    }
+  }
 }

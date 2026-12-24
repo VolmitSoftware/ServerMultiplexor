@@ -180,9 +180,20 @@ class WindowsConsole {
   /// Whether click-only mouse reporting is on. Mirrors the `?1000` sequence
   /// [TermIo] writes: Windows delivers mouse input as records either way, so
   /// this is what decides whether press, release, and wheel records become
-  /// bytes or are dropped. Motion records are always ignored.
+  /// bytes or are dropped. Motion is dropped unless [mouseDrag] or
+  /// [mouseHover] is set.
   set mouseReporting(bool enabled) {
     _mouseReporting = enabled;
+  }
+
+  /// Mirrors `?1002`: motion with a button held is reported too.
+  set mouseDrag(bool enabled) {
+    _mouse.drag = enabled;
+  }
+
+  /// Mirrors `?1003`: motion without a button is reported too.
+  set mouseHover(bool enabled) {
+    _mouse.hover = enabled;
   }
 
   /// Puts the console into raw mode, remembering the modes to put back.
@@ -424,14 +435,16 @@ class WindowsConsole {
 }
 
 /// Turns MOUSE_EVENT_RECORD fields into the SGR (`?1006`) reports [TermIo]
-/// asks xterm for, matching click-only reporting.
+/// asks xterm for: clicks and the wheel, and drags when [drag] is set.
 class WindowsMouseTranslator {
+  bool drag = false;
+  bool hover = false;
+
   /// The button whose press was reported, so its release can be. Null when
   /// none was, as for the back and forward buttons.
   int? _pressedButton;
 
-  /// The report for one record, or null when click-only xterm reporting would
-  /// send nothing for it.
+  /// The report for one record, or null when xterm would send nothing for it.
   String? translate({
     required int col,
     required int row,
@@ -443,12 +456,13 @@ class WindowsMouseTranslator {
       final int delta = (buttons >> 16).toSigned(16);
       return _sgr(delta > 0 ? 64 : 65, col, row, pressed: true);
     }
-    if ((flags & (_mouseHWheeled | _mouseMoved)) != 0) {
-      // Horizontal scrolling, passive motion, and drags are not reported.
-      // The eventual release still carries its current coordinates, so
-      // press/release hit testing remains intact.
-      return null;
+    if ((flags & _mouseMoved) != 0) {
+      final int? held = _pressedButton;
+      return held == null
+          ? (hover ? _sgr(35, col, row, pressed: true) : null)
+          : (drag ? _sgr(32 + held, col, row, pressed: true) : null);
     }
+    if ((flags & _mouseHWheeled) != 0) return null;
     final int? button = _buttonCode(buttons);
     if (button != null) {
       _pressedButton = button;

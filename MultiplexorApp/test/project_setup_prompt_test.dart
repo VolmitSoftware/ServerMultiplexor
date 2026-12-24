@@ -64,14 +64,6 @@ void main() {
       ]);
       expect(result.data['result'], isNull);
       expect(result.output, contains('CONVERT GRADLE PROJECT'));
-      expect(
-        result.output,
-        contains('project root containing gradlew and build.gradle'),
-      );
-      expect(
-        result.output,
-        contains('confirm to write them and scan the project'),
-      );
       expect(result.output, contains('CONVERSION PREVIEW'));
       expect(result.output, contains('bukkit: plugin (.)'));
       expect(result.output, contains('create: gradle/multiplexor.gradle'));

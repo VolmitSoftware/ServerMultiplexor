@@ -4,7 +4,7 @@ import '../../utils/native_directory_picker.dart';
 import '../../utils/terminal/ansi.dart';
 import '../../utils/terminal/button.dart';
 import '../../utils/terminal/frame_patch.dart';
-import '../../utils/terminal/nebula.dart';
+import '../../utils/terminal/space.dart';
 import '../../utils/prompt/prompt_layer.dart';
 import '../../utils/terminal/panel.dart';
 import '../../utils/terminal/term_events.dart';
@@ -55,7 +55,7 @@ class ProjectDestinationEditor {
     required List<Map<String, Object?>> destinations,
     bool canDeliver = false,
     bool newDestination = false,
-    this.spaceEnabled = true,
+    this.space,
     ProjectTerminal? terminal,
     MonitorTheme? theme,
     ProjectDirectoryPicker? directoryPicker,
@@ -69,7 +69,9 @@ class ProjectDestinationEditor {
            .toList(growable: false),
        _canDeliver = canDeliver,
        _terminal = terminal ?? const DartProjectTerminal(),
-       _theme = theme ?? MonitorTheme.cached,
+       _theme = (theme ?? MonitorTheme.cached).withTransparency(
+         space?.transparent ?? false,
+       ),
        _directoryPicker =
            directoryPicker ?? NativeDirectoryPicker().pickDirectory,
        _connections = connections,
@@ -91,7 +93,7 @@ class ProjectDestinationEditor {
 
   final List<Map<String, Object?>> _destinations;
   final bool _canDeliver;
-  final bool spaceEnabled;
+  final SpaceBackground? space;
   final ProjectTerminal _terminal;
   final MonitorTheme _theme;
   final ProjectDirectoryPicker _directoryPicker;
@@ -124,6 +126,7 @@ class ProjectDestinationEditor {
   _DestinationPending? _pending;
   int _pendingSelection = -1;
   String? _pressed;
+  String? _hovered;
   String? _previousFrame;
   final _motion = Stopwatch();
   int _lastWidth = 0;
@@ -210,12 +213,17 @@ class ProjectDestinationEditor {
     _previousFrame = null;
     try {
       _terminal.activate();
-      if (spaceEnabled) _motion.start();
+      if (space?.active(_theme) ?? false) _motion.start();
+      final ProjectFramePace pace = ProjectFramePace();
       while (_active) {
-        _render();
+        if (pace.due) {
+          _render();
+          pace.drawn();
+        }
         TermEvent? event = _terminal.readEventTimeout(
           const Duration(milliseconds: 40),
         );
+        pace.read(event);
         if (event != null) await _handle(event);
         await Future<void>.delayed(const Duration(milliseconds: 1));
       }
@@ -495,6 +503,7 @@ class ProjectDestinationEditor {
       ProjectRemotePick? picked = await PromptLayer.over(
         _previousFrame?.split('\n') ?? const [],
         () => pick(_connection.isEmpty ? null : _connection),
+        theme: _theme,
       );
       if (picked != null) {
         _connection = picked.connection;
@@ -511,6 +520,10 @@ class ProjectDestinationEditor {
   }
 
   Future<void> _activate(String id) async {
+    if (id == 'cancel') {
+      _editing = null;
+      return;
+    }
     _commitEdit();
     if (_pending != null) {
       if (id == 'confirm') _confirm();
@@ -580,6 +593,10 @@ class ProjectDestinationEditor {
   }
 
   Future<void> _handle(TermEvent event) async {
+    if (event.kind == TermEventKind.mouseMove) {
+      _hovered = _hit(event);
+      return;
+    }
     if (event.kind == TermEventKind.mouseDown) {
       _pressed = event.button == 0 ? _hit(event) : null;
       return;
@@ -592,12 +609,16 @@ class ProjectDestinationEditor {
       }
       return;
     }
+    _hovered = null;
     if (event.kind == TermEventKind.ctrlC) {
       _active = false;
       return;
     }
     if (_pending != null) {
-      if (event.kind == TermEventKind.char && event.char == 'y') _confirm();
+      if (event.kind == TermEventKind.enter ||
+          (event.kind == TermEventKind.char && event.char == 'y')) {
+        _confirm();
+      }
       if (event.kind == TermEventKind.escape ||
           (event.kind == TermEventKind.char && event.char == 'n')) {
         _pending = null;
@@ -700,6 +721,13 @@ class ProjectDestinationEditor {
     return _fit(value.toString(), width);
   }
 
+  /// Opens the folder picker from the Path row.
+  ButtonSpec _browse(int width) => ButtonSpec(
+    id: 'browse',
+    label: 'Browse',
+    shortcut: width < 64 ? null : 'f',
+  );
+
   String _fieldLine(_DestinationField field, int width) {
     String label = switch (field) {
       _DestinationField.name => 'Name',
@@ -717,8 +745,12 @@ class ProjectDestinationEditor {
       _DestinationField.auto => 'Auto deliver',
       _DestinationField.location => 'Location',
     };
-    bool browse = field == _DestinationField.address && _kind == 'directory';
-    int valueWidth = width - 21 - (browse ? 8 : 0);
+    final ButtonSpec? browse =
+        field == _DestinationField.address && _kind == 'directory'
+        ? _browse(_terminal.columns)
+        : null;
+    int valueWidth =
+        width - 20 - (browse == null ? 0 : chipWidth(browse, _theme) + 1);
     String value;
     if (_editing == field) {
       value = _editView(valueWidth);
@@ -754,10 +786,8 @@ class ProjectDestinationEditor {
               ? 'Use instance version'
               : 'Any version (optional)',
         _DestinationField.folder => '< $_folder >',
-        _DestinationField.restart =>
-          _restart ? 'On: restart a running server' : 'Off',
-        _DestinationField.auto =>
-          _auto ? 'On: after every good build' : 'Off: deliver with d',
+        _DestinationField.restart => _switch(_restart),
+        _DestinationField.auto => _switch(_auto),
         _DestinationField.location => '',
       };
       if (field == _DestinationField.name && _selected >= 0) {
@@ -766,48 +796,81 @@ class ProjectDestinationEditor {
       value = _fit(projectText(value), valueWidth);
     }
     String line = '${_focus == field ? '>' : ' '} ${label.padRight(17)} $value';
-    String styled = _focus == field
+    final String styled = _focus == field
         ? _theme.paint(line, '${_theme.bold}${_theme.accent}')
+        : _hovered == 'field:${field.name}'
+        ? _theme.paint(line, '${_theme.bold}${_theme.textStrong}')
         : line;
-    return browse
-        ? '$styled ${renderButton(label: '...', theme: _theme, state: _pressed == 'browse' ? ButtonState.pressed : ButtonState.normal)}'
-        : styled;
+    return browse == null
+        ? styled
+        : '$styled ${renderChip(browse, _theme, state: buttonStateFor(browse, _hovered, _pressed))}';
   }
+
+  String _switch(bool on) =>
+      '${on ? _theme.glyphs.bulletOn : _theme.glyphs.bulletOff} '
+      '${on ? 'On' : 'Off'}';
 
   void _render() {
     int width = math.max(1, _terminal.columns);
     int height = math.max(1, _terminal.lines);
     _hits.clear();
+    // The same gutters as the dashboard: text at [inset], and sections with
+    // two columns of their own at [margin].
+    final int inset = width < 48
+        ? 0
+        : width < 104
+        ? 2
+        : 3;
+    final int margin = math.max(0, inset - 2);
+    final int body = width - 2 * margin;
+    final int room = width - 2 * inset;
+    final String gutter = ' ' * inset;
     List<String> lines = <String>[
-      _theme.paint(
-        'MULTIPLEXOR / DESTINATIONS',
-        '${_theme.bold}${_theme.accent}',
-      ),
+      '$gutter${_theme.paint('MULTIPLEXOR', '${_theme.bold}${_theme.accent}')}'
+          '  ${_theme.paint('Destinations', '${_theme.bold}${_theme.textStrong}')}',
     ];
+    void addChips(ButtonRowRender chips) {
+      _hits[lines.length] = shiftSpans(chips.spans, inset);
+      lines.add('$gutter${chips.row}');
+    }
+
+    ButtonRowRender chipRow(List<ButtonSpec> buttons) => layoutChips(
+      buttons: buttons,
+      width: room,
+      theme: _theme,
+      hoveredId: _hovered,
+      pressedId: _pressed,
+    );
     if (width < 48 || height < 14) {
-      lines.add('Use a terminal at least 48 columns by 14 rows.');
-      lines.add('q / Esc: Back');
+      lines.add('Needs 48 columns and 14 rows.');
+      addChips(
+        chipRow(const <ButtonSpec>[
+          ButtonSpec(id: 'back', label: 'Back', shortcut: 'q'),
+        ]),
+      );
     } else {
       bool lateral = width >= 96;
       String location = _selected < 0
           ? 'New location'
           : '${_selected + 1}/${_destinations.length}  $_name';
+      final bool located = _focus == _DestinationField.location;
       lines.add(
-        _theme.paint(
-          '${_focus == _DestinationField.location ? '>' : ' '} Location  < $location >${_dirty ? '  unsaved' : ''}',
-          _focus == _DestinationField.location ? _theme.accent : _theme.muted,
-        ),
+        '${gutter.substring(2)}${_theme.paint('${located ? '>' : ' '} Location  < $location >${_dirty ? '  unsaved' : ''}', located
+            ? _theme.accent
+            : _hovered == 'field:location'
+            ? _theme.textStrong
+            : _theme.muted)}',
       );
       _hits[1] = <ButtonSpan>[
         ButtonSpan(id: 'field:location', colStart: 0, colEnd: width),
       ];
       int savedWidth = lateral ? math.min(32, (width * 0.28).floor()) : 0;
       int formOffset = lateral ? savedWidth + 1 : 0;
-      int formWidth = width - formOffset;
+      int formWidth = body - formOffset;
       List<_DestinationField> formFields = _formFields;
       final spacious = height >= 20 && _theme.panel.isNotEmpty;
       final stride = spacious
-          ? ((height - 10) ~/ formFields.length).clamp(1, 3)
+          ? ((height - 9) ~/ formFields.length).clamp(1, 3)
           : 1;
       final fields = <String>[];
       for (final field in formFields) {
@@ -833,18 +896,19 @@ class ProjectDestinationEditor {
       for (int index = 0; index < formFields.length; index++) {
         _DestinationField field = formFields[index];
         if (!_fields.contains(field)) continue;
+        final int end = margin + formOffset + formWidth - 2;
+        final int browse =
+            field == _DestinationField.address && _kind == 'directory'
+            ? chipWidth(_browse(width), _theme)
+            : 0;
         final spans = <ButtonSpan>[
           ButtonSpan(
             id: 'field:${field.name}',
-            colStart: formOffset + 2,
-            colEnd:
-                width -
-                (field == _DestinationField.address && _kind == 'directory'
-                    ? 11
-                    : 2),
+            colStart: margin + formOffset + 2,
+            colEnd: browse == 0 ? end : end - browse - 1,
           ),
-          if (field == _DestinationField.address && _kind == 'directory')
-            ButtonSpan(id: 'browse', colStart: width - 10, colEnd: width - 3),
+          if (browse > 0)
+            ButtonSpan(id: 'browse', colStart: end - browse, colEnd: end),
         ];
         for (int i = 0; i < stride; i++) {
           _hits[index * stride + 3 + i] = List.of(spans);
@@ -855,7 +919,7 @@ class ProjectDestinationEditor {
             ? stride
             : 1;
         int capacity = math.min(
-          math.max(1, (height - (spacious ? 10 : 9)) ~/ savedStride),
+          math.max(1, (height - 9) ~/ savedStride),
           math.max(5, _destinations.length),
         );
         int start = math.max(0, _selected - capacity + 1);
@@ -868,7 +932,11 @@ class ProjectDestinationEditor {
           String name = projectText(_destinations[index]['name']);
           final label = _theme.paint(
             '${index == _selected ? '>' : ' '} $name',
-            index == _selected ? _theme.accent : _theme.text,
+            index == _selected
+                ? _theme.accent
+                : _hovered == 'saved:$index'
+                ? '${_theme.bold}${_theme.textStrong}'
+                : _theme.text,
           );
           for (int i = 0; i < savedStride; i++) {
             final line = i == (savedStride - 1) ~/ 2 ? label : '';
@@ -885,8 +953,8 @@ class ProjectDestinationEditor {
                 .add(
                   ButtonSpan(
                     id: 'saved:$index',
-                    colStart: 2,
-                    colEnd: savedWidth - 2,
+                    colStart: margin + 2,
+                    colEnd: margin + savedWidth - 2,
                   ),
                 );
           }
@@ -908,101 +976,88 @@ class ProjectDestinationEditor {
           index++
         ) {
           lines.add(
-            '${index < savedPanel.length ? savedPanel[index] : ' ' * savedWidth} '
+            '${' ' * margin}${index < savedPanel.length ? savedPanel[index] : ' ' * savedWidth} '
             '${index < form.length ? form[index] : ' ' * formWidth}',
           );
         }
       } else {
-        lines.addAll(form);
+        lines.addAll(form.map((String line) => '${' ' * margin}$line'));
       }
       if (spacious) {
-        while (lines.length < height - 6) {
+        while (lines.length < height - 4) {
           lines.add('');
         }
       }
       String message = _pending == _DestinationPending.remove
-          ? 'Remove $_name? Destination files stay unchanged. y/n'
+          ? 'Remove $_name? Its files are kept.'
           : _pending != null
-          ? 'Discard unsaved changes? y discard / n keep editing'
+          ? 'Discard unsaved changes?'
           : _notice.isNotEmpty
           ? _notice
-          : _focus == _DestinationField.minecraft
-          ? switch (_kind) {
-              'directory' => 'Delivery filter; blank allows any MC version.',
-              'instance' => 'Blank = instance version; entered must match.',
-              _ => 'Delivery filter; exact MC version is required.',
-            }
-          : _focus == _DestinationField.auto
-          ? 'Off: builds skip this destination until you press d.'
-          : _focus == _DestinationField.restart
-          ? 'A stopped server stays stopped after an upload.'
-          : _focus == _DestinationField.address && _remote
-          ? 'Enter picks a server from the panel.'
-          : _editing != null
-          ? 'Enter accepts this field. Esc cancels this field.'
-          : 'Minecraft version filters delivered artifacts.';
+          : '';
       lines.add(
-        _theme.paint(
-          message,
-          _pending != null
-              ? _theme.warn
-              : _notice.isNotEmpty
-              ? _theme.danger
-              : _theme.muted,
-        ),
+        gutter +
+            _theme.paint(
+              message,
+              _pending != null
+                  ? _theme.warn
+                  : _notice.isNotEmpty
+                  ? _theme.danger
+                  : _theme.muted,
+            ),
       );
       List<ButtonSpec> buttons = _pending != null
           ? <ButtonSpec>[
               ButtonSpec(
                 id: 'confirm',
                 label: _pending == _DestinationPending.remove
-                    ? 'REMOVE'
-                    : 'DISCARD',
+                    ? 'Remove'
+                    : 'Discard',
                 shortcut: 'y',
                 danger: true,
               ),
               const ButtonSpec(
                 id: 'keep',
-                label: 'KEEP EDITING',
+                label: 'Keep editing',
                 shortcut: 'n',
               ),
             ]
           : <ButtonSpec>[
-              const ButtonSpec(id: 'back', label: 'BACK', shortcut: 'q'),
-              const ButtonSpec(id: 'new', label: 'NEW', shortcut: 'a'),
-              const ButtonSpec(id: 'save', label: 'SAVE', shortcut: 's'),
+              const ButtonSpec(id: 'back', label: 'Back', shortcut: 'q'),
+              const ButtonSpec(id: 'new', label: 'New', shortcut: 'a'),
+              const ButtonSpec(id: 'save', label: 'Save', shortcut: 's'),
               ButtonSpec(
                 id: 'remove',
-                label: 'REMOVE',
+                label: 'Remove',
                 shortcut: 'r',
                 enabled: _selected >= 0,
                 danger: true,
               ),
               ButtonSpec(
                 id: 'deliver',
-                label: 'DELIVER',
+                label: 'Deliver',
                 shortcut: 'd',
                 enabled: _deliverEnabled,
               ),
             ];
-      final actions = layoutActions(
-        primaryId: _pending == null ? 'save' : 'keep',
-        tall: spacious,
-        buttons: buttons,
-        width: width,
-        theme: _theme,
-        showShortcuts: width >= 64,
-        pressedId: _pressed,
+      addChips(
+        layoutChips(
+          primaryId: _pending == null ? 'save' : 'confirm',
+          buttons: buttons,
+          width: room,
+          theme: _theme,
+          showShortcuts: width >= 64,
+          hoveredId: _hovered,
+          pressedId: _pressed,
+        ),
       );
-      for (final row in actions) {
-        _hits[lines.length] = row.spans;
-        lines.add(row.row);
-      }
-      if (lines.length < height && _pending == null) {
-        final hint = _kind == 'directory'
-            ? 'Tab field   Enter edit   f choose folder'
-            : 'Tab field   Enter edit   ← → cycle';
-        lines.add(_theme.paint(hint, _theme.muted));
+      if (lines.length < height && _editing != null) {
+        addChips(
+          chipRow(const <ButtonSpec>[
+            ButtonSpec(id: 'accept', label: 'Accept', shortcut: 'Enter'),
+            ButtonSpec(id: 'cancel', label: 'Cancel', shortcut: 'Esc'),
+          ]),
+        );
       }
     }
     while (lines.length < height) {
@@ -1015,7 +1070,9 @@ class ProjectDestinationEditor {
     final tick =
         _motion.elapsedMilliseconds ~/ NebulaLayer.interval.inMilliseconds;
     final next =
-        (spaceEnabled ? NebulaLayer(rows, width, _theme).rowsAt(tick) : rows)
+        (space?.active(_theme) ?? false
+                ? NebulaLayer(rows, width, _theme, space: space).rowsAt(tick)
+                : rows)
             .join('\n');
     String patch = renderTerminalPatch(
       previous: _previousFrame,

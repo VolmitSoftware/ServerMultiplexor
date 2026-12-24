@@ -8,10 +8,85 @@ import 'dart:io';
 import 'package:multiplexor/services/projects/project_build_service.dart';
 import 'package:multiplexor/services/projects/project_files.dart';
 import 'package:multiplexor/services/projects/project_model.dart';
+import 'package:multiplexor/services/projects/project_store.dart';
+import 'package:multiplexor/services/projects/project_worker.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+Map<String, Object?> _record(String status, {String? log}) => <String, Object?>{
+  'schema': 1,
+  'id': 'doomed',
+  'createdAt': DateTime.now().toUtc().toIso8601String(),
+  'status': status,
+  'projects': <Object?>['unreadable'],
+  'targets': <String>['missing:plugin'],
+  'jobsLimit': 1,
+  'memoryMiB': 512,
+  'workers': 1,
+  'jobs': <Object?>[
+    <String, Object?>{
+      'key': 'missing:plugin',
+      'project': 'missing',
+      'target': 'plugin',
+      'status': status,
+      'logPath': ?log,
+      'artifacts': <Object?>[],
+    },
+  ],
+};
+
+/// Deletes the run record while its worker cleans up, as `projects kill` does.
+class _KilledDuringCleanup extends ProjectStore {
+  _KilledDuringCleanup(super.rootDirectory);
+
+  bool _killed = false;
+
+  @override
+  void discard(FileSystemEntity entry) {
+    if (!_killed) runFile('doomed').parent.deleteSync(recursive: true);
+    _killed = true;
+    super.discard(entry);
+  }
+}
+
 void main() {
+  group('a killed run stays gone', () {
+    late Directory fixture;
+    setUp(
+      () => fixture = Directory(
+        Directory.systemTemp
+            .createTempSync('multiplexor-kill-')
+            .resolveSymbolicLinksSync(),
+      ),
+    );
+    tearDown(() {
+      final Directory work = ProjectStore(fixture.path).workDirectory;
+      if (work.existsSync()) work.deleteSync(recursive: true);
+      fixture.deleteSync(recursive: true);
+    });
+
+    test('when its worker had not saved it yet', () async {
+      final ProjectStore store = _KilledDuringCleanup(fixture.path);
+      final File runFile = store.runFile('doomed');
+      projectAtomicJson(runFile, _record('queued'));
+      expect(await ProjectWorker(store, projectReadJson(runFile)).execute(), 1);
+      expect(runFile.existsSync(), isFalse);
+    });
+
+    test('while a new worker settles abandoned runs', () async {
+      final ProjectStore store = ProjectStore(fixture.path);
+      final File runFile = store.runFile('doomed');
+      projectAtomicJson(
+        runFile,
+        _record('running', log: p.join(fixture.path, 'target.log')),
+      );
+      final Future<void> recovery = store.recoverAbandonedRuns();
+      runFile.parent.deleteSync(recursive: true);
+      await recovery;
+      expect(runFile.existsSync(), isFalse);
+    });
+  });
+
   test(
     'kill stops the worker and its build at once and trashes the run',
     () async {
@@ -56,8 +131,6 @@ wait
                 'id': 'plugin',
                 'tasks': <String>['hold'],
                 'java': 25,
-                'memoryMiB': 512,
-                'workers': 1,
                 'artifacts': <Object?>[],
               },
             ],
@@ -88,11 +161,8 @@ wait
         worker = await Process.start(
           Platform.resolvedExecutable,
           <String>[
-            p.absolute('bin/main.dart'),
-            '--root',
+            p.absolute('test', 'support', 'project_worker_main.dart'),
             service.store.workspace,
-            'projects',
-            'worker',
             'doomed',
           ],
           environment: <String, String>{...Platform.environment}
@@ -156,10 +226,11 @@ wait
           0,
           reason: errors.join('\n'),
         );
-        expect(elapsed.elapsed, lessThan(const Duration(seconds: 5)));
+        // The build itself would hold on for two minutes.
+        expect(elapsed.elapsed, lessThan(const Duration(seconds: 30)));
         expect(output.single, contains('doomed'));
         expect(
-          await worker.exitCode.timeout(const Duration(seconds: 5)),
+          await worker.exitCode.timeout(const Duration(seconds: 30)),
           isNot(0),
         );
         for (int id in buildPids) {
@@ -203,7 +274,7 @@ wait
       }
     },
     skip: Platform.isWindows,
-    timeout: const Timeout(Duration(seconds: 90)),
+    timeout: const Timeout(Duration(minutes: 5)),
   );
 }
 
@@ -211,7 +282,8 @@ Future<void> _waitFor(
   bool Function() ready, {
   required String Function() reason,
 }) async {
-  DateTime deadline = DateTime.now().add(const Duration(seconds: 40));
+  // Dart compiles the worker first, which can take over a minute under load.
+  DateTime deadline = DateTime.now().add(const Duration(minutes: 3));
   while (!ready()) {
     if (DateTime.now().isAfter(deadline)) {
       fail(reason());

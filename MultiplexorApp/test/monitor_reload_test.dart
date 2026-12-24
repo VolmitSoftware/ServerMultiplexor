@@ -19,6 +19,7 @@ void main() {
     test('follows the focused server to its new position', () {
       final MonitorReload reload = applyMonitorReload(
         next: _remote(<String>['c', 'a', 'b']),
+        fleet: const <String>['c', 'a', 'b'],
         focusBasis: const <String>['a', 'b', 'c'],
         selectedIndex: 1,
       );
@@ -29,6 +30,7 @@ void main() {
     test('keeps focus through a failed capture and restores it after', () {
       final MonitorReload outage = applyMonitorReload(
         next: _remote(const <String>[], connected: false),
+        fleet: const <String>[],
         focusBasis: const <String>['a', 'b', 'c'],
         selectedIndex: 2,
       );
@@ -37,6 +39,7 @@ void main() {
 
       final MonitorReload back = applyMonitorReload(
         next: _remote(<String>['a', 'b', 'c']),
+        fleet: const <String>['a', 'b', 'c'],
         focusBasis: outage.focusBasis,
         selectedIndex: outage.selectedIndex,
       );
@@ -46,6 +49,7 @@ void main() {
     test('closes the detail view and card of a deleted server', () {
       final MonitorReload reload = applyMonitorReload(
         next: _remote(<String>['a']),
+        fleet: const <String>['a'],
         focusBasis: const <String>['a', 'b'],
         selectedIndex: 1,
         detailInstance: 'b',
@@ -59,6 +63,7 @@ void main() {
     test('leaves views on a server that still exists open', () {
       final MonitorReload reload = applyMonitorReload(
         next: _remote(<String>['a', 'b']),
+        fleet: const <String>['a', 'b'],
         focusBasis: const <String>['a', 'b'],
         selectedIndex: 1,
         detailInstance: 'b',
@@ -71,6 +76,7 @@ void main() {
     test('a failed capture closes nothing', () {
       final MonitorReload reload = applyMonitorReload(
         next: _remote(const <String>[], connected: false),
+        fleet: const <String>[],
         focusBasis: const <String>['a'],
         selectedIndex: 0,
         detailInstance: 'a',

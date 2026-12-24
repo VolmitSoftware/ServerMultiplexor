@@ -37,6 +37,14 @@ ProjectDashboardFrame _renderTree(
   logOffset: logOffset,
 );
 
+/// The rows of the controls, found by More.
+Map<int, List<ButtonSpan>> _toolbar(
+  ProjectDashboardFrame frame,
+) => <int, List<ButtonSpan>>{
+  for (final MapEntry<int, List<ButtonSpan>> row in frame.buttons.entries)
+    if (row.value.any((ButtonSpan span) => span.id == 'm')) row.key: row.value,
+};
+
 void main() {
   List<Map<String, Object?>> catalog = <Map<String, Object?>>[
     <String, Object?>{
@@ -169,6 +177,22 @@ void main() {
     expect(row.displayStatus, 'built');
   });
 
+  test('jars built without tests say so', () {
+    ProjectDashboardRow row(bool untested) => ProjectDashboardRow(
+      project: 'example',
+      target: 'bukkit',
+      name: 'Example',
+      job: <String, Object?>{
+        'status': 'succeeded',
+        if (untested) 'untested': true,
+      },
+      registered: true,
+    );
+    expect(row(true).displayStatus, 'built');
+    expect(row(true).detail, startsWith('untested'));
+    expect(row(false).detail, isNot(contains('untested')));
+  });
+
   test('finished and interrupted run timers stop advancing', () {
     for (String status in <String>['succeeded', 'failed', 'cancelled']) {
       Map<String, Object?> completed = <String, Object?>{
@@ -232,8 +256,8 @@ void main() {
           expect(header, contains('PROJECTS /'));
           expect(header, isNot(contains('FINISHED')));
         } else {
-          expect(header, startsWith('RUNNING'));
-          expect(header, endsWith('Elapsed 10m 3s'));
+          expect(header.trimLeft(), startsWith('RUNNING'));
+          expect(header.trimRight(), endsWith('Elapsed 10m 3s'));
         }
         expect(header.length, columns);
       }
@@ -596,7 +620,7 @@ void main() {
     },
   );
 
-  test('Ice project tree and toolbar keep their padded rows clickable', () {
+  test('Ice project tree and controls keep their padded rows clickable', () {
     final theme = MonitorTheme.detect(
       env: {'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
       isTty: true,
@@ -615,15 +639,16 @@ void main() {
       );
       expect(frame.lines, hasLength(36));
       expect(frame.lines.map(Ansi.visibleLength).toSet(), {width});
-      expect(frame.buttons, hasLength(3));
-      for (final row in frame.buttons.entries) {
-        expect(
-          row.value.map((button) => button.id),
-          containsAll(['back', 'build', 'actions']),
-        );
-        expect(frame.lines[row.key], contains(theme.primaryButton));
-        expect(row.value.last.colEnd, lessThanOrEqualTo(width));
+      final toolbar = _toolbar(frame);
+      expect(toolbar, hasLength(3));
+      for (final row in toolbar.values) {
+        expect(row.map((button) => button.id), containsAll(['b', 'm']));
+        expect(row.last.colEnd, lessThanOrEqualTo(width));
       }
+      expect(
+        frame.lines[toolbar.keys.elementAt(1)],
+        contains(theme.controlFill(ControlTone.go).background),
+      );
       if (width >= 120) {
         final focus = frame.targetRows.entries.where((e) => e.value == 0);
         expect(focus, hasLength(3));
@@ -663,11 +688,11 @@ void main() {
       theme: MonitorTheme.plainAscii(),
       now: DateTime.utc(2026),
     );
-    expect(frame.lines[4], contains('[-] ALL'));
-    expect(frame.lines[5], contains('> - [-] Iris'));
-    expect(frame.lines[6], contains('|-   [X] bukkit'));
-    expect(frame.lines[7], contains('`-   [ ] fabric-26.1'));
-    expect(frame.selectAllRow, 4);
+    final int all = frame.selectAllRow!;
+    expect(frame.lines[all], contains('[-] ALL'));
+    expect(frame.lines[all + 1], contains('> - [-] Iris'));
+    expect(frame.lines[all + 2], contains('|-   [X] bukkit'));
+    expect(frame.lines[all + 3], contains('`-   [ ] fabric-26.1'));
     expect(frame.targetRows.values, <int>[0, 1, 2]);
     ProjectDashboardFrame collapsed = renderProjectDashboard(
       columns: 80,
@@ -905,7 +930,6 @@ void main() {
         lines: 24,
         showOutput: true,
       );
-      expect(full.targetColumns, columns);
       expect(full.lines.join('\n'), isNot(contains('compiler output marker')));
       expect(output.lines.join('\n'), contains('compiler output marker'));
       expect(full.lines.length, 24);
@@ -913,7 +937,6 @@ void main() {
       expect(full.lines.map(Ansi.visibleLength), everyElement(columns));
       expect(output.lines.map(Ansi.visibleLength), everyElement(columns));
       expect(full.targetRows.length, greaterThan(output.targetRows.length));
-      expect(output.targetColumns, columns);
       expect(full.logView, isNull);
       expect(output.logView!.top, greaterThan(output.targetRows.keys.last));
     }
@@ -945,8 +968,8 @@ void main() {
       );
     }
     expect(
-      frame.buttons.values.single.map((ButtonSpan span) => span.id),
-      contains('build'),
+      _toolbar(frame).values.single.map((ButtonSpan span) => span.id),
+      contains('b'),
     );
   });
 
@@ -990,7 +1013,6 @@ void main() {
         columns: columns,
         showOutput: true,
       );
-      expect(frame.targetColumns, columns);
       expect(
         frame.lines[frame.targetRows.keys.first - 1],
         isNot(contains('TIME')),
@@ -1001,8 +1023,11 @@ void main() {
       );
       final header = frame.lines.indexWhere((row) => row.contains('BUILD LOG'));
       expect(header, greaterThan(frame.targetRows.keys.last));
-      expect(frame.lines[header + 1], startsWith('| compiler output marker'));
-      expect(frame.lines[header], contains('t hide'));
+      expect(
+        frame.lines[header + 1].trimLeft(),
+        startsWith('| compiler output marker'),
+      );
+      expect(frame.lines[header], contains('[t Hide]'));
       for (MapEntry<int, int> hit in frame.targetRows.entries) {
         expect(frame.lines[hit.key], contains(nodes[hit.value].displayLabel));
       }
@@ -1025,7 +1050,6 @@ void main() {
       columns: 120,
       showOutput: true,
     );
-    expect(bounded.targetColumns, 120);
     expect(
       bounded.lines[bounded.targetRows.keys.first],
       contains('Extended project with a long display name'),
@@ -1056,13 +1080,13 @@ void main() {
         lines: height,
         theme: theme,
         showOutput: true,
-        logs: ['start', 'x' * (width - 4) * 40, 'finish'],
+        logs: ['start', 'x' * (width - (width < 104 ? 4 : 6)) * 40, 'finish'],
         logOffset: offset,
       );
       final live = page(0);
       final view = live.logView!;
       expect(view.top, greaterThan(live.targetRows.keys.last));
-      expect(view.bottom, lessThan(live.buttons.keys.first));
+      expect(view.bottom, lessThan(_toolbar(live).keys.first));
       expect(live.lines[view.bottom - 1], contains('finish'));
       expect(live.lines[view.top + 1], isNot(contains(theme.alternateRow)));
       expect(live.lines[view.top + 2], contains(theme.alternateRow));
@@ -1092,9 +1116,12 @@ void main() {
         logs: <String>['\x1b[2J$failure\x07', '', path],
       );
       final log = frame.logView!;
+      final int inset = columns < 104 ? 2 : 3;
       List<String> content = frame.lines
           .sublist(log.top + 1, log.bottom)
-          .map((String line) => line.substring(2, columns - 2).trimRight())
+          .map(
+            (String line) => line.substring(inset, columns - inset).trimRight(),
+          )
           .toList(growable: false);
       expect(content.join(' '), contains(failure));
       expect(content.join(), contains(path));
@@ -1177,8 +1204,9 @@ void main() {
       theme: MonitorTheme.plain(),
       now: DateTime.utc(2026),
     );
-    expect(frame.lines[6], contains('├─   [ ] bukkit'));
-    expect(frame.lines[7], contains('└─   [ ] fabric-26.1'));
+    final int all = frame.selectAllRow!;
+    expect(frame.lines[all + 2], contains('├─   [ ] bukkit'));
+    expect(frame.lines[all + 3], contains('└─   [ ] fabric-26.1'));
     expect(frame.lines.map(Ansi.visibleLength), everyElement(120));
   });
 
@@ -1272,67 +1300,64 @@ void main() {
     }
   });
 
-  test(
-    'action bar keeps Back and primary controls visible at narrow widths',
-    () {
-      for ((int, int) size in <(int, int)>[(48, 14), (80, 24)]) {
-        ProjectDashboardFrame frame = renderProjectDashboard(
-          columns: size.$1,
-          lines: size.$2,
-          nodes: projectDashboardTree(
-            projectDashboardRows(catalog, <String, Object?>{
-              'id': 'run-2',
-              'status': 'failed',
-              'jobs': <Object?>[
-                <String, Object?>{'key': 'iris:bukkit', 'status': 'succeeded'},
-                <String, Object?>{
-                  'key': 'iris:fabric-26.1',
-                  'status': 'failed',
-                },
-              ],
-            }),
-            <String>{},
-          ),
-          checked: <String>{},
-          limits: ProjectBuildLimits(jobs: 3, memoryMiB: 12288, workers: 6),
-          selected: 0,
-          run: run,
-          logs: <String>[],
-          notice: '',
-          stale: false,
-          theme: MonitorTheme.plainAscii(),
-          now: DateTime.utc(2026),
-        );
-        expect(frame.buttons.keys.single, size.$2 - 2);
-        List<ButtonSpan> buttons = frame.buttons.values.single;
-        expect(buttons.map((ButtonSpan button) => button.id), <String>[
-          'back',
-          'build',
-          'deploy',
-          if (size.$1 >= 80) 'retry',
-          'actions',
-        ]);
-        String row = frame.lines[frame.buttons.keys.single];
-        for (ButtonSpan button in buttons) {
-          expect(button.colStart, greaterThanOrEqualTo(0));
-          expect(button.colEnd, lessThanOrEqualTo(size.$1));
-          String label = switch (button.id) {
-            'actions' => 'MORE',
-            'deploy' => 'DELIVER',
-            'retry' => 'REBUILD FAILED',
-            _ => button.id.toUpperCase(),
-          };
-          expect(
-            row.substring(button.colStart, button.colEnd),
-            contains(label),
-          );
-        }
-        expect(frame.lines.last, contains('Space check'));
-        expect(frame.lines.last, contains('? keys'));
-        expect(frame.lines.last, isNot(contains('r rebuild failed')));
+  test('the buttons and Back stay visible at narrow widths', () {
+    for ((int, int) size in <(int, int)>[(48, 14), (80, 24)]) {
+      ProjectDashboardFrame frame = renderProjectDashboard(
+        columns: size.$1,
+        lines: size.$2,
+        nodes: projectDashboardTree(
+          projectDashboardRows(catalog, <String, Object?>{
+            'id': 'run-2',
+            'status': 'failed',
+            'jobs': <Object?>[
+              <String, Object?>{'key': 'iris:bukkit', 'status': 'succeeded'},
+              <String, Object?>{'key': 'iris:fabric-26.1', 'status': 'failed'},
+            ],
+          }),
+          <String>{},
+        ),
+        checked: <String>{},
+        limits: ProjectBuildLimits(jobs: 3, memoryMiB: 12288, workers: 6),
+        selected: 0,
+        run: run,
+        logs: <String>[],
+        notice: '',
+        stale: false,
+        theme: MonitorTheme.plainAscii(),
+        now: DateTime.utc(2026),
+      );
+      final MapEntry<int, List<ButtonSpan>> toolbar = _toolbar(
+        frame,
+      ).entries.single;
+      expect(toolbar.key, size.$2 - 3);
+      final List<ButtonSpan> buttons = toolbar.value;
+      const Map<String, String> labels = <String, String>{
+        'b': 'Build',
+        'd': 'Deliver',
+        'r': 'Rebuild failed',
+        'm': 'More v',
+      };
+      expect(buttons.map((ButtonSpan button) => button.id), <String>[
+        'b',
+        'd',
+        'r',
+        'm',
+      ]);
+      final String row = frame.lines[toolbar.key];
+      for (final ButtonSpan button in buttons) {
+        final String control = row.substring(button.colStart, button.colEnd);
+        expect(control, startsWith('['));
+        expect(control, endsWith(']'));
+        expect(control, contains(labels[button.id]));
+        if (size.$1 >= 80) expect(control, contains('${button.id}  '));
       }
-    },
-  );
+      // The first button starts level with the text above it.
+      expect(buttons.first.colStart, 2);
+      expect(frame.lines.last, startsWith('  t Log'));
+      expect(frame.lines.last, contains('? Keys'));
+      expect(frame.lines.last, contains('q Back'));
+    }
+  });
 
   test('empty catalogs render Build disabled without a clickable span', () {
     ProjectDashboardFrame frame = renderProjectDashboard(
@@ -1349,11 +1374,16 @@ void main() {
       theme: MonitorTheme.plainAscii(),
       now: DateTime.utc(2026),
     );
-    expect(frame.lines[frame.buttons.keys.single], contains('BUILD'));
-    expect(
-      frame.buttons.values.single.map((ButtonSpan button) => button.id),
-      isNot(contains('build')),
-    );
+    final MapEntry<int, List<ButtonSpan>> toolbar = _toolbar(
+      frame,
+    ).entries.single;
+    expect(frame.lines[toolbar.key], contains('b  Build'));
+    expect(toolbar.value.map((ButtonSpan button) => button.id), <String>[
+      'i',
+      's',
+      'm',
+    ]);
+    expect(frame.lines.join(), isNot(contains('ALL')));
   });
 
   test('stale state retains targets and gives a recovery message', () {
@@ -1498,30 +1528,32 @@ void main() {
     );
   });
 
-  test('DELIVER follows kept jars rather than the newest result', () {
-    List<String> buttons(Set<String> retained) => renderProjectDashboard(
-      columns: 100,
-      lines: 24,
-      nodes: projectDashboardTree(
-        projectDashboardRows(catalog, <String, Object?>{
-          'id': 'run-cancelled',
-          'status': 'cancelled',
-          'jobs': <Object?>[job('iris', 'bukkit', 'cancelled')],
-        }, retained: retained),
-        <String>{},
+  test('Deliver follows kept jars rather than the newest result', () {
+    List<String> buttons(Set<String> retained) => _toolbar(
+      renderProjectDashboard(
+        columns: 100,
+        lines: 24,
+        nodes: projectDashboardTree(
+          projectDashboardRows(catalog, <String, Object?>{
+            'id': 'run-cancelled',
+            'status': 'cancelled',
+            'jobs': <Object?>[job('iris', 'bukkit', 'cancelled')],
+          }, retained: retained),
+          <String>{},
+        ),
+        checked: <String>{},
+        limits: ProjectBuildLimits(jobs: 3, memoryMiB: 12288, workers: 6),
+        selected: 0,
+        run: null,
+        logs: <String>[],
+        notice: '',
+        stale: false,
+        theme: MonitorTheme.plainAscii(),
+        now: DateTime.utc(2026),
       ),
-      checked: <String>{},
-      limits: ProjectBuildLimits(jobs: 3, memoryMiB: 12288, workers: 6),
-      selected: 0,
-      run: null,
-      logs: <String>[],
-      notice: '',
-      stale: false,
-      theme: MonitorTheme.plainAscii(),
-      now: DateTime.utc(2026),
-    ).buttons.values.single.map((ButtonSpan button) => button.id).toList();
-    expect(buttons(<String>{'iris:bukkit'}), contains('deploy'));
-    expect(buttons(<String>{}), isNot(contains('deploy')));
+    ).values.single.map((ButtonSpan button) => button.id).toList();
+    expect(buttons(<String>{'iris:bukkit'}), contains('d'));
+    expect(buttons(<String>{}), isNot(contains('d')));
   });
 
   test('run labels name projects, outcome and age', () {
@@ -1602,7 +1634,7 @@ void main() {
       theme: MonitorTheme.plainAscii(),
       now: DateTime.utc(2026, 1, 1, 0, 0, 30),
     );
-    expect(frame.lines[1], startsWith('RUNNING  0/1: 1 running / Iris'));
+    expect(frame.lines[1], startsWith('  RUNNING  0/1: 1 running / Iris'));
     expect(frame.lines[1], isNot(contains('run-1')));
   });
 
@@ -1688,7 +1720,11 @@ void main() {
       now: DateTime.utc(2026),
     );
     expect(frame.lines.map(Ansi.visibleLength), everyElement(30));
-    expect(frame.lines.join(' '), contains('q / Esc: detach'));
+    expect(frame.lines[1], startsWith('[q Back] [m More v]'));
+    expect(frame.buttons[1]!.map((ButtonSpan span) => span.id), <String>[
+      'q',
+      'm',
+    ]);
   });
 
   group('command summaries', () {

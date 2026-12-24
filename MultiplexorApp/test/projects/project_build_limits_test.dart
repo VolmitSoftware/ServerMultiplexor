@@ -47,7 +47,13 @@ void main() {
     );
   });
 
-  tearDown(() {
+  tearDown(() async {
+    // The worker still cleans up after its last run is done.
+    final DateTime deadline = DateTime.now().add(const Duration(seconds: 20));
+    while (service.store.workerFile.existsSync() &&
+        DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
     if (service.store.workDirectory.existsSync()) {
       service.store.workDirectory.deleteSync(recursive: true);
     }
@@ -234,30 +240,6 @@ void main() {
     expect(_tree(work), <String>['runs/run-old/logs/alpha/plugin.log']);
     expect(service.store.runs().single['id'], 'run-old');
   });
-
-  test(
-    'saved memory limits reject oversized targets before creating a run',
-    () async {
-      projectAtomicJson(
-        service.store.limitsFile,
-        ProjectBuildLimits(jobs: 2, memoryMiB: 256, workers: 3).toJson(),
-      );
-      projectAtomicJson(service.store.catalogFile, <String, Object?>{
-        'projects': <Object?>[_project(fixture.path, 'alpha')],
-      });
-      List<String> errors = <String>[];
-      expect(
-        await service.command(
-          <String>['build', '--targets', 'alpha:plugin'],
-          output: fail,
-          error: errors.add,
-        ),
-        2,
-      );
-      expect(errors.single, contains('alpha:plugin needs 512 MiB'));
-      expect(service.store.runs(), isEmpty);
-    },
-  );
 
   test('rejects invalid packaging before creating a run', () async {
     projectAtomicJson(service.store.catalogFile, <String, Object?>{
@@ -575,15 +557,16 @@ void main() {
           final run = projectReadJson(service.store.runFile(second));
           final job = projectObject((run['jobs'] as List).single);
           if (job['status'] == 'running') break;
-          // The host may be busy for the entire test. Only accept a deferral
-          // if the live coordinator confirms the competing load and queue.
-          if (job['waitReason'] == 'other CPU load') {
+          // The first build holds every core until it has shown what it uses.
+          if (job['waitReason'] case final String reason) {
             final allocation = projectObject(
               projectReadJson(service.store.workerFile)['allocation'],
             );
-            if (allocation['reason'] == 'other CPU load' &&
-                projectObject(allocation['waiting'])['other CPU load'] == 1) {
-              expect(allocation['otherCores'], greaterThanOrEqualTo(1));
+            if (projectObject(allocation['waiting'])[reason] == 1) {
+              expect(<String>[
+                'waiting for cores',
+                'waiting for other programs',
+              ], contains(reason));
               expect(allocation['running'], 1);
               expect(allocation['ready'], 1);
               expect(run['status'], 'running');

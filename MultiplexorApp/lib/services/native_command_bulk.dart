@@ -1,7 +1,7 @@
 part of 'native_command_service.dart';
 
 const String _instanceBulkUsage =
-    'Usage: instance bulk <start|stop|restart|delete> <name>... [--concurrency <1-8>] [--confirm <token>]';
+    'Usage: instance bulk <start|stop|restart|force-stop|backup|delete> <name>... [--concurrency <1-8>] [--confirm <token>]';
 
 extension _NativeBulkCommands on NativeCommandService {
   Future<int> _dispatchInstanceBulk(
@@ -11,9 +11,7 @@ extension _NativeBulkCommands on NativeCommandService {
   ) async {
     final InstanceBulkAction? action = args.isEmpty
         ? null
-        : InstanceBulkAction.values
-              .where((InstanceBulkAction action) => action.name == args.first)
-              .firstOrNull;
+        : InstanceBulkAction.forCommand(args.first);
     if (action == null) {
       throw _NativeCommandException(_instanceBulkUsage, 2);
     }
@@ -61,7 +59,7 @@ extension _NativeBulkCommands on NativeCommandService {
       }
     }
     io.write(
-      '[INFO] Bulk ${action.name} selected (${names.length}): ${names.join(', ')}',
+      '[INFO] Bulk ${action.command} selected (${names.length}): ${names.join(', ')}',
     );
     if (action == InstanceBulkAction.delete) {
       final String expected = instanceBulkDeleteToken(names);
@@ -111,21 +109,33 @@ extension _NativeBulkCommands on NativeCommandService {
           case InstanceBulkAction.restart:
             await _runtimeStop(profile, target.name, io);
             await _runtimeStart(profile, target.name, io);
+          case InstanceBulkAction.forceStop:
+            await _runtimeForceStop(profile, target.name, io);
+          case InstanceBulkAction.backup:
+            await _backupCreate(
+              profile,
+              target.name,
+              io,
+              includeLogs: false,
+              reason: 'manual',
+            );
           case InstanceBulkAction.delete:
             await _instanceDelete(profile, target.name, io: io);
+          case InstanceBulkAction.reinstall:
+            throw StateError('Only remote servers can be reinstalled');
         }
         succeeded++;
-        io.write('[OK] ${target.name}: ${action.name}');
+        io.write('[OK] ${target.name}: ${action.command}');
       } catch (error) {
         failed++;
         final String message = error is _NativeCommandException
             ? error.message
             : error.toString();
-        io.error('[ERROR] ${target.name}: ${action.name} failed: $message');
+        io.error('[ERROR] ${target.name}: ${action.command} failed: $message');
       }
     }, concurrency: concurrency);
     io.write(
-      '[INFO] Bulk ${action.name}: $succeeded succeeded, $skipped skipped, $failed failed',
+      '[INFO] Bulk ${action.command}: $succeeded succeeded, $skipped skipped, $failed failed',
     );
     return failed == 0 ? 0 : 1;
   }

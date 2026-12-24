@@ -708,8 +708,8 @@ MonitorPanelRender renderLocalServerList({
         focused
             ? theme.selectionBar
             : i.isEven
-            ? theme.panel
-            : theme.alternateRow,
+            ? theme.listRow
+            : theme.listRowAlternate,
       ),
     );
   }
@@ -1834,14 +1834,14 @@ MonitorPanelRender renderEmptyBody({
   final ButtonSpec chip = remoteDisconnected
       ? const ButtonSpec(id: wsConnectHitId, label: 'CONNECTION')
       : newInstanceButton;
-  final int chipWidth = chip.label.length + 4;
+  final int size = chipWidth(chip, theme);
   final ButtonRowRender button = layoutButtonRow(
     buttons: <ButtonSpec>[chip],
     width: inner,
     theme: theme,
     hoveredId: hoveredId,
     pressedId: pressedId,
-    indent: (inner - chipWidth) ~/ 2 < 0 ? 0 : (inner - chipWidth) ~/ 2,
+    indent: (inner - size) ~/ 2 < 0 ? 0 : (inner - size) ~/ 2,
   );
 
   final String? reason = remoteDisconnected && contentRows >= 3

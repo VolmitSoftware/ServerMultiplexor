@@ -169,31 +169,44 @@ class MonitorSnapshot {
 
   /// This snapshot with every history cut to [monitorHistorySince] `start`.
   MonitorSnapshot windowed(DateTime start, {Map<String, String>? pending}) =>
-      MonitorSnapshot(
-        pending: pending ?? this.pending,
-        instances: instances,
+      _copy(
+        pending: pending,
         history: <String, List<MetricSample>>{
           for (final MapEntry<String, List<MetricSample>> entry
               in history.entries)
             entry.key: monitorHistorySince(entry.value, start),
         },
-        consumerName: consumerName,
-        flags: flags,
-        activeInstance: activeInstance,
-        view: view,
-        displayNames: displayNames,
-        advertisedEndpoints: advertisedEndpoints,
-        bindEndpoints: bindEndpoints,
-        operationBlockReasons: operationBlockReasons,
-        captureError: captureError,
-        lastSuccessfulCapture: lastSuccessfulCapture,
-        networkRows: networkRows,
-        networkTopologyStale: networkTopologyStale,
-        groupedLocal: groupedLocal,
-        projectSummary: projectSummary,
-        instanceConsumers: instanceConsumers,
-        primaryInstances: primaryInstances,
       );
+
+  /// This snapshot listing only [instances], in that order.
+  MonitorSnapshot listing(List<String> instances) =>
+      _copy(instances: instances);
+
+  MonitorSnapshot _copy({
+    List<String>? instances,
+    Map<String, List<MetricSample>>? history,
+    Map<String, String>? pending,
+  }) => MonitorSnapshot(
+    pending: pending ?? this.pending,
+    instances: instances ?? this.instances,
+    history: history ?? this.history,
+    consumerName: consumerName,
+    flags: flags,
+    activeInstance: activeInstance,
+    view: view,
+    displayNames: displayNames,
+    advertisedEndpoints: advertisedEndpoints,
+    bindEndpoints: bindEndpoints,
+    operationBlockReasons: operationBlockReasons,
+    captureError: captureError,
+    lastSuccessfulCapture: lastSuccessfulCapture,
+    networkRows: networkRows,
+    networkTopologyStale: networkTopologyStale,
+    groupedLocal: groupedLocal,
+    projectSummary: projectSummary,
+    instanceConsumers: instanceConsumers,
+    primaryInstances: primaryInstances,
+  );
 }
 
 List<String> _endpointList(String? encoded) {
@@ -351,6 +364,30 @@ MonitorFrame padFrame(
 }
 
 final RegExp _controlCharacters = RegExp(r'[\x00-\x1f\x7f-\x9f]');
+
+/// What the Projects tab shows of the build [summary]: how many builds need
+/// someone, or how many run. [rest] is everything the badge leaves out.
+({String badge, bool issue, String rest}) splitProjectNews(String? summary) {
+  final List<String> parts = monitorPlainText(
+    summary ?? '',
+  ).split(' · ').where((String part) => part.isNotEmpty).toList();
+  final RegExpMatch? issues = parts.isEmpty
+      ? null
+      : RegExp(r'^! (\d+) ').firstMatch(parts.first);
+  final int building = parts.indexWhere(
+    (String part) => RegExp(r'^\d+ building$').hasMatch(part),
+  );
+  final String badge;
+  if (issues != null) {
+    badge = '!${issues[1]}';
+    parts.removeAt(0);
+  } else if (building >= 0) {
+    badge = parts.removeAt(building);
+  } else {
+    badge = '';
+  }
+  return (badge: badge, issue: issues != null, rest: parts.join(' · '));
+}
 
 /// [text] from outside the dashboard (errors, notices, log lines, provider
 /// names) made safe for one frame row: escape sequences are dropped and

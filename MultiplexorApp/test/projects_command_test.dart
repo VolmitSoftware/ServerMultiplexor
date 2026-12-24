@@ -64,6 +64,9 @@ void main() {
       <String>['build', '--targets', 'iris:bukkit,gloss:api'],
       <String>['build', '--all', '--all-targets'],
       <String>['build', '--all', '--all-targets', '--changed'],
+      <String>['build', '--all', '--rebuild'],
+      <String>['build', '--targets', 'iris:bukkit', '--skip-tests'],
+      <String>['build', 'iris', '--branch', 'main', '--skip-tests'],
       <String>['build', '--targets', 'iris:bukkit', '--packaging', 'local'],
       <String>['limits', '--json'],
       <String>['limits', '--jobs', '3', '--memory', '12288', '--workers', '6'],
@@ -186,9 +189,11 @@ void main() {
     expect(help, contains('--packaging <local|compact>'));
     expect(help, contains('Build packaging defaults to compact'));
     expect(help, contains('Retry preserves the saved packaging mode'));
+    expect(help, contains('[--skip-tests]'));
+    expect(help, contains('[--changed|--rebuild]'));
     expect(help, contains('--cache-size <GiB>'));
     expect(help, contains('Retry rebuilds the failed, blocked, interrupted'));
-    expect(help, contains('queued runs share available workers and memory'));
+    expect(help, contains('Projects cannot set workers or memory.'));
     expect(help, isNot(contains('keep-downloads')));
     expect(help, contains('projects destinations [--json]'));
     expect(help, contains('destination <name> --remove'));

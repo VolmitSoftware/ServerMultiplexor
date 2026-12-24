@@ -1,6 +1,9 @@
 import 'ansi.dart';
 import 'theme.dart';
 
+/// Paint without meaning once its color is gone.
+final RegExp _halfCells = RegExp('[▀▄]');
+
 /// Keep the original workspace visible on each side of a centered card.
 /// Strip styling before cropping so half of a wide character or a trailing
 /// background color can never bleed into the next region.
@@ -26,7 +29,10 @@ List<String> modalSurface({
   String fit(String text, int size) =>
       Ansi.padVisible(Ansi.clipVisible(text, size), size);
   return List.generate(lines, (y) {
-    final row = fit(y < base.length ? Ansi.strip(base[y]) : '', columns);
+    final row = fit(
+      y < base.length ? Ansi.strip(base[y]).replaceAll(_halfCells, ' ') : '',
+      columns,
+    );
     final i = y - top;
     if (i < -1 || i > card.length) return dark(row);
     final start = left > 0 ? left - 1 : left;
@@ -40,4 +46,28 @@ List<String> modalSurface({
         middle +
         dark(Ansi.skipPlainColumns(row, end));
   });
+}
+
+/// [card] drawn over [base] with its top left corner at [left], [top], the
+/// rest of the screen left as it was.
+List<String> overlaySurface({
+  required List<String> base,
+  required List<String> card,
+  required int left,
+  required int top,
+  required int columns,
+  required MonitorTheme theme,
+}) {
+  final List<String> rows = List<String>.of(base);
+  for (int i = 0; i < card.length; i++) {
+    final int y = top + i;
+    if (y < 0 || y >= rows.length) continue;
+    final String row = Ansi.padVisible(rows[y], columns);
+    final int right = left + Ansi.visibleLength(card[i]);
+    rows[y] =
+        '${Ansi.padVisible(Ansi.clipVisible(row, left), left)}'
+        '${theme.surface(card[i], theme.panel)}'
+        '${Ansi.skipVisible(row, right)}';
+  }
+  return rows;
 }

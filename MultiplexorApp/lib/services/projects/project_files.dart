@@ -131,10 +131,25 @@ class ProjectSourceTree {
       entry.key: entry.value.stamp,
   });
 
+  /// The files that can change what the project declares.
+  late final Map<String, ProjectSourceFile> definitions = _definitions();
+
   late final String definitionHash = projectDigest(<String, String>{
-    for (MapEntry<String, ProjectSourceFile> entry in files.entries)
-      if (projectDefinitionFile(entry.key)) entry.key: entry.value.sha256,
+    for (MapEntry<String, ProjectSourceFile> entry in definitions.entries)
+      entry.key: entry.value.sha256,
   });
+
+  Map<String, ProjectSourceFile> _definitions() {
+    Set<String> named = _namedDataFiles(<File>[
+      for (MapEntry<String, ProjectSourceFile> entry in files.entries)
+        if (projectGradleScript(entry.key)) File(entry.value.path),
+    ]);
+    return <String, ProjectSourceFile>{
+      for (MapEntry<String, ProjectSourceFile> entry in files.entries)
+        if (projectDefinitionFile(entry.key, named: named))
+          entry.key: entry.value,
+    };
+  }
 }
 
 /// Lists and hashes [source] without copying it. Hashes in [cache] are reused
@@ -342,10 +357,7 @@ Future<void> syncProjectTree(
     await cloneProjectFile(File(file.path), output);
     _expectCaptured(file);
     if (output.lengthSync() != file.size) {
-      throw FileSystemException(
-        'Source changed after it was captured; retry the build',
-        file.path,
-      );
+      throw ProjectSourceChangedException(file.path);
     }
     if (!Platform.isWindows && file.executable) {
       executables[entry.key] = file;
@@ -397,7 +409,7 @@ String _installedRecord(ProjectSourceFile file, FileStat copy) =>
 
 /// Copies the [paths] of [tree] into [store] by content hash and returns
 /// [tree] reading them from there, so later source edits cannot reach a build.
-/// A file changed since indexing keeps reading the source; the sync reports it.
+/// Throws [ProjectSourceChangedException] for a file edited since indexing.
 Future<ProjectSourceTree> snapshotProjectSources(
   ProjectSourceTree tree,
   Directory store,
@@ -412,7 +424,7 @@ Future<ProjectSourceTree> snapshotProjectSources(
     if (++visited % 128 == 0) await Future<void>.delayed(Duration.zero);
     ProjectSourceFile file = tree.files[relative]!;
     File copy = File(p.join(store.path, file.sha256));
-    if (!copy.existsSync() && !await _snapshotFile(file, copy)) continue;
+    if (!copy.existsSync()) await _snapshotFile(file, copy);
     FileStat stat = copy.statSync();
     files[relative] = ProjectSourceFile(
       path: copy.path,
@@ -430,33 +442,45 @@ Future<ProjectSourceTree> snapshotProjectSources(
   );
 }
 
-Future<bool> _snapshotFile(ProjectSourceFile file, File copy) async {
+Future<void> _snapshotFile(ProjectSourceFile file, File copy) async {
   File temporary = File('${copy.path}.tmp');
   try {
     if (temporary.existsSync()) temporary.deleteSync();
     _expectCaptured(file);
     await cloneProjectFile(File(file.path), temporary);
     _expectCaptured(file);
-    if (temporary.lengthSync() != file.size) return false;
+    if (temporary.lengthSync() != file.size) {
+      throw ProjectSourceChangedException(file.path);
+    }
     temporary.renameSync(copy.path);
-    return true;
   } on FileSystemException {
-    return false;
+    // A deleted source fails the copy itself.
+    _expectCaptured(file);
+    rethrow;
   } finally {
     if (temporary.existsSync()) temporary.deleteSync();
   }
 }
 
+/// A source file no longer has the content its run captured.
+class ProjectSourceChangedException extends FileSystemException {
+  const ProjectSourceChangedException(String path)
+    : super('Source changed after it was captured; retry the build', path);
+}
+
+/// Whether a file of [tree] was edited or deleted since it was captured.
+bool projectSourcesChanged(ProjectSourceTree tree) =>
+    tree.files.values.any((ProjectSourceFile file) => !_captured(file));
+
+bool _captured(ProjectSourceFile file) {
+  final FileStat current = FileStat.statSync(file.path);
+  return current.type == FileSystemEntityType.file &&
+      current.size == file.size &&
+      current.modified.microsecondsSinceEpoch == file.modified;
+}
+
 void _expectCaptured(ProjectSourceFile file) {
-  FileStat current = FileStat.statSync(file.path);
-  if (current.type != FileSystemEntityType.file ||
-      current.size != file.size ||
-      current.modified.microsecondsSinceEpoch != file.modified) {
-    throw FileSystemException(
-      'Source changed after it was captured; retry the build',
-      file.path,
-    );
-  }
+  if (!_captured(file)) throw ProjectSourceChangedException(file.path);
 }
 
 void _deleteEntry(String path, FileSystemEntityType type) {
@@ -467,13 +491,40 @@ void _deleteEntry(String path, FileSystemEntityType type) {
   }
 }
 
-bool projectDefinitionFile(String relative) =>
-    relative.endsWith('.gradle') ||
-    relative.endsWith('.gradle.kts') ||
-    relative.endsWith('.properties') ||
-    relative.endsWith('.json') ||
-    relative.endsWith('.toml') ||
-    p.split(relative).contains('buildSrc');
+bool projectGradleScript(String relative) =>
+    relative.endsWith('.gradle') || relative.endsWith('.gradle.kts');
+
+final RegExp _dataFile = RegExp(r'[\w.-]+\.(?:json|toml|properties)\b');
+
+/// The data files that [scripts] mention, by name.
+Set<String> _namedDataFiles(Iterable<File> scripts) => <String>{
+  for (File script in scripts)
+    for (RegExpMatch match in _dataFile.allMatches(
+      latin1.decode(script.readAsBytesSync()),
+    ))
+      match[0]!,
+};
+
+/// Whether a change to [relative] can change what a project declares. Data
+/// files count when they sit in a Gradle folder or a script has [named] them.
+bool projectDefinitionFile(
+  String relative, {
+  Set<String> named = const <String>{},
+}) {
+  List<String> parts = p.split(relative);
+  String name = parts.last;
+  if (projectGradleScript(name) ||
+      name.endsWith('.versions.toml') ||
+      name == 'gradle.properties' ||
+      parts.contains('buildSrc')) {
+    return true;
+  }
+  if (!<String>{'.json', '.toml', '.properties'}.contains(p.extension(name))) {
+    return false;
+  }
+  return named.contains(name) ||
+      parts.contains('gradle') && !parts.contains('src');
+}
 
 Future<Set<String>> _ignoredSourcePaths(Directory source) async {
   Directory current = source.absolute;
@@ -511,7 +562,7 @@ Future<Set<String>> _ignoredSourcePaths(Directory source) async {
 }
 
 Future<String> projectDefinitionHash(Directory directory) async {
-  Map<String, String> hashes = <String, String>{};
+  Map<String, File> files = <String, File>{};
   Future<void> visit(Directory current) async {
     List<FileSystemEntity> entries = current.listSync(followLinks: false)
       ..sort(
@@ -522,14 +573,22 @@ Future<String> projectDefinitionHash(Directory directory) async {
       String relative = p.relative(entry.path, from: directory.path);
       if (entry is Directory) {
         await visit(entry);
-      } else if (entry is File && projectDefinitionFile(relative)) {
-        hashes[relative] = await projectFileHash(entry);
+      } else if (entry is File) {
+        files[relative] = entry;
       }
     }
   }
 
   await visit(directory);
-  return projectDigest(hashes);
+  Set<String> named = _namedDataFiles(<File>[
+    for (MapEntry<String, File> entry in files.entries)
+      if (projectGradleScript(entry.key)) entry.value,
+  ]);
+  return projectDigest(<String, String>{
+    for (MapEntry<String, File> entry in files.entries)
+      if (projectDefinitionFile(entry.key, named: named))
+        entry.key: await projectFileHash(entry.value),
+  });
 }
 
 String projectWorkRoot(String workspace) {

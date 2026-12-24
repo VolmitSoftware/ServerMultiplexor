@@ -7,6 +7,7 @@ import 'package:multiplexor/services/projects/project_build_service.dart';
 import 'package:multiplexor/services/projects/project_dashboard.dart';
 import 'package:multiplexor/services/projects/project_dashboard_model.dart';
 import 'package:multiplexor/services/projects/project_dashboard_prompts.dart';
+import 'package:multiplexor/services/projects/project_dashboard_selection.dart';
 import 'package:multiplexor/services/projects/project_dashboard_sources.dart';
 import 'package:multiplexor/services/projects/project_dashboard_summary.dart';
 import 'package:multiplexor/services/projects/project_dashboard_tree.dart';
@@ -100,8 +101,6 @@ void main() {
               'tasks': <String>['assemble'],
               'arguments': <String>[],
               'java': 25,
-              'memoryMiB': 512,
-              'workers': 1,
               'dependsOn': <String>[],
               'artifacts': <Object?>[],
             },
@@ -154,7 +153,6 @@ void main() {
           'release selected $head',
           '-- Remote branches',
           'origin/hotfix $head',
-          'Back',
         ],
       );
     },
@@ -297,7 +295,7 @@ void main() {
       expect(line('Iris / bukkit'), contains('Iris / bukkit  worktree hydro'));
       expect(line('React / bukkit'), isNot(contains('branch')));
       expect(line('React / bukkit'), isNot(contains('worktree')));
-      expect(frame.last, contains('Ctrl+K commands'));
+      expect(frame.last, contains('Ctrl+K Commands'));
     },
   );
 
@@ -388,11 +386,11 @@ void main() {
       now: DateTime.utc(2026),
     ).lines;
     final current = frame(pinned: false);
-    expect(current[1], contains('PROJECTS / 2 TARGETS'));
+    expect(current[3], contains('PROJECTS / 2 TARGETS'));
     expect(current.join('\n'), contains('branch dev aaaaaaaaa'));
     final history = frame(pinned: true);
-    expect(history[1], contains('HISTORY'));
-    expect(history[1], contains('/ Adapt branch dev aaaaaaaaa'));
+    expect(history[3], contains('HISTORY'));
+    expect(history[3], contains('/ Adapt branch dev aaaaaaaaa'));
   });
 
   test('g opens the source prompt for the selected project', () async {

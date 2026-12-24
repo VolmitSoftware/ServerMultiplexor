@@ -1,51 +1,309 @@
-import 'package:multiplexor/services/projects/project_terminal.dart';
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:multiplexor/services/app_header.dart';
 import 'package:multiplexor/services/projects/project_build_limits.dart';
 import 'package:multiplexor/services/projects/project_dashboard.dart';
 import 'package:multiplexor/services/projects/project_dashboard_prompts.dart';
-import 'package:multiplexor/utils/terminal/nebula.dart';
+import 'package:multiplexor/services/projects/project_dashboard_selection.dart';
+import 'package:multiplexor/services/projects/project_terminal.dart';
+import 'package:multiplexor/utils/terminal/ansi.dart';
+import 'package:multiplexor/utils/terminal/space.dart';
 import 'package:multiplexor/utils/terminal/term_events.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test(
-    'SPACE in Projects updates the shared background and editor setting',
-    () async {
-      final terminal = _Terminal();
-      final space = SpaceBackground()..toggle();
-      final selections = <ProjectDashboardSelection>[];
-      final running = _start(
+  test('the Space menu picks the shared scene', () async {
+    final _Terminal terminal = _Terminal();
+    final SpaceBackground space = SpaceBackground()..scene = SpaceScene.off;
+    final List<ProjectDashboardSelection> selections =
+        <ProjectDashboardSelection>[];
+    final Future<AppTab?> running = _start(
+      _screen(
+        terminal,
+        space: space,
+        theme: _rich,
+        prompt: (action, selection) async {
+          selections.add(selection);
+          return null;
+        },
+      ),
+      terminal,
+    );
+    await _until(() => Ansi.strip(terminal.output).contains('Space ▾'));
+    // The menu opens on the current scene, so the next one is a row down.
+    for (final SpaceScene scene in SpaceScene.values) {
+      final ProjectDashboardSelection result =
+          await _capture(terminal, selections, <TermEvent>[
+            ..._click(1, 93),
+            TermEvent(
+              scene == SpaceScene.values.first
+                  ? TermEventKind.home
+                  : TermEventKind.arrowDown,
+            ),
+            const TermEvent(TermEventKind.enter),
+          ]);
+      expect(space.scene, scene);
+      expect(result.space, same(space));
+      expect(result.checkedTargets, isEmpty);
+    }
+    expect(Ansi.strip(terminal.output), contains('✓ Off'));
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('the Space menu clears the backdrop of the Projects page', () async {
+    final _Terminal terminal = _Terminal();
+    final SpaceBackground space = SpaceBackground()..scene = SpaceScene.off;
+    final List<ProjectDashboardSelection> selections =
+        <ProjectDashboardSelection>[];
+    final Future<AppTab?> running = _start(
+      _screen(
+        terminal,
+        space: space,
+        theme: _rich,
+        prompt: (action, selection) async {
+          selections.add(selection);
+          return null;
+        },
+      ),
+      terminal,
+    );
+    await _until(() => Ansi.strip(terminal.output).contains('Space ▾'));
+    expect(terminal.output, contains(_rich.canvas));
+    // Off is the last scene; Animated below it does nothing without one.
+    await _capture(terminal, selections, <TermEvent>[
+      ..._click(1, 93),
+      const TermEvent(TermEventKind.arrowDown),
+      const TermEvent(TermEventKind.enter),
+    ]);
+    expect(space.transparent, isTrue);
+    String header() => terminal.output
+        .split('\x1b[?2026h')
+        .lastWhere((String frame) => Ansi.strip(frame).contains('Space ▾'));
+    await _until(() => !header().contains(_rich.canvas));
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  group('tabs', () {
+    Future<AppTab?> leave(
+      List<TermEvent> events, {
+      bool tabs = true,
+      String? click,
+    }) async {
+      final _Terminal terminal = _Terminal();
+      final Future<AppTab?> running = _screen(terminal, tabs: tabs).run();
+      await _until(() => terminal.output.contains('Iris'));
+      terminal.input.addAll(events);
+      if (click != null) {
+        final int row = terminal.screen.indexWhere(
+          (String line) => line.contains(click),
+        );
+        terminal.input.addAll(
+          _click(row + 1, terminal.screen[row].indexOf(click) + 1),
+        );
+      }
+      await _until(() => terminal.input.isEmpty);
+      terminal.input.add(const TermEvent(TermEventKind.escape));
+      return running;
+    }
+
+    test('keys and clicks name the view to show next', () async {
+      const TermEvent one = TermEvent(TermEventKind.char, char: '1');
+      const TermEvent two = TermEvent(TermEventKind.char, char: '2');
+      const TermEvent tab = TermEvent(TermEventKind.tab);
+      const TermEvent back = TermEvent(TermEventKind.tab, shift: true);
+      expect(await leave(const <TermEvent>[one]), AppTab.local);
+      expect(await leave(const <TermEvent>[two]), AppTab.remote);
+      expect(await leave(const <TermEvent>[tab]), AppTab.local);
+      expect(await leave(const <TermEvent>[back]), AppTab.remote);
+      expect(await leave(const <TermEvent>[], click: 'Local'), AppTab.local);
+      expect(await leave(const <TermEvent>[], click: 'Remote'), AppTab.remote);
+    });
+
+    test('the Projects tab stays and leaving names no view', () async {
+      const TermEvent three = TermEvent(TermEventKind.char, char: '3');
+      expect(await leave(const <TermEvent>[three]), isNull);
+      expect(await leave(const <TermEvent>[], click: 'Projects'), isNull);
+      expect(
+        await leave(const <TermEvent>[
+          TermEvent(TermEventKind.char, char: 'q'),
+        ]),
+        isNull,
+      );
+    });
+
+    test('without the other views their keys do nothing', () async {
+      expect(
+        await leave(const <TermEvent>[
+          TermEvent(TermEventKind.char, char: '1'),
+          TermEvent(TermEventKind.tab),
+        ], tabs: false),
+        isNull,
+      );
+    });
+
+    test('they work over the full log too', () async {
+      final _Terminal terminal = _Terminal();
+      final Future<AppTab?> running = _screen(
+        terminal,
+        tabs: true,
+        fullLogReader: (String path) async => <String>['whole $path'],
+        prompt: (action, selection) async => const <String>['log'],
+      ).run();
+      terminal.input.addAll(const <TermEvent>[
+        TermEvent(TermEventKind.arrowRight),
+        TermEvent(TermEventKind.arrowDown),
+        TermEvent(TermEventKind.char, char: 'l'),
+      ]);
+      await _until(() => terminal.output.contains('whole /bukkit.log'));
+      terminal.input.add(const TermEvent(TermEventKind.char, char: '2'));
+      expect(await running, AppTab.remote);
+    });
+  });
+
+  group('the actions menu', () {
+    late _Terminal terminal;
+    late List<ProjectDashboardAction> actions;
+    late Future<AppTab?> running;
+    setUp(() {
+      terminal = _Terminal()..columns = 80;
+      actions = <ProjectDashboardAction>[];
+      running = _start(
         _screen(
           terminal,
-          space: space,
-          theme: MonitorTheme.detect(
-            env: {'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
-            isTty: true,
-          ),
           prompt: (action, selection) async {
-            selections.add(selection);
+            actions.add(action);
             return null;
           },
         ),
         terminal,
       );
-      expect(terminal.output, contains('[ ] SPACE'));
-      for (final enabled in [true, false]) {
-        final result = await _capture(terminal, selections, [
-          const TermEvent(TermEventKind.mouseDown, row: 1, col: 90),
-          const TermEvent(TermEventKind.mouseUp, row: 1, col: 98),
-        ]);
-        expect(space.enabled, enabled);
-        expect(result.spaceEnabled, enabled);
-        expect(result.checkedTargets, isEmpty);
-      }
+    });
+
+    Future<void> leave() async {
       terminal.input.add(const TermEvent(TermEventKind.escape));
-      await running;
-    },
-  );
+      expect(await running, isNull);
+    }
+
+    test(
+      'opens from m, More and Enter on a target, and Esc closes it',
+      () async {
+        for (final List<TermEvent> open in <List<TermEvent>>[
+          const <TermEvent>[TermEvent(TermEventKind.char, char: 'm')],
+          _click(terminal.rowOf('More'), terminal.colOf('More')),
+          const <TermEvent>[
+            TermEvent(TermEventKind.arrowRight),
+            TermEvent(TermEventKind.arrowDown),
+            TermEvent(TermEventKind.enter),
+          ],
+        ]) {
+          terminal.clear();
+          terminal.input.addAll(open);
+          await _until(() => terminal.output.contains('Build options'));
+          terminal.clear();
+          terminal.input.add(const TermEvent(TermEventKind.escape));
+          await _until(() => terminal.output.contains('PROJECTS'));
+        }
+        expect(actions, isEmpty);
+        expect(terminal.restores, 0);
+        await leave();
+      },
+    );
+
+    test('a right click opens it at the row and a choice acts on it', () async {
+      terminal.input.add(const TermEvent(TermEventKind.arrowRight));
+      await _until(() => terminal.rowOf('[ ] fabric') > 0);
+      final int row = terminal.rowOf('[ ] fabric');
+      terminal.input.addAll(<TermEvent>[
+        TermEvent(TermEventKind.mouseDown, row: row, col: 20, button: 2),
+        TermEvent(TermEventKind.mouseUp, row: row, col: 20, button: 2),
+      ]);
+      await _until(() => terminal.output.contains('Build Iris fabric'));
+      final int build = terminal.screen.indexWhere(
+        (String line) => line.contains('Build Iris fabric'),
+      );
+      expect(terminal.screen[build].indexOf('Build Iris fabric'), 23);
+      expect(actions, isEmpty);
+      terminal.input.addAll(_click(build + 1, 36));
+      await _until(() => actions.isNotEmpty);
+      expect(actions, <ProjectDashboardAction>[ProjectDashboardAction.build]);
+      await leave();
+    });
+
+    test('a right click on another row moves it there', () async {
+      terminal.input.add(const TermEvent(TermEventKind.arrowRight));
+      await _until(() => terminal.rowOf('[ ] fabric') > 0);
+      final int first = terminal.rowOf('[ ] bukkit');
+      terminal.input.add(
+        TermEvent(TermEventKind.mouseDown, row: first, col: 70, button: 2),
+      );
+      await _until(() => terminal.output.contains('Build Iris bukkit'));
+      terminal.input.add(
+        TermEvent(TermEventKind.mouseDown, row: first + 1, col: 4, button: 2),
+      );
+      await _until(() => terminal.output.contains('Build Iris fabric'));
+      terminal.input.add(const TermEvent(TermEventKind.escape));
+      await leave();
+      expect(actions, isEmpty);
+    });
+
+    test('its switches are the chips', () async {
+      await _until(() => terminal.output.contains('u o Reuse'));
+      terminal.input.addAll(const <TermEvent>[
+        TermEvent(TermEventKind.char, char: 'm'),
+        TermEvent(TermEventKind.char, char: 'u'),
+      ]);
+      await _until(() => terminal.screen.join().contains('u * Reuse'));
+      final String title = terminal.screen.firstWhere(
+        (String line) => line.contains('PROJECTS / '),
+      );
+      terminal.input.addAll(
+        _click(terminal.screen.indexOf(title) + 1, title.indexOf('Tests') + 1),
+      );
+      await _until(() => terminal.screen.join().contains('T o Tests'));
+      expect(actions, isEmpty);
+      await leave();
+    });
+  });
+
+  test('pointer moves draw only when they reach something else', () async {
+    final _Terminal terminal = _Terminal()..columns = 80;
+    final Future<AppTab?> running = _start(
+      _screen(
+        terminal,
+        theme: _rich,
+        space: SpaceBackground()..scene = SpaceScene.off,
+        loadStatus: () => <String, Object?>{'runs': <Object?>[]},
+      ),
+      terminal,
+    );
+    TermEvent at(int row, int col) =>
+        TermEvent(TermEventKind.mouseMove, row: row, col: col, button: 3);
+    Future<int> drawn(List<TermEvent> events) async {
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      final int before = terminal.writes;
+      terminal.input.addAll(events);
+      await _until(() => terminal.input.isEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      return terminal.writes - before;
+    }
+
+    await _until(() => terminal.output.contains('Iris'));
+    final int row = terminal.rowOf('Build');
+    final int build = terminal.colOf('Build');
+    expect(await drawn(<TermEvent>[at(row, build)]), 1);
+    expect(terminal.output, contains(_rich.selectionBar));
+    expect(await drawn(<TermEvent>[at(row, build + 1), at(row, build + 2)]), 0);
+    expect(await drawn(<TermEvent>[at(row, terminal.colOf('More'))]), 1);
+    // A key takes the highlight away.
+    expect(await drawn(const <TermEvent>[TermEvent(TermEventKind.end)]), 1);
+    expect(await drawn(<TermEvent>[at(terminal.lines - 4, 79)]), 0);
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
 
   test(
     'navigation and detach work while a command is being submitted',
@@ -179,7 +437,7 @@ void main() {
     terminal.input.add(
       const TermEvent(TermEventKind.mouseDown, row: 11, col: 15),
     );
-    terminal.input.add(const TermEvent(TermEventKind.enter));
+    terminal.input.add(const TermEvent(TermEventKind.char, char: 'b'));
     await _until(() => selections.isNotEmpty);
     terminal.input.add(const TermEvent(TermEventKind.escape));
     await running;
@@ -192,14 +450,16 @@ void main() {
       for (int width in <int>[48, 80]) {
         _Terminal terminal = _Terminal()..columns = width;
         Future<void> running = _start(_screen(terminal), terminal);
-        await _until(() => terminal.output.contains('BACK'));
+        await _until(() => terminal.output.contains('Back'));
+        final int row = terminal.rowOf('Back');
+        final int col = terminal.colOf('Back');
         terminal.input.add(
-          TermEvent(TermEventKind.mouseDown, row: terminal.lines - 1, col: 3),
+          TermEvent(TermEventKind.mouseDown, row: row, col: col),
         );
         await _until(() => terminal.input.isEmpty);
         expect(terminal.restores, 0);
         terminal.input.add(
-          TermEvent(TermEventKind.mouseUp, row: terminal.lines - 1, col: 3),
+          TermEvent(TermEventKind.mouseUp, row: row, col: col),
         );
         await running.timeout(const Duration(seconds: 3));
         expect(terminal.restores, 1);
@@ -226,32 +486,17 @@ void main() {
         ),
         terminal,
       );
-      await _until(() => terminal.output.contains('MORE'));
-      for ((int, ProjectDashboardAction) button
-          in <(int, ProjectDashboardAction)>[
-            (15, ProjectDashboardAction.build),
-            (27, ProjectDashboardAction.actions),
-          ]) {
-        int count = actions.length;
-        terminal.input.add(
-          TermEvent(
-            TermEventKind.mouseDown,
-            row: terminal.lines - 1,
-            col: button.$1,
-          ),
-        );
-        await _until(() => terminal.input.isEmpty);
-        expect(actions.length, count);
-        terminal.input.add(
-          TermEvent(
-            TermEventKind.mouseUp,
-            row: terminal.lines - 1,
-            col: button.$1,
-          ),
-        );
-        await _until(() => actions.length == count + 1);
-        expect(actions.last, button.$2);
-      }
+      await _until(() => terminal.output.contains('More'));
+      final [TermEvent down, TermEvent up] = _click(
+        terminal.rowOf('b  Build'),
+        terminal.colOf('b  Build'),
+      );
+      terminal.input.add(down);
+      await _until(() => terminal.input.isEmpty);
+      expect(actions, isEmpty);
+      terminal.input.add(up);
+      await _until(() => actions.length == 1);
+      expect(actions.last, ProjectDashboardAction.build);
       for (final (key, action) in [
         ('p', ProjectDashboardAction.limits),
         ('o', ProjectDashboardAction.locations),
@@ -288,7 +533,7 @@ void main() {
         ),
         terminal,
       );
-      await _until(() => terminal.output.contains('MORE'));
+      await _until(() => terminal.output.contains('More'));
       terminal.input.add(const TermEvent(TermEventKind.char, char: 'i'));
       await _until(() => actions.isNotEmpty);
       expect(actions.single, ProjectDashboardAction.setup);
@@ -316,7 +561,7 @@ void main() {
         ),
         terminal,
       );
-      await _until(() => terminal.output.contains('MORE'));
+      await _until(() => terminal.output.contains('More'));
       int row = terminal.lines - 1;
       for (List<TermEvent> gesture in <List<TermEvent>>[
         <TermEvent>[TermEvent(TermEventKind.mouseUp, row: row, col: 15)],
@@ -338,11 +583,11 @@ void main() {
         ],
       ]) {
         terminal.input.addAll(gesture);
-        terminal.input.add(const TermEvent(TermEventKind.char, char: 'm'));
+        terminal.input.add(const TermEvent(TermEventKind.char, char: 'B'));
         int count = actions.length;
         await _until(() => actions.length > count);
         expect(actions.length, count + 1);
-        expect(actions.last, ProjectDashboardAction.actions);
+        expect(actions.last, ProjectDashboardAction.buildMenu);
       }
       terminal.input.add(const TermEvent(TermEventKind.escape));
       await running;
@@ -867,18 +1112,18 @@ void main() {
     );
     terminal.input.add(const TermEvent(TermEventKind.arrowRight));
     for (List<TermEvent> gesture in <List<TermEvent>>[
-      <TermEvent>[const TermEvent(TermEventKind.mouseUp, row: 10, col: 10)],
+      <TermEvent>[const TermEvent(TermEventKind.mouseUp, row: 10, col: 11)],
       <TermEvent>[
-        const TermEvent(TermEventKind.mouseDown, row: 10, col: 10),
-        const TermEvent(TermEventKind.mouseUp, row: 11, col: 10),
+        const TermEvent(TermEventKind.mouseDown, row: 10, col: 11),
+        const TermEvent(TermEventKind.mouseUp, row: 11, col: 11),
       ],
       <TermEvent>[
-        const TermEvent(TermEventKind.mouseDown, row: 10, col: 10),
-        const TermEvent(TermEventKind.mouseUp, row: 10, col: 16),
+        const TermEvent(TermEventKind.mouseDown, row: 10, col: 11),
+        const TermEvent(TermEventKind.mouseUp, row: 10, col: 17),
       ],
       <TermEvent>[
-        const TermEvent(TermEventKind.mouseDown, row: 10, col: 10, button: 2),
-        const TermEvent(TermEventKind.mouseUp, row: 10, col: 10, button: 2),
+        const TermEvent(TermEventKind.mouseDown, row: 10, col: 11, button: 2),
+        const TermEvent(TermEventKind.mouseUp, row: 10, col: 11, button: 2),
       ],
     ]) {
       ProjectDashboardSelection selection = await _capture(
@@ -890,27 +1135,27 @@ void main() {
     }
     ProjectDashboardSelection target =
         await _capture(terminal, selections, <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 10, col: 10),
-          const TermEvent(TermEventKind.mouseUp, row: 10, col: 10),
+          const TermEvent(TermEventKind.mouseDown, row: 10, col: 11),
+          const TermEvent(TermEventKind.mouseUp, row: 10, col: 11),
         ]);
     expect(target.checkedTargets, <String>['iris:bukkit']);
     expect(target.row!.key, 'iris:bukkit');
     ProjectDashboardSelection parent =
         await _capture(terminal, selections, <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 9, col: 7),
-          const TermEvent(TermEventKind.mouseUp, row: 9, col: 7),
+          const TermEvent(TermEventKind.mouseDown, row: 9, col: 8),
+          const TermEvent(TermEventKind.mouseUp, row: 9, col: 8),
         ]);
     expect(parent.checkedTargets, <String>['iris:bukkit', 'iris:fabric']);
     ProjectDashboardSelection cleared =
         await _capture(terminal, selections, <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 8, col: 7),
-          const TermEvent(TermEventKind.mouseUp, row: 8, col: 7),
+          const TermEvent(TermEventKind.mouseDown, row: 8, col: 8),
+          const TermEvent(TermEventKind.mouseUp, row: 8, col: 8),
         ]);
     expect(cleared.checkedTargets, isEmpty);
     ProjectDashboardSelection all =
         await _capture(terminal, selections, <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 8, col: 7),
-          const TermEvent(TermEventKind.mouseUp, row: 8, col: 7),
+          const TermEvent(TermEventKind.mouseDown, row: 8, col: 8),
+          const TermEvent(TermEventKind.mouseUp, row: 8, col: 8),
         ]);
     expect(all.checkedTargets, <String>['iris:bukkit', 'iris:fabric']);
     terminal.input.add(const TermEvent(TermEventKind.escape));
@@ -939,10 +1184,12 @@ void main() {
         ),
         terminal,
       );
+      await _until(() => terminal.rowOf('╭───╮') > 0);
+      final int top = terminal.rowOf('╭───╮');
       for (final expanded in [true, false]) {
         final result = await _capture(terminal, selections, [
-          const TermEvent(TermEventKind.mouseDown, row: 8, col: 3),
-          const TermEvent(TermEventKind.mouseUp, row: 10, col: 7),
+          TermEvent(TermEventKind.mouseDown, row: top, col: 4),
+          TermEvent(TermEventKind.mouseUp, row: top + 2, col: 8),
         ]);
         expect(result.node!.expanded, expanded);
         expect(result.checkedTargets, isEmpty);
@@ -1123,8 +1370,11 @@ void main() {
       expect(singleton.checkedTargets, <String>['tools:jar']);
       int previous = selections.length;
       terminal.input.add(const TermEvent(TermEventKind.enter));
+      await _until(() => terminal.output.contains('Build options'));
+      expect(selections, hasLength(previous));
+      terminal.input.add(const TermEvent(TermEventKind.char, char: 'B'));
       await _until(() => selections.length == previous + 1);
-      expect(actions.last, ProjectDashboardAction.actions);
+      expect(actions.last, ProjectDashboardAction.buildMenu);
       expect(selections.last.row!.key, 'tools:jar');
       terminal.input.add(const TermEvent(TermEventKind.escape));
       await running;
@@ -1332,6 +1582,129 @@ void main() {
     await running;
   });
 
+  test(
+    'l opens the whole log over the project list and Esc closes it',
+    () async {
+      final _Terminal terminal = _Terminal();
+      final List<ProjectDashboardSelection> selections =
+          <ProjectDashboardSelection>[];
+      final Future<void> running = _start(
+        _screen(
+          terminal,
+          logReader: (String path, int count) async => <String>[
+            'tail of $path',
+          ],
+          fullLogReader: (String path) async =>
+              List<String>.generate(200, (int index) => 'line $index of $path'),
+          prompt:
+              (
+                ProjectDashboardAction action,
+                ProjectDashboardSelection selection,
+              ) async {
+                selections.add(selection);
+                return action == ProjectDashboardAction.logs
+                    ? const <String>['log']
+                    : null;
+              },
+        ),
+        terminal,
+      );
+      terminal.input.addAll(const <TermEvent>[
+        TermEvent(TermEventKind.arrowRight),
+        TermEvent(TermEventKind.arrowDown),
+        TermEvent(TermEventKind.char, char: 'l'),
+      ]);
+      await _until(() => terminal.output.contains('line 199 of /bukkit.log'));
+      expect(terminal.restores, 0, reason: 'the log needs no other terminal');
+      expect(terminal.output, isNot(contains('line 0 of /bukkit.log')));
+      terminal.input.add(const TermEvent(TermEventKind.home));
+      await _until(() => terminal.output.contains('line 0 of /bukkit.log'));
+      terminal.input.addAll(const <TermEvent>[
+        TermEvent(TermEventKind.arrowDown),
+        TermEvent(TermEventKind.char, char: ' '),
+        TermEvent(TermEventKind.escape),
+      ]);
+      final ProjectDashboardSelection after = await _capture(
+        terminal,
+        selections,
+        const <TermEvent>[],
+      );
+      expect(after.row!.key, 'iris:bukkit');
+      expect(after.checkedTargets, isEmpty);
+      terminal.input.add(const TermEvent(TermEventKind.escape));
+      await running;
+    },
+  );
+
+  test('the full log opens while a command is being submitted', () async {
+    final _Terminal terminal = _Terminal();
+    final Completer<int> command = Completer<int>();
+    final Future<void> running = _start(
+      _screen(
+        terminal,
+        command:
+            (
+              List<String> args, {
+              required void Function(String) output,
+              required void Function(String) error,
+            }) => command.future,
+        fullLogReader: (String path) async => <String>['whole $path'],
+        prompt:
+            (
+              ProjectDashboardAction action,
+              ProjectDashboardSelection selection,
+            ) async => action == ProjectDashboardAction.logs
+            ? const <String>['log']
+            : const <String>['build', 'iris'],
+      ),
+      terminal,
+    );
+    terminal.input.addAll(const <TermEvent>[
+      TermEvent(TermEventKind.arrowRight),
+      TermEvent(TermEventKind.arrowDown),
+      TermEvent(TermEventKind.char, char: 'b'),
+      TermEvent(TermEventKind.char, char: 'l'),
+    ]);
+    await _until(() => terminal.output.contains('whole /bukkit.log'));
+    command.complete(0);
+    terminal.input.addAll(const <TermEvent>[
+      TermEvent(TermEventKind.escape),
+      TermEvent(TermEventKind.escape),
+    ]);
+    await running;
+  });
+
+  test('b leaves the terminal alone and B opens the build menu', () async {
+    final _Terminal terminal = _Terminal();
+    final List<ProjectDashboardAction> actions = <ProjectDashboardAction>[];
+    final Future<void> running = _start(
+      _screen(
+        terminal,
+        prompt:
+            (
+              ProjectDashboardAction action,
+              ProjectDashboardSelection selection,
+            ) async {
+              actions.add(action);
+              return null;
+            },
+      ),
+      terminal,
+    );
+    terminal.input.add(const TermEvent(TermEventKind.char, char: 'b'));
+    await _until(() => actions.length == 1);
+    expect(terminal.restores, 0);
+    terminal.input.add(const TermEvent(TermEventKind.char, char: 'B'));
+    await _until(() => actions.length == 2);
+    expect(terminal.restores, 1);
+    expect(actions, <ProjectDashboardAction>[
+      ProjectDashboardAction.build,
+      ProjectDashboardAction.buildMenu,
+    ]);
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
   test('scrolling the bottom log keeps the selected target', () async {
     final terminal = _Terminal()..columns = 140;
     final selections = <ProjectDashboardSelection>[];
@@ -1355,7 +1728,7 @@ void main() {
     terminal.input.add(
       const TermEvent(TermEventKind.wheelUp, row: 19, col: 88),
     );
-    await _until(() => terminal.output.contains('1 up    t hide'));
+    await _until(() => terminal.output.contains('1 up  [l Full log] [t Hide]'));
     final selected = await _capture(terminal, selections, const [
       TermEvent(TermEventKind.pageUp),
       TermEvent(TermEventKind.pageDown),
@@ -1455,7 +1828,7 @@ void main() {
       ]);
       int previous = selections.length;
       terminal.input.addAll(<TermEvent>[
-        const TermEvent(TermEventKind.mouseDown, row: 8, col: 8),
+        const TermEvent(TermEventKind.mouseDown, row: 8, col: 9),
       ]);
       await _until(() => terminal.input.isEmpty);
       ProjectDashboardSelection pressed = await _capture(
@@ -1468,24 +1841,24 @@ void main() {
       expect(selections.length, previous + 1);
       ProjectDashboardSelection expanded =
           await _capture(terminal, selections, <TermEvent>[
-            const TermEvent(TermEventKind.mouseDown, row: 8, col: 8),
-            const TermEvent(TermEventKind.mouseUp, row: 8, col: 8),
+            const TermEvent(TermEventKind.mouseDown, row: 8, col: 9),
+            const TermEvent(TermEventKind.mouseUp, row: 8, col: 9),
           ]);
       expect(expanded.node!.expanded, isTrue);
       expect(expanded.checkedTargets, isEmpty);
       for (List<TermEvent> gesture in <List<TermEvent>>[
-        <TermEvent>[const TermEvent(TermEventKind.mouseUp, row: 9, col: 13)],
+        <TermEvent>[const TermEvent(TermEventKind.mouseUp, row: 9, col: 14)],
         <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 9, col: 13),
-          const TermEvent(TermEventKind.mouseUp, row: 10, col: 13),
+          const TermEvent(TermEventKind.mouseDown, row: 9, col: 14),
+          const TermEvent(TermEventKind.mouseUp, row: 10, col: 14),
         ],
         <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 9, col: 13),
-          const TermEvent(TermEventKind.mouseUp, row: 9, col: 10),
+          const TermEvent(TermEventKind.mouseDown, row: 9, col: 14),
+          const TermEvent(TermEventKind.mouseUp, row: 9, col: 11),
         ],
         <TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 8, col: 8),
-          const TermEvent(TermEventKind.mouseUp, row: 8, col: 10),
+          const TermEvent(TermEventKind.mouseDown, row: 8, col: 9),
+          const TermEvent(TermEventKind.mouseUp, row: 8, col: 11),
         ],
       ]) {
         ProjectDashboardSelection untouched = await _capture(
@@ -1497,15 +1870,15 @@ void main() {
       }
       ProjectDashboardSelection leaf =
           await _capture(terminal, selections, <TermEvent>[
-            const TermEvent(TermEventKind.mouseDown, row: 9, col: 13),
-            const TermEvent(TermEventKind.mouseUp, row: 9, col: 13),
+            const TermEvent(TermEventKind.mouseDown, row: 9, col: 14),
+            const TermEvent(TermEventKind.mouseUp, row: 9, col: 14),
           ]);
       expect(leaf.row!.key, 'iris:fabric-26.2');
       expect(leaf.checkedTargets, <String>['iris:fabric-26.2']);
       ProjectDashboardSelection group =
           await _capture(terminal, selections, <TermEvent>[
-            const TermEvent(TermEventKind.mouseDown, row: 8, col: 10),
-            const TermEvent(TermEventKind.mouseUp, row: 8, col: 10),
+            const TermEvent(TermEventKind.mouseDown, row: 8, col: 11),
+            const TermEvent(TermEventKind.mouseUp, row: 8, col: 11),
           ]);
       expect(group.checkedTargets, <String>[
         'iris:fabric-26.2',
@@ -1514,8 +1887,8 @@ void main() {
       previous = selections.length;
       terminal.input.addAll(<TermEvent>[
         for (int index = 0; index < 2; index++) ...<TermEvent>[
-          const TermEvent(TermEventKind.mouseDown, row: 9, col: 25),
-          const TermEvent(TermEventKind.mouseUp, row: 9, col: 25),
+          const TermEvent(TermEventKind.mouseDown, row: 9, col: 26),
+          const TermEvent(TermEventKind.mouseUp, row: 9, col: 26),
         ],
       ]);
       await _until(() => terminal.input.isEmpty);
@@ -1599,12 +1972,12 @@ void main() {
     );
     await _until(() => terminal.output.contains('Iris'));
     terminal.input.add(const TermEvent(TermEventKind.char, char: '?'));
-    await _until(() => terminal.output.contains('Project shortcuts'));
+    await _until(() => terminal.output.contains('Shortcuts'));
     terminal.input.addAll([
-      for (final c in 'select source'.split(''))
+      for (final c in 'iris source'.split(''))
         TermEvent(TermEventKind.char, char: c),
     ]);
-    await _until(() => RegExp(r'Select source +g\b').hasMatch(terminal.output));
+    await _until(() => RegExp(r'Iris source +g\b').hasMatch(terminal.output));
     terminal.input.addAll([
       const TermEvent(TermEventKind.escape),
       const TermEvent(TermEventKind.ctrlK),
@@ -1613,9 +1986,38 @@ void main() {
       const TermEvent(TermEventKind.enter),
     ]);
     await _until(() => terminal.output.contains('bukkit'));
-    expect(terminal.output, contains('Project commands'));
+    expect(terminal.output, contains('Commands'));
     expect(terminal.restores, 0);
     expect(terminal.output, isNot(contains('BUILD LOG')));
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+  });
+
+  test('the command search opens the branch of the target it finds', () async {
+    final _Terminal terminal = _Terminal();
+    final List<ProjectDashboardSelection> selections =
+        <ProjectDashboardSelection>[];
+    final Future<void> running = _start(
+      _screen(
+        terminal,
+        loadStatus: () => <String, Object?>{'runs': <Object?>[]},
+        prompt: (action, selection) async {
+          selections.add(selection);
+          return null;
+        },
+      ),
+      terminal,
+    );
+    await _until(() => terminal.output.contains('Iris'));
+    final ProjectDashboardSelection found =
+        await _capture(terminal, selections, <TermEvent>[
+          const TermEvent(TermEventKind.char, char: 'z'),
+          const TermEvent(TermEventKind.ctrlK),
+          for (final String c in 'iris / fabric'.split(''))
+            TermEvent(TermEventKind.char, char: c),
+          const TermEvent(TermEventKind.enter),
+        ]);
+    expect(found.row!.key, 'iris:fabric');
     terminal.input.add(const TermEvent(TermEventKind.escape));
     await running;
   });
@@ -1631,17 +2033,31 @@ void main() {
       ),
       terminal,
     );
-    await _until(() => terminal.output.contains('u Reuse: off'));
+    await _until(() => terminal.output.contains('u o Reuse'));
     terminal.input.add(const TermEvent(TermEventKind.char, char: 'u'));
-    await _until(
-      () => terminal.output.contains(
-        'u Reuse: ON, unchanged targets skip Gradle',
-      ),
-    );
-    expect(terminal.output, contains('Reuse on: a target with unchanged'));
+    await _until(() => terminal.output.contains('u * Reuse'));
     terminal.input.add(const TermEvent(TermEventKind.escape));
     await running;
     expect(saved['reuseUnchanged'], isTrue);
+  });
+
+  test('T leaves tests out until the screen is closed', () async {
+    _Terminal terminal = _Terminal();
+    Map<String, Object?> saved = <String, Object?>{};
+    Future<void> running = _start(
+      _screen(
+        terminal,
+        loadStatus: () => <String, Object?>{'runs': <Object?>[]},
+        saveState: (Map<String, Object?> state) => saved = state,
+      ),
+      terminal,
+    );
+    await _until(() => terminal.output.contains('T * Tests'));
+    terminal.input.add(const TermEvent(TermEventKind.char, char: 'T'));
+    await _until(() => terminal.output.contains('T o Tests'));
+    terminal.input.add(const TermEvent(TermEventKind.escape));
+    await running;
+    expect(saved.keys, isNot(contains('skipTests')));
   });
 
   test('the footer reads command results as sentences, not JSON', () async {
@@ -2001,8 +2417,19 @@ void main() {
   });
 }
 
+final MonitorTheme _rich = MonitorTheme.detect(
+  env: <String, String>{'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
+  isTty: true,
+);
+
+List<TermEvent> _click(int row, int col) => <TermEvent>[
+  TermEvent(TermEventKind.mouseDown, row: row, col: col),
+  TermEvent(TermEventKind.mouseUp, row: row, col: col),
+];
+
 ProjectDashboard _screen(
   _Terminal terminal, {
+  bool tabs = false,
   SpaceBackground? space,
   MonitorTheme? theme,
   ProjectDashboardCommand? command,
@@ -2011,10 +2438,12 @@ ProjectDashboard _screen(
   List<Map<String, Object?>> Function()? loadCatalog,
   ProjectBuildLimits Function()? loadLimits,
   Future<List<String>> Function(String, int)? logReader,
+  Future<List<String>> Function(String)? fullLogReader,
   Map<String, Object?> Function()? loadState,
   void Function(Map<String, Object?>)? saveState,
 }) => ProjectDashboard.withCallbacks(
   space: space,
+  tabs: tabs,
   loadCatalog: loadCatalog ?? () => _catalog,
   loadLimits:
       loadLimits ??
@@ -2037,6 +2466,7 @@ ProjectDashboard _screen(
   theme: theme ?? MonitorTheme.plainAscii(),
   logReader:
       logReader ?? (String path, int count) async => <String>['Build output'],
+  fullLogReader: fullLogReader,
   refreshInterval: const Duration(milliseconds: 2),
   yieldInterval: const Duration(milliseconds: 1),
   loadState: loadState,
@@ -2073,6 +2503,23 @@ final Map<String, Object?> _status = <String, Object?>{
   ],
 };
 
+final RegExp _patched = RegExp(r'\x1b\[(\d+);1H(.*?)\x1b\[K', dotAll: true);
+
+/// [screen] after a full frame or a line patch was written to it.
+List<String> _applied(List<String> screen, String text) {
+  const String clear = '\x1b[H\x1b[2J';
+  final int full = text.indexOf(clear);
+  if (full >= 0) {
+    return Ansi.strip(text.substring(full + clear.length)).split('\r\n');
+  }
+  final List<String> rows = <String>[...screen];
+  for (final RegExpMatch line in _patched.allMatches(text)) {
+    final int row = int.parse(line[1]!) - 1;
+    if (row < rows.length) rows[row] = Ansi.strip(line[2]!);
+  }
+  return rows;
+}
+
 class _ResizeOnWrite extends _Terminal {
   @override
   void write(String text) {
@@ -2091,6 +2538,19 @@ class _Terminal implements ProjectTerminal {
   int writes = 0;
   String get output => _output.toString();
 
+  /// The rows on screen now, without styling.
+  List<String> get screen => _screen;
+  List<String> _screen = <String>[];
+
+  /// The screen row, from 1, whose text has [text].
+  int rowOf(String text) =>
+      _screen.indexWhere((String line) => line.contains(text)) + 1;
+
+  /// The column, from 1, where [text] first starts.
+  int colOf(String text) => _screen[rowOf(text) - 1].indexOf(text) + 1;
+
+  void clear() => _output.clear();
+
   @override
   bool get hasTerminal => true;
   @override
@@ -2106,6 +2566,7 @@ class _Terminal implements ProjectTerminal {
   void write(String text) {
     writes++;
     _output.write(text);
+    _screen = _applied(_screen, text);
   }
 
   @override
@@ -2157,8 +2618,8 @@ final Map<String, Object?> _singleton = <String, Object?>{
   ],
 };
 
-Future<void> _start(ProjectDashboard screen, _Terminal terminal) {
-  Future<void> running = screen.run();
+Future<AppTab?> _start(ProjectDashboard screen, _Terminal terminal) {
+  final Future<AppTab?> running = screen.run();
   addTearDown(() async {
     terminal.input.add(const TermEvent(TermEventKind.escape));
     await running;
@@ -2174,7 +2635,7 @@ Future<ProjectDashboardSelection> _capture(
   int previous = selections.length;
   terminal.input.addAll(<TermEvent>[
     ...events,
-    const TermEvent(TermEventKind.char, char: 'm'),
+    const TermEvent(TermEventKind.char, char: 'b'),
   ]);
   await _until(() => selections.length > previous && terminal.input.isEmpty);
   return selections.last;

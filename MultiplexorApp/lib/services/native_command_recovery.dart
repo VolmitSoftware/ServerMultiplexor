@@ -140,11 +140,11 @@ extension _NativeRecoveryCommands on NativeCommandService {
         backupId,
         instance: name,
       );
-      _backupVerify(backup);
+      await _backupVerify(backup);
       final Directory stagingDirectory = Directory(
         _instanceDir(profile, staging),
       );
-      RecoverySnapshot.copy(
+      await RecoverySnapshot.copy(
         Directory(p.join(backup.path, 'snapshot')),
         stagingDirectory,
       );
@@ -181,7 +181,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
       io.write(
         '[OK] Staging answered Minecraft status: ${ping.versionName}. Plugin loading and gameplay were not tested.',
       );
-      candidate.verify();
+      await candidate.verify();
       if (promote) {
         if (await _recoveryIsRunning(profile, name)) {
           await _recoveryStop(profile, name, io);
@@ -356,7 +356,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
           );
         }
       }
-      final List<Map<String, Object>> entries = RecoverySnapshot.entries(
+      final List<Map<String, Object>> entries = await RecoverySnapshot.entries(
         payload,
       );
       final _PreparedInstanceUpdate candidate = _PreparedInstanceUpdate(
@@ -368,7 +368,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
         argsFile: argsFile,
         entries: entries,
       );
-      candidate.verify();
+      await candidate.verify();
       io.write(
         '[INFO] Prepared ${installer ? 'installer' : 'jar'} update before stopping $name',
       );
@@ -385,7 +385,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
     _PreparedInstanceUpdate candidate,
     _NativeIoBuffer io,
   ) async {
-    candidate.verify();
+    await candidate.verify();
     if (await _recoveryIsRunning(profile, name)) {
       throw _NativeCommandException(
         'Update requires a stopped instance: $name',
@@ -397,7 +397,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
       p.join('${target.parent.path}.recovery', '$name-update-${_newPinSalt()}'),
     );
     try {
-      RecoverySnapshot.copy(target, prepared);
+      await RecoverySnapshot.copy(target, prepared);
       final Map<String, String> source = Map<String, String>.from(
         _serverSource(profile, name),
       );
@@ -433,7 +433,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
       if (candidate.minecraft != null) source['mc'] = candidate.minecraft!;
       source['artifact_sha256'] = candidate.sha256;
       if (candidate.argsFile != null) {
-        _copyDirectory(candidate.payload, prepared);
+        await _copyServer(candidate.payload, prepared);
         source['launch'] = 'argsfile';
         source['args_file_rel'] = candidate.argsFile!;
       } else {
@@ -445,9 +445,9 @@ extension _NativeRecoveryCommands on NativeCommandService {
         source['launch'] = 'jar';
         source['jar'] = managed;
       }
-      candidate.verify();
+      await candidate.verify();
       _writeServerSource(prepared.path, fields: source);
-      RecoverySnapshot.replace(
+      await RecoverySnapshot.replace(
         prepared,
         target,
         afterInstall: () {
@@ -456,7 +456,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
       );
       io.write('[INFO] Applied candidate SHA-256: ${candidate.sha256}');
     } finally {
-      if (prepared.existsSync()) prepared.deleteSync(recursive: true);
+      await deletePath(prepared.path);
     }
   }
 
@@ -609,14 +609,14 @@ extension _NativeRecoveryCommands on NativeCommandService {
         final parsed = _parseFlexibleArgs(rest);
         final (instance, id) = _backupResolveInstanceAndId(parsed);
         final backup = _findBackup(profile, id, instance: instance);
-        _deletePathEntity(backup.path, recursive: true);
+        await _deleteBackup(backup);
         io.write('[OK] Deleted backup: ${backup.instance}/${backup.id}');
         return 0;
       case 'verify':
         final parsed = _parseFlexibleArgs(rest);
         final (instance, id) = _backupResolveInstanceAndId(parsed);
         final backup = _findBackup(profile, id, instance: instance);
-        _backupVerify(backup);
+        await _backupVerify(backup);
         io.write('[OK] Backup verified: ${backup.instance}/${backup.id}');
         return 0;
       case 'prune':
@@ -632,7 +632,11 @@ extension _NativeRecoveryCommands on NativeCommandService {
         final instance = parsed.positionals.isEmpty
             ? null
             : parsed.positionals.first;
-        final deleted = _backupPrune(profile, keep: keep, instance: instance);
+        final deleted = await _backupPrune(
+          profile,
+          keep: keep,
+          instance: instance,
+        );
         io.write('[OK] Pruned $deleted backup(s)');
         return 0;
       default:
@@ -678,11 +682,17 @@ extension _NativeRecoveryCommands on NativeCommandService {
     );
     final Directory snapshot = Directory(p.join(pending.path, 'snapshot'));
     try {
-      RecoverySnapshot.copy(
+      await RecoverySnapshot.copy(
         Directory(_instanceDir(profile, instance)),
         snapshot,
         includeLogs: includeLogs,
       );
+      if (await _recoveryIsRunning(profile, instance)) {
+        throw _NativeCommandException(
+          '$instance was started during its backup, which was discarded',
+          1,
+        );
+      }
       _localizeRecoveryLaunch(profile, instance, snapshot);
       final Map<String, Object> manifest = <String, Object>{
         'version': RecoverySnapshot.version,
@@ -694,7 +704,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
         'reason': reason,
         'include_logs': includeLogs,
         'snapshot': 'snapshot',
-        'entries': RecoverySnapshot.entries(snapshot),
+        'entries': await RecoverySnapshot.entries(snapshot),
       };
       File(p.join(pending.path, 'manifest.json')).writeAsStringSync(
         '${const JsonEncoder.withIndent('  ').convert(manifest)}\n',
@@ -703,7 +713,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
       io.write('[INFO] Backup path: ${completed.path}');
       return id;
     } finally {
-      if (pending.existsSync()) pending.deleteSync(recursive: true);
+      await deletePath(pending.path);
     }
   }
 
@@ -854,7 +864,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
     _validateSimpleName(instance, label: 'instance');
     _ensureNetworkDetached(profile, instance, action: 'restoring a backup');
     final _BackupEntry backup = _findBackup(profile, id, instance: instance);
-    _backupVerify(backup);
+    await _backupVerify(backup);
     final File snapshotSource = File(
       p.join(backup.path, 'snapshot', '.server-source'),
     );
@@ -881,16 +891,16 @@ extension _NativeRecoveryCommands on NativeCommandService {
     );
     bool resumeOnFailure = false;
     try {
-      RecoverySnapshot.copy(
+      await RecoverySnapshot.copy(
         Directory(p.join(backup.path, 'snapshot')),
         prepared,
       );
-      RecoverySnapshot.verify(prepared, backup.manifest['entries']);
+      await RecoverySnapshot.verify(prepared, backup.manifest['entries']);
       if (await _recoveryIsRunning(profile, instance)) {
         await _recoveryStop(profile, instance, io);
         resumeOnFailure = true;
       }
-      RecoverySnapshot.replace(
+      await RecoverySnapshot.replace(
         prepared,
         target,
         afterInstall: () {
@@ -904,11 +914,11 @@ extension _NativeRecoveryCommands on NativeCommandService {
       }
       rethrow;
     } finally {
-      if (prepared.existsSync()) prepared.deleteSync(recursive: true);
+      await deletePath(prepared.path);
     }
   }
 
-  void _backupVerify(_BackupEntry backup) {
+  Future<void> _backupVerify(_BackupEntry backup) async {
     final Map<String, dynamic> manifest = backup.manifest;
     if (manifest['version'] != RecoverySnapshot.version ||
         manifest['snapshot'] != 'snapshot' ||
@@ -922,7 +932,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
     }
     final Directory snapshot = Directory(p.join(backup.path, 'snapshot'));
     try {
-      RecoverySnapshot.verify(snapshot, manifest['entries']);
+      await RecoverySnapshot.verify(snapshot, manifest['entries']);
     } on FormatException catch (error) {
       throw _NativeCommandException(error.message, 1);
     }
@@ -950,11 +960,17 @@ extension _NativeRecoveryCommands on NativeCommandService {
     }
   }
 
-  int _backupPrune(
+  Future<void> _deleteBackup(_BackupEntry backup) async {
+    await deletePath(backup.path);
+    final Directory folder = Directory(p.dirname(backup.path));
+    if (folder.listSync().isEmpty) await folder.delete();
+  }
+
+  Future<int> _backupPrune(
     ConsumerProfile profile, {
     required int keep,
     String? instance,
-  }) {
+  }) async {
     final byInstance = <String, List<_BackupEntry>>{};
     for (final entry in _backupEntries(profile, instance: instance)) {
       byInstance.putIfAbsent(entry.instance, () => <_BackupEntry>[]).add(entry);
@@ -963,7 +979,7 @@ extension _NativeRecoveryCommands on NativeCommandService {
     for (final entries in byInstance.values) {
       entries.sort((a, b) => b.id.compareTo(a.id));
       for (final entry in entries.skip(keep)) {
-        _deletePathEntity(entry.path, recursive: true);
+        await _deleteBackup(entry);
         deleted++;
       }
     }
@@ -988,7 +1004,7 @@ class _PreparedInstanceUpdate {
   final String sha256;
   final String? argsFile;
   final List<Map<String, Object>> entries;
-  void verify() => RecoverySnapshot.verify(payload, entries);
+  Future<void> verify() => RecoverySnapshot.verify(payload, entries);
   void dispose() {
     if (directory.existsSync()) directory.deleteSync(recursive: true);
   }

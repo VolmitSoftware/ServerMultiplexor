@@ -1,6 +1,6 @@
-/// Modal cards for the interactive monitor dashboard: the two daily-driver
-/// menus — the per-instance action card and the workspace action card —
-/// drawn as a centered panel over an already-rendered base frame.
+/// The action card of a server, drawn as a centered panel over an
+/// already-rendered base frame, and the vocabulary of actions it shares with
+/// the dashboard's menus.
 ///
 /// This library is a pure compositor. It never builds the base frame, never
 /// decides when a modal opens or closes, and never runs an action: it takes
@@ -25,23 +25,12 @@ import 'monitor_frame_util.dart';
 import 'monitor_hitbox.dart';
 import 'monitor_groups.dart';
 
-/// Which modal card is open. There are exactly two, so the type is sealed and
-/// callers switch exhaustively rather than testing a nullable name.
-sealed class MonitorModalState {
-  const MonitorModalState();
-}
-
-/// The action card for a single instance.
-class InstanceModal extends MonitorModalState {
+/// The open action card.
+final class InstanceModal {
   const InstanceModal(this.instance);
 
   /// The instance the card acts on.
   final String instance;
-}
-
-/// The action card for the workspace as a whole.
-class WorkspaceModal extends MonitorModalState {
-  const WorkspaceModal();
 }
 
 /// Every action the instance card can dispatch.
@@ -73,16 +62,14 @@ enum InstanceModalAction {
   copyDropins,
   folder,
   update,
+  clone,
+  forceStop,
   factoryReset,
   delete,
 }
 
-/// Every action the workspace card can dispatch.
-///
-/// [newInstance] is deliberately *not* a card row: creating an instance is a
-/// bar button and a keyboard shortcut, so the workspace card stays a list of
-/// things you do *to* an existing workspace. It lives in this enum so the
-/// dispatcher has one vocabulary for both entry points.
+/// Every action on the workspace as a whole. [newInstance] and [projects] are
+/// a button and a tab of their own rather than rows of the workspace menu.
 enum WorkspaceModalAction {
   projects,
   buildTuning,
@@ -94,7 +81,6 @@ enum WorkspaceModalAction {
   newInstance,
   connect,
   files,
-  bulkActions,
   diagnostics,
   networks,
   catalog,
@@ -106,7 +92,7 @@ enum WorkspaceModalAction {
 /// `im:<action name>`. Emitter and dispatcher both name it from here.
 const String instanceModalHitPrefix = 'im:';
 
-/// The id prefix every workspace-card button hitbox carries: the id is
+/// The id prefix every workspace-menu button hitbox carries: the id is
 /// `wm:<action name>`.
 const String workspaceModalHitPrefix = 'wm:';
 
@@ -122,11 +108,15 @@ const String modalScrimHitId = 'scrim';
 /// scrim and dismissing the modal the user was aiming at.
 const String modalCardHitId = 'card';
 
+/// Runs the focused row, and leaves the card.
+const String cardSelectHitId = 'card:select';
+const String cardBackHitId = 'card:back';
+
 /// The hitbox id for [action] on the instance card.
 String instanceModalHitId(InstanceModalAction action) =>
     '$instanceModalHitPrefix${action.name}';
 
-/// The hitbox id for [action] on the workspace card.
+/// The hitbox id for [action] on the workspace menu.
 String workspaceModalHitId(WorkspaceModalAction action) =>
     '$workspaceModalHitPrefix${action.name}';
 
@@ -148,7 +138,7 @@ InstanceModalAction? instanceModalActionForId(String id) {
 }
 
 /// The workspace action [id] names, or null when [id] is not a
-/// workspace-card button id — the exact inverse of [workspaceModalHitId].
+/// workspace-menu button id — the exact inverse of [workspaceModalHitId].
 WorkspaceModalAction? workspaceModalActionForId(String id) {
   if (!id.startsWith(workspaceModalHitPrefix)) {
     return null;
@@ -176,7 +166,9 @@ String instanceModalActionHotkey(InstanceModalAction action) =>
       InstanceModalAction.backups => 'b',
       InstanceModalAction.settings => 'e',
       InstanceModalAction.history => 'h',
-      InstanceModalAction.reinstall => 'n',
+      // Never on one card: reinstall is Remote-only, clone is Local-only.
+      InstanceModalAction.reinstall || InstanceModalAction.clone => 'n',
+      InstanceModalAction.forceStop => 'k',
       InstanceModalAction.setPort => 't',
       InstanceModalAction.makeActive => 'a',
       InstanceModalAction.motd => 'm',
@@ -190,15 +182,14 @@ String instanceModalActionHotkey(InstanceModalAction action) =>
       InstanceModalAction.delete => 'Del',
     };
 
-/// Single-key bindings for workspace-card actions.
+/// Single-key bindings for workspace-menu actions.
 String workspaceModalActionHotkey(WorkspaceModalAction action) =>
     switch (action) {
       WorkspaceModalAction.projects => 'j',
       WorkspaceModalAction.catalog => 'l',
       WorkspaceModalAction.reviewUpdates => 'u',
       WorkspaceModalAction.attention => '!',
-      WorkspaceModalAction.buildTuning ||
-      WorkspaceModalAction.bulkActions => 'b',
+      WorkspaceModalAction.buildTuning => 'b',
       WorkspaceModalAction.pullBuilds => 'p',
       WorkspaceModalAction.createMany => 'm',
       WorkspaceModalAction.startAll => 'a',
@@ -374,24 +365,19 @@ const int _maxTextRows = 2;
 /// one space of padding [renderPanel] adds on each side.
 const int _cardChrome = 4;
 
-/// The columns a bottom border spends around its inlaid hint: `└─ `, the
-/// space after the hint, a two-column tail and the corner.
-const int _hintChrome = 7;
-
-/// The dismiss hint inlaid in the card's bottom border, longest first; the
-/// card shows the longest that fits.
-const List<String> _modalHints = <String>[
-  'enter select · esc closes',
-  'esc closes',
+/// The chips in the card's bottom border.
+const List<ButtonSpec> _cardButtons = <ButtonSpec>[
+  ButtonSpec(id: cardSelectHitId, label: 'Select', shortcut: 'Enter'),
+  ButtonSpec(id: cardBackHitId, label: 'Back', shortcut: 'Esc'),
 ];
 
 /// The columns a card row's content is offset by within the card: the left
 /// border rule plus the one space of padding [renderPanel] adds.
 const int _contentOffset = 2;
 
-/// One labeled group of card actions.
-class _ModalSection {
-  const _ModalSection(this.title, this.buttons);
+/// One labeled group of actions.
+class MenuSection {
+  const MenuSection(this.title, this.buttons);
 
   final String title;
   final List<ButtonSpec> buttons;
@@ -471,12 +457,12 @@ List<String> _wrapParts(List<String> parts, String separator, int width) {
   ];
 }
 
-/// A section heading as an inlaid rule, `── RUN ─────`, the way prompt
+/// A section heading as an inlaid rule, `── Run ─────`, the way prompt
 /// menus separate their groups.
 String _sectionRule(String title, int inner, MonitorTheme theme) {
   final String dash = theme.glyphs.frameH;
   if (theme.panel.isNotEmpty && inner > title.length + 2) {
-    final tone = title == 'DANGER' ? theme.danger : theme.muted;
+    final tone = title == 'Danger' ? theme.danger : theme.muted;
     return theme.paint(title, '${theme.bold}$tone') +
         theme.paint('  ${dash * (inner - title.length - 2)}', theme.divider);
   }
@@ -499,40 +485,52 @@ String _sectionRule(String title, int inner, MonitorTheme theme) {
 /// - ADDONS requires a stopped Local instance.
 /// - An instance with no reading yet is treated as stopped, the same way the
 ///   selection bar treats it — an unsampled instance is not a running one.
-/// - FACTORY RESET and DELETE need the instance stopped *and* unlocked; that
-///   pair is the entire reach of the lock.
-/// - PUSH TO REMOTE needs a stopped Local source, so it never advertises an
-///   operation the transfer engine will refuse.
+/// - FACTORY RESET needs the instance stopped *and* unlocked. DELETE stops a
+///   running one itself, so only the lock withholds it.
+/// - PUSH TO REMOTE and CLONE need a stopped Local source, so they never
+///   advertise an operation that will be refused.
+/// - FORCE STOP is only offered while the server is live.
 /// - SET PORT, MAKE ACTIVE, MOTD, FOLDER, the lock pair and the isolation
 ///   pair are always live.
 /// - Isolated instances offer a one-time COPY DROP-INS action. Shared
 ///   instances continue to receive their consumer's drop-ins through sync.
-List<_ModalSection> _instanceSections({
+/// The first one is what the card and the menu open on, so while a server
+/// runs that is its console and never Stop.
+List<ButtonSpec> _runButtons({required bool stopped, bool allowed = true}) {
+  final ButtonSpec restart = _instanceButton(
+    InstanceModalAction.restart,
+    'Restart',
+    enabled: !stopped && allowed,
+  );
+  final ButtonSpec console = _instanceButton(
+    InstanceModalAction.console,
+    'Console',
+    enabled: !stopped && allowed,
+  );
+  return <ButtonSpec>[
+    if (stopped)
+      _instanceButton(InstanceModalAction.start, 'Start', enabled: allowed)
+    else
+      console,
+    restart,
+    if (stopped)
+      console
+    else
+      _instanceButton(InstanceModalAction.stop, 'Stop', enabled: allowed),
+    const ButtonSpec(id: actDetailHitId, label: 'Details', shortcut: 'd'),
+  ];
+}
+
+List<MenuSection> _instanceSections({
   required MetricSample? latest,
   required bool locked,
   required bool isolated,
 }) {
   final RuntimeState? state = latest?.state;
   final bool stopped = state == null || state == RuntimeState.stopped;
-  final bool destructive = stopped && !locked;
-  return <_ModalSection>[
-    _ModalSection('RUN', <ButtonSpec>[
-      stopped
-          ? _instanceButton(InstanceModalAction.start, 'Start')
-          : _instanceButton(InstanceModalAction.stop, 'Stop'),
-      _instanceButton(
-        InstanceModalAction.restart,
-        'Restart',
-        enabled: !stopped,
-      ),
-      _instanceButton(
-        InstanceModalAction.console,
-        'Console',
-        enabled: !stopped,
-      ),
-      const ButtonSpec(id: actDetailHitId, label: 'Details', shortcut: 'd'),
-    ]),
-    _ModalSection('CONFIGURE', <ButtonSpec>[
+  return <MenuSection>[
+    MenuSection('Run', _runButtons(stopped: stopped)),
+    MenuSection('Configure', <ButtonSpec>[
       _instanceButton(InstanceModalAction.addons, 'Addons', enabled: stopped),
       _instanceButton(InstanceModalAction.settings, 'Runtime'),
       _instanceButton(InstanceModalAction.setPort, 'Set port'),
@@ -547,7 +545,7 @@ List<_ModalSection> _instanceSections({
           : _instanceButton(InstanceModalAction.lock, 'Lock'),
       _instanceButton(InstanceModalAction.makeActive, 'Make active'),
     ]),
-    _ModalSection('FILES', <ButtonSpec>[
+    MenuSection('Files', <ButtonSpec>[
       _instanceButton(InstanceModalAction.backups, 'Backups'),
       _instanceButton(InstanceModalAction.update, 'Update', enabled: stopped),
       _instanceButton(InstanceModalAction.folder, 'Folder'),
@@ -556,80 +554,64 @@ List<_ModalSection> _instanceSections({
         'Push to remote',
         enabled: stopped,
       ),
+      _instanceButton(InstanceModalAction.clone, 'Clone', enabled: stopped),
     ]),
-    _ModalSection('DANGER', <ButtonSpec>[
+    MenuSection('Danger', <ButtonSpec>[
+      if (!stopped)
+        _instanceButton(
+          InstanceModalAction.forceStop,
+          'Force stop',
+          danger: true,
+        ),
       _instanceButton(
         InstanceModalAction.factoryReset,
         'Factory reset',
         danger: true,
-        enabled: destructive,
+        enabled: stopped && !locked,
       ),
       _instanceButton(
         InstanceModalAction.delete,
         'Delete',
         danger: true,
-        enabled: destructive,
+        enabled: !locked,
       ),
     ]),
   ];
 }
 
-/// The sections of the workspace card. Every workspace action is always
+/// The sections of the workspace menu. Every workspace action is always
 /// available; only WIPE carries the danger tone.
-List<_ModalSection> _workspaceSections({
-  required bool networks,
-}) => <_ModalSection>[
-  _ModalSection('BUILD', <ButtonSpec>[
-    _workspaceButton(WorkspaceModalAction.projects, 'Projects'),
+List<MenuSection> _workspaceSections({required bool networks}) => <MenuSection>[
+  MenuSection('Build', <ButtonSpec>[
     _workspaceButton(WorkspaceModalAction.buildTuning, 'Build & tuning'),
     _workspaceButton(WorkspaceModalAction.pullBuilds, 'Pull builds'),
     _workspaceButton(WorkspaceModalAction.catalog, 'Add to catalog'),
     _workspaceButton(WorkspaceModalAction.reviewUpdates, 'Review updates'),
   ]),
-  _ModalSection('SERVERS', <ButtonSpec>[
+  MenuSection('Servers', <ButtonSpec>[
     _workspaceButton(WorkspaceModalAction.createMany, 'Create many'),
     _workspaceButton(WorkspaceModalAction.startAll, 'Start all'),
     _workspaceButton(WorkspaceModalAction.stopAll, 'Stop all'),
     if (networks) _workspaceButton(WorkspaceModalAction.networks, 'Networks'),
     _workspaceButton(WorkspaceModalAction.diagnostics, 'Diagnostics'),
   ]),
-  _ModalSection('DANGER', <ButtonSpec>[
+  MenuSection('Danger', <ButtonSpec>[
     _workspaceButton(WorkspaceModalAction.wipe, 'Wipe', danger: true),
   ]),
 ];
 
-List<_ModalSection> _remoteInstanceSections({
+List<MenuSection> _remoteInstanceSections({
   required MetricSample? latest,
   required bool operationsBlocked,
 }) {
   final RuntimeState? state = latest?.state;
   final bool stopped = state == null || state == RuntimeState.stopped;
-  return <_ModalSection>[
-    _ModalSection('RUN', <ButtonSpec>[
-      stopped
-          ? _instanceButton(
-              InstanceModalAction.start,
-              'Start',
-              enabled: !operationsBlocked,
-            )
-          : _instanceButton(
-              InstanceModalAction.stop,
-              'Stop',
-              enabled: !operationsBlocked,
-            ),
-      _instanceButton(
-        InstanceModalAction.restart,
-        'Restart',
-        enabled: !stopped && !operationsBlocked,
-      ),
-      _instanceButton(
-        InstanceModalAction.console,
-        'Console',
-        enabled: !stopped && !operationsBlocked,
-      ),
-      const ButtonSpec(id: actDetailHitId, label: 'Details', shortcut: 'd'),
-    ]),
-    _ModalSection('MANAGE', <ButtonSpec>[
+  return <MenuSection>[
+    MenuSection(
+      'Run',
+      _runButtons(stopped: stopped, allowed: !operationsBlocked),
+    ),
+    MenuSection('Manage', <ButtonSpec>[
       _instanceButton(InstanceModalAction.settings, 'Settings'),
       _instanceButton(InstanceModalAction.history, 'History'),
       _instanceButton(InstanceModalAction.profile, 'Profile'),
@@ -641,66 +623,49 @@ List<_ModalSection> _remoteInstanceSections({
         enabled: stopped && !operationsBlocked,
       ),
     ]),
-    _ModalSection('DANGER', <ButtonSpec>[
+    MenuSection('Danger', <ButtonSpec>[
+      if (!stopped)
+        _instanceButton(
+          InstanceModalAction.forceStop,
+          'Force stop',
+          danger: true,
+          enabled: !operationsBlocked,
+        ),
       _instanceButton(InstanceModalAction.reinstall, 'Reinstall', danger: true),
       _instanceButton(InstanceModalAction.delete, 'Delete', danger: true),
     ]),
   ];
 }
 
-List<_ModalSection> _remoteWorkspaceSections() => <_ModalSection>[
-  _ModalSection('FLEET', <ButtonSpec>[
+List<MenuSection> _remoteWorkspaceSections() => <MenuSection>[
+  MenuSection('Servers', <ButtonSpec>[
     _workspaceButton(WorkspaceModalAction.connect, 'Connection'),
     _workspaceButton(WorkspaceModalAction.files, 'Files'),
     _workspaceButton(WorkspaceModalAction.createMany, 'Create many'),
-    _workspaceButton(WorkspaceModalAction.bulkActions, 'Bulk actions'),
-  ]),
-  // Builds are local, but they deliver to remote servers too.
-  _ModalSection('BUILD', <ButtonSpec>[
-    _workspaceButton(WorkspaceModalAction.projects, 'Projects'),
+    _workspaceButton(WorkspaceModalAction.startAll, 'Start all'),
+    _workspaceButton(WorkspaceModalAction.stopAll, 'Stop all'),
   ]),
 ];
 
-/// Search and the card share the same permissions and state gates.
-Iterable<ButtonSpec> monitorMenuButtons(
-  MonitorModalState modal, {
-  required bool remote,
-  MetricSample? latest,
-  bool locked = false,
-  bool isolated = false,
-  bool instanceBlocked = false,
-  bool networks = false,
-}) => _modalSections(
-  modal,
-  remote: remote,
-  latest: latest,
-  locked: locked,
-  isolated: isolated,
-  instanceBlocked: instanceBlocked,
-  networks: networks,
-).expand((section) => section.buttons).where((button) => button.enabled);
-
-List<_ModalSection> _modalSections(
-  MonitorModalState modal, {
+/// The actions on one server, by group. The card, the context menu and the
+/// command search all draw from here, so they share the same state gates.
+List<MenuSection> instanceMenuSections({
   required bool remote,
   required MetricSample? latest,
-  required bool locked,
-  required bool isolated,
-  required bool instanceBlocked,
+  bool locked = false,
+  bool isolated = false,
+  bool blocked = false,
+}) => remote
+    ? _remoteInstanceSections(latest: latest, operationsBlocked: blocked)
+    : _instanceSections(latest: latest, locked: locked, isolated: isolated);
+
+/// The actions on the workspace, by group.
+List<MenuSection> workspaceMenuSections({
+  required bool remote,
   required bool networks,
-}) => switch (modal) {
-  InstanceModal() =>
-    remote
-        ? _remoteInstanceSections(
-            latest: latest,
-            operationsBlocked: instanceBlocked,
-          )
-        : _instanceSections(latest: latest, locked: locked, isolated: isolated),
-  WorkspaceModal() =>
-    remote
-        ? _remoteWorkspaceSections()
-        : _workspaceSections(networks: networks),
-};
+}) => remote
+    ? _remoteWorkspaceSections()
+    : _workspaceSections(networks: networks);
 
 /// The instance's latest readings and flags, each one a short phrase; empty
 /// when there is nothing to say.
@@ -725,17 +690,8 @@ List<String> _instanceFacts({
   ];
 }
 
-/// The longest of [_modalHints] that fits a [width]-wide bottom border, or
-/// null when none does.
-String? _hintFor(int width) {
-  for (final String hint in _modalHints) {
-    if (hint.length + _hintChrome <= width) return hint;
-  }
-  return null;
-}
-
 /// The badge inlaid at the right of the card's top border: the state behind
-/// a status dot in its tone, or BLOCKED.
+/// a status dot in its tone, or Blocked.
 String _badgeFor(
   String text,
   RuntimeState? state,
@@ -783,27 +739,25 @@ class MonitorModalFrame extends MonitorFrame {
 ///
 /// The card lays its actions out as a grid of `[k] Label` cells whose
 /// columns line up across every section, each section under an inlaid
-/// heading rule, with the dismiss hint inlaid in the bottom border. An
-/// instance card leads with the server's latest readings and ends with a
-/// note naming why any actions are dimmed. The card is as wide as its grid
-/// and title ask for, between [_cardMinWidth] and [_cardMaxWidth]; a frame
+/// heading rule, with [_cardButtons] set into the bottom border. It leads
+/// with the server's latest readings and ends with a note naming why any
+/// actions are dimmed. The card is as wide as its grid and title ask for, between [_cardMinWidth] and [_cardMaxWidth]; a frame
 /// too narrow for even one grid column at that size gives the card its full
 /// width. When [lines] cannot hold everything, the readings and note go
 /// first, then the headings. Remaining grid rows scroll with keyboard focus.
 ///
 /// [latest] is the instance's most recent reading (it badges the card and
-/// gates the runtime actions), [locked] and [isolated] are its flags. Both
-/// are ignored by the workspace card. [selectedId] is keyboard focus;
+/// gates the runtime actions), [locked] and [isolated] are its flags.
+/// [selectedId] is keyboard focus;
 /// [hoveredId] temporarily takes visual precedence when the pointer is over a
 /// button, and [pressedId] remains the active mouse press.
 MonitorModalFrame overlayModal({
   required MonitorFrame base,
-  required MonitorModalState modal,
+  required InstanceModal modal,
   required MetricSample? latest,
   required bool locked,
   required bool isolated,
   bool remote = false,
-  bool networks = false,
   String? operationBlockReason,
   required MonitorTheme theme,
   String? selectedId,
@@ -820,34 +774,25 @@ MonitorModalFrame overlayModal({
     return '${monitorConsumerLabel(profile)}  /  ${monitorPlainText(name.substring(split + 1))}';
   }
 
-  final String title = switch (modal) {
-    InstanceModal(instance: final String name) => displayTitle(name),
-    WorkspaceModal() => 'WORKSPACE',
-  };
-  final bool instanceBlocked =
-      modal is InstanceModal && remote && operationBlockReason != null;
-  final String? badge = switch (modal) {
-    InstanceModal() => instanceBlocked ? 'BLOCKED' : monitorStateText(latest),
-    WorkspaceModal() => null,
-  };
-  final sections = _modalSections(
-    modal,
+  final String title = displayTitle(modal.instance);
+  final bool blocked = remote && operationBlockReason != null;
+  final String badge = blocked ? 'Blocked' : monitorStateText(latest);
+  final List<MenuSection> sections = instanceMenuSections(
     remote: remote,
     latest: latest,
     locked: locked,
     isolated: isolated,
-    instanceBlocked: instanceBlocked,
-    networks: networks,
+    blocked: blocked,
   );
-  final List<String> factParts = modal is InstanceModal
-      ? _instanceFacts(latest: latest, locked: locked, isolated: isolated)
-      : const <String>[];
-  final String? reason = instanceBlocked
-      ? 'BLOCKED: $operationBlockReason'
-      : null;
+  final List<String> factParts = _instanceFacts(
+    latest: latest,
+    locked: locked,
+    isolated: isolated,
+  );
+  final String? reason = blocked ? 'Blocked: $operationBlockReason' : null;
 
   final List<List<ButtonSpec>> groups = <List<ButtonSpec>>[
-    for (final _ModalSection section in sections) section.buttons,
+    for (final MenuSection section in sections) section.buttons,
   ];
   final int safeColumns = columns < 0 ? 0 : columns;
   final int insetWidth = safeColumns - _cardInset;
@@ -860,8 +805,7 @@ MonitorModalFrame overlayModal({
   final List<int> natural =
       _gridFor(groups, limit - _cardChrome) ?? keyGridColumnWidths(groups, 1);
   final int gridWanted = keyGridWidth(natural, gap: _gridGap) + _cardChrome;
-  final int titleWanted =
-      title.length + (badge == null ? 0 : badge.length + 2) + 8;
+  final int titleWanted = title.length + badge.length + 10;
   final int wanted = gridWanted > titleWanted ? gridWanted : titleWanted;
   final int floor = limit < _cardMinWidth ? limit : _cardMinWidth;
   final int width = rich
@@ -878,7 +822,7 @@ MonitorModalFrame overlayModal({
           innerWidth,
         );
   final List<List<List<ButtonSpec>>> sectionRows = <List<List<ButtonSpec>>>[
-    for (final _ModalSection section in sections)
+    for (final MenuSection section in sections)
       _gridRows(section.buttons, grid.length),
   ];
   final List<String> factRows = factParts.isEmpty
@@ -1006,28 +950,23 @@ MonitorModalFrame overlayModal({
     );
   }
   final edgePadding = rich && lines >= content.length + 7 ? 1 : 0;
-  if (edgePadding > 0) content.add('');
-  final List<String> card = renderSection(
-    shaded: true,
+  if (edgePadding > 0) {
+    content
+      ..insert(0, '')
+      ..add('');
+  }
+  final CardRender rendered = renderCard(
     title: title,
     badge: badge,
-    styledBadge: badge == null
-        ? null
-        : _badgeFor(badge, latest?.state, instanceBlocked, theme),
-    footer: rich && width >= 56
-        ? 'Enter  Select     Esc  Back'
-        : _hintFor(width),
+    styledBadge: _badgeFor(badge, latest?.state, blocked, theme),
     content: content,
+    buttons: _cardButtons,
     width: width,
     theme: theme,
-    emphasis: PanelEmphasis.active,
+    hoveredId: hoveredId,
+    pressedId: pressedId,
   );
-
-  if (edgePadding > 0) {
-    final edge = theme.surface(' ' * width, theme.panel);
-    card.insert(0, edge);
-    card.add(edge);
-  }
+  final List<String> card = rendered.rows;
   final int centeredLeft = (safeColumns - width) ~/ 2;
   final int left = centeredLeft < 0 ? 0 : centeredLeft;
   final int centeredTop = (lines - card.length) ~/ 2;
@@ -1076,6 +1015,18 @@ MonitorModalFrame overlayModal({
         ),
       );
     }
+  }
+
+  for (final ButtonSpan span in rendered.spans) {
+    hitboxes.add(
+      MonitorHitbox(
+        id: span.id,
+        row: top + card.length - 1,
+        colStart: left + span.colStart,
+        colEnd: left + span.colEnd,
+        kind: MonitorHitKind.button,
+      ),
+    );
   }
 
   final frame = padFrame(

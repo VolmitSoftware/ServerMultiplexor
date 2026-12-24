@@ -40,9 +40,10 @@ MetricSample sample(RuntimeState state) => MetricSample(
   port: 25565,
 );
 
-/// Every clickable button id in [frame].
+/// The action buttons in [frame], without the chips in the card's border.
 Set<String> buttonIds(MonitorFrame frame) => frame.hitboxes
     .where((MonitorHitbox box) => box.kind == MonitorHitKind.button)
+    .where((MonitorHitbox box) => !box.id.startsWith('card:'))
     .map((MonitorHitbox box) => box.id)
     .toSet();
 
@@ -100,30 +101,6 @@ MonitorModalFrame instanceOverlay({
   lines: lines,
 );
 
-/// Renders a workspace modal over a default base frame.
-MonitorFrame workspaceOverlay({
-  bool remote = false,
-  MonitorTheme? theme,
-  String? selectedId,
-  String? hoveredId,
-  String? pressedId,
-  int columns = 100,
-  int lines = 30,
-}) => overlayModal(
-  base: baseFrame(columns: columns, lines: lines),
-  modal: const WorkspaceModal(),
-  latest: null,
-  locked: false,
-  isolated: false,
-  remote: remote,
-  theme: theme ?? MonitorTheme.plain(),
-  selectedId: selectedId,
-  hoveredId: hoveredId,
-  pressedId: pressedId,
-  columns: columns,
-  lines: lines,
-);
-
 typedef CardBounds = ({int top, int bottom, int left, int right});
 
 CardBounds cardBounds(MonitorFrame frame) {
@@ -139,14 +116,10 @@ CardBounds cardBounds(MonitorFrame frame) {
 }
 
 void main() {
-  group('MonitorModalState', () {
+  group('InstanceModal', () {
     test('an instance modal carries the instance it acts on', () {
       const InstanceModal modal = InstanceModal('alpha');
       expect(modal.instance, 'alpha');
-    });
-
-    test('a workspace modal is a constant with no payload', () {
-      expect(const WorkspaceModal(), isA<MonitorModalState>());
     });
   });
 
@@ -176,6 +149,8 @@ void main() {
         InstanceModalAction.copyDropins,
         InstanceModalAction.folder,
         InstanceModalAction.update,
+        InstanceModalAction.clone,
+        InstanceModalAction.forceStop,
         InstanceModalAction.factoryReset,
         InstanceModalAction.delete,
       ]);
@@ -224,7 +199,6 @@ void main() {
         WorkspaceModalAction.newInstance,
         WorkspaceModalAction.connect,
         WorkspaceModalAction.files,
-        WorkspaceModalAction.bulkActions,
         WorkspaceModalAction.diagnostics,
         WorkspaceModalAction.networks,
         WorkspaceModalAction.catalog,
@@ -289,6 +263,28 @@ void main() {
       expect(modalActionIdForHotkey(local.hitboxes, 'u'), 'im:update');
     });
 
+    test(
+      'only live servers can be force stopped, only stopped ones cloned',
+      () {
+        final MonitorFrame stopped = instanceOverlay(
+          state: RuntimeState.stopped,
+        );
+        expect(modalActionIdForHotkey(stopped.hitboxes, 'k'), isNull);
+        expect(plainRows(stopped).join('\n'), isNot(contains('Force stop')));
+        expect(modalActionIdForHotkey(stopped.hitboxes, 'n'), 'im:clone');
+
+        for (final RuntimeState state in <RuntimeState>[
+          RuntimeState.running,
+          RuntimeState.stopping,
+        ]) {
+          final MonitorFrame live = instanceOverlay(state: state);
+          expect(modalActionIdForHotkey(live.hitboxes, 'k'), 'im:forceStop');
+          expect(modalActionIdForHotkey(live.hitboxes, 'n'), isNull);
+          expect(plainRows(live).join('\n'), contains('Clone'));
+        }
+      },
+    );
+
     test('keeps every visible card hotkey unique', () {
       for (final MonitorFrame frame in <MonitorFrame>[
         instanceOverlay(),
@@ -296,12 +292,11 @@ void main() {
         instanceOverlay(state: RuntimeState.stopped, locked: true),
         instanceOverlay(remote: true),
         instanceOverlay(remote: true, state: RuntimeState.stopped),
-        workspaceOverlay(),
-        workspaceOverlay(remote: true),
       ]) {
         final List<String> keys = frame.hitboxes
             .where(
-              (MonitorHitbox hitbox) => hitbox.kind == MonitorHitKind.button,
+              (MonitorHitbox hitbox) =>
+                  hitbox.id.startsWith(instanceModalHitPrefix),
             )
             .map((MonitorHitbox hitbox) => modalHotkeyForId(hitbox.id)!)
             .toList(growable: false);
@@ -464,7 +459,7 @@ void main() {
         boxFor(frame, 'im:settings')!.colStart,
       );
       expect(
-        boxFor(frame, 'im:stop')!.colStart,
+        boxFor(frame, 'im:console')!.colStart,
         boxFor(frame, 'im:backups')!.colStart,
       );
     });
@@ -474,21 +469,34 @@ void main() {
       final CardBounds bounds = cardBounds(frame);
       expect(plainRows(frame)[bounds.top + 1], contains('port 25565'));
       for (final String heading in <String>[
-        'RUN',
-        'CONFIGURE',
-        'FILES',
-        'DANGER',
+        'Run',
+        'Configure',
+        'Files',
+        'Danger',
       ]) {
         expect(rowWith(frame, '── $heading ─'), greaterThan(bounds.top));
       }
       expect(plainRows(frame).join('\n'), contains('[d] Details'));
     });
 
-    test('inlays the esc hint in the bottom border', () {
+    test('sets the Select and Back chips into the bottom border', () {
       final MonitorFrame frame = instanceOverlay();
       final CardBounds bounds = cardBounds(frame);
-      expect(rowWith(frame, 'esc closes'), bounds.bottom);
-      expect(plainRows(frame)[bounds.bottom], contains('└─ enter select'));
+      final String border = plainRows(frame)[bounds.bottom];
+      expect(border, contains('└─ [Enter Select] [Esc Back] ─'));
+      for (final (String id, String label) in <(String, String)>[
+        (cardSelectHitId, 'Select'),
+        (cardBackHitId, 'Back'),
+      ]) {
+        expect(
+          hitTest(
+            frame.hitboxes,
+            row: bounds.bottom,
+            col: border.indexOf(label),
+          ),
+          id,
+        );
+      }
     });
 
     test('badges the instance card with the sampled state', () {
@@ -499,18 +507,6 @@ void main() {
     test('badges an unsampled instance as having no data', () {
       final MonitorFrame frame = instanceOverlay(state: null);
       expect(plainRows(frame)[cardBounds(frame).top], contains('no data'));
-    });
-
-    test('centers the workspace card over its own smaller height', () {
-      final MonitorFrame frame = workspaceOverlay();
-      final CardBounds bounds = cardBounds(frame);
-      expect(bounds.top, (30 - (bounds.bottom - bounds.top + 1)) ~/ 2);
-      expect(
-        plainRows(frame)[bounds.top].substring(bounds.left, bounds.right),
-        startsWith('┌─ WORKSPACE'),
-      );
-      expect(plainRows(frame)[bounds.bottom][bounds.right - 1], '┘');
-      expect(rowWith(frame, 'esc closes'), bounds.bottom);
     });
   });
 
@@ -589,17 +585,17 @@ void main() {
 
     test('offsets button spans by the card left edge and its border', () {
       final MonitorFrame frame = instanceOverlay();
-      final MonitorHitbox stop = boxFor(frame, 'im:stop')!;
+      final MonitorHitbox console = boxFor(frame, 'im:console')!;
       final left = cardBounds(frame).left;
       // The border and padding take two columns on each side.
-      expect(stop.row, rowWith(frame, '── RUN ') + 2);
-      expect(stop.row, rowWith(frame, '[s] Stop'));
-      expect(stop.colStart, left + 2);
-      expect(stop.colEnd - stop.colStart, 19);
+      expect(console.row, rowWith(frame, '── Run ') + 2);
+      expect(console.row, rowWith(frame, 'Console'));
+      expect(console.colStart, left + 2);
+      expect(console.colEnd - console.colStart, 16);
       final MonitorHitbox restart = boxFor(frame, 'im:restart')!;
-      expect(restart.row, stop.row);
-      expect(restart.colStart, stop.colEnd + 2);
-      expect(restart.colEnd - restart.colStart, 14);
+      expect(restart.row, console.row);
+      expect(restart.colStart, console.colEnd + 2);
+      expect(restart.colEnd - restart.colStart, 19);
     });
 
     test('emits scrim, then card, then buttons so the topmost layer wins', () {
@@ -690,25 +686,25 @@ void main() {
     test('moves horizontally within a row and clamps at its edges', () {
       final MonitorFrame frame = instanceOverlay();
       expect(
-        moveModalSelection(frame.hitboxes, 'im:stop', ModalMove.right),
+        moveModalSelection(frame.hitboxes, 'im:console', ModalMove.right),
         'im:restart',
       );
       expect(
         moveModalSelection(frame.hitboxes, 'im:restart', ModalMove.left),
-        'im:stop',
+        'im:console',
       );
       expect(
-        moveModalSelection(frame.hitboxes, 'im:stop', ModalMove.left),
-        'im:stop',
+        moveModalSelection(frame.hitboxes, 'im:console', ModalMove.left),
+        'im:console',
       );
     });
 
     test('moves vertically to the closest button on the nearest row', () {
       final MonitorFrame frame = instanceOverlay();
-      // Addons is dimmed while running, so down from Stop lands on its
+      // Addons is dimmed while running, so down from Console lands on its
       // nearest neighbour; columns line up, so Restart lands straight down.
       expect(
-        moveModalSelection(frame.hitboxes, 'im:stop', ModalMove.down),
+        moveModalSelection(frame.hitboxes, 'im:console', ModalMove.down),
         'im:settings',
       );
       expect(
@@ -798,7 +794,7 @@ void main() {
       );
       final String text = plainRows(frame).join('\n');
 
-      expect(text, contains('BLOCKED'));
+      expect(text, contains('Blocked'));
       expect(text, contains('node is under maintenance'));
       expect(text, contains('[s] Stop'));
       expect(text, contains('[r] Restart'));
@@ -909,13 +905,16 @@ void main() {
       expect(ids, isNot(contains('im:start')));
     });
 
-    test('withholds push, update, factory reset and delete while it runs', () {
-      final Set<String> ids = buttonIds(instanceOverlay());
-      expect(ids, isNot(contains('im:pushToRemote')));
-      expect(ids, isNot(contains('im:update')));
-      expect(ids, isNot(contains('im:factoryReset')));
-      expect(ids, isNot(contains('im:delete')));
-    });
+    test(
+      'withholds push, update and factory reset while it runs, not delete',
+      () {
+        final Set<String> ids = buttonIds(instanceOverlay());
+        expect(ids, isNot(contains('im:pushToRemote')));
+        expect(ids, isNot(contains('im:update')));
+        expect(ids, isNot(contains('im:factoryReset')));
+        expect(ids, contains('im:delete'));
+      },
+    );
 
     test(
       'offers push, start, update, factory reset and delete when stopped',
@@ -1030,49 +1029,6 @@ void main() {
     });
   });
 
-  group('overlayModal workspace actions', () {
-    test('offers workspace actions including project builds', () {
-      expect(buttonIds(workspaceOverlay()), <String>{
-        'wm:projects',
-        'wm:diagnostics',
-        'wm:buildTuning',
-        'wm:pullBuilds',
-        'wm:catalog',
-        'wm:reviewUpdates',
-        'wm:createMany',
-        'wm:startAll',
-        'wm:stopAll',
-        'wm:wipe',
-      });
-    });
-
-    test('never puts the bar-only new instance action on the card', () {
-      final MonitorFrame frame = workspaceOverlay();
-      expect(buttonIds(frame), isNot(contains('wm:newInstance')));
-      expect(plainRows(frame).join('\n'), isNot(contains('New')));
-    });
-
-    test(
-      'offers account, files, create-many, bulk actions and Projects remotely',
-      () {
-        final MonitorFrame frame = workspaceOverlay(remote: true);
-        expect(buttonIds(frame), <String>{
-          'wm:connect',
-          'wm:files',
-          'wm:createMany',
-          'wm:bulkActions',
-          'wm:projects',
-        });
-        final String text = plainRows(frame).join('\n');
-        expect(text, contains('[c] Connection'));
-        expect(text, contains('[f] Files'));
-        expect(text, contains('[m] Create many'));
-        expect(text, contains('[b] Bulk actions'));
-        expect(text, contains('[j] Projects'));
-      },
-    );
-  });
-
   group('overlayModal tones', () {
     test('paints the destructive instance chips in the danger tone', () {
       final MonitorTheme theme = truecolor();
@@ -1087,14 +1043,6 @@ void main() {
         contains(theme.paint('Factory reset', theme.danger)),
       );
       expect(frame.rows[row], contains(theme.paint('Delete', theme.danger)));
-    });
-
-    test('paints the workspace wipe chip in the danger tone', () {
-      final MonitorTheme theme = truecolor();
-      final MonitorFrame frame = workspaceOverlay(theme: theme);
-      final int row = rowWith(frame, 'Wipe');
-      expect(row, greaterThan(0));
-      expect(frame.rows[row], contains(theme.paint('Wipe', theme.danger)));
     });
 
     test('puts only the hovered cell on the selection bar', () {
@@ -1156,7 +1104,6 @@ void main() {
     test('emits zero escape bytes under a colorless theme', () {
       for (final MonitorFrame frame in <MonitorFrame>[
         instanceOverlay(state: RuntimeState.stopped, hoveredId: 'im:delete'),
-        workspaceOverlay(pressedId: 'wm:wipe'),
       ]) {
         for (final String row in frame.rows) {
           expect(Ansi.strip(row), row);
@@ -1224,6 +1171,7 @@ void main() {
         'im:isolated',
         'im:folder',
         'im:update',
+        'im:clone',
         'im:factoryReset',
         'im:delete',
       });
@@ -1240,29 +1188,12 @@ void main() {
         '[i] Isolate',
         '[f] Folder',
         '[u] Update',
+        '[n] Clone',
         '[x] Factory reset',
         '[Del] Delete',
       ]) {
         expect(plainRows(frame).join('\n'), contains(label), reason: label);
       }
-    });
-
-    test('renders every workspace chip at the content floor', () {
-      // Build & tuning, the widest workspace cell, needs 20 columns.
-      final MonitorFrame frame = workspaceOverlay(columns: 41);
-      expect(Ansi.visibleLength(frame.rows[12]), 41);
-      expect(buttonIds(frame), <String>{
-        'wm:projects',
-        'wm:diagnostics',
-        'wm:buildTuning',
-        'wm:pullBuilds',
-        'wm:catalog',
-        'wm:reviewUpdates',
-        'wm:createMany',
-        'wm:startAll',
-        'wm:stopAll',
-        'wm:wipe',
-      });
     });
 
     test('keeps transfer actions usable in a 24-column modal', () {
@@ -1287,13 +1218,13 @@ void main() {
     test('drops headings, then button rows from the bottom, when short', () {
       final MonitorFrame frame = instanceOverlay(lines: 5);
       expect(frame.rows.length, 5);
-      expect(rowWith(frame, '── RUN '), -1);
+      expect(rowWith(frame, '── Run '), -1);
       expect(
         buttonIds(frame),
         containsAll(<String>['im:stop', 'im:restart', 'im:settings']),
       );
       expect(buttonIds(frame), isNot(contains('im:folder')));
-      expect(rowWith(frame, 'esc closes'), 4);
+      expect(rowWith(frame, '[Esc Back]'), 4);
     });
 
     test('arrow keys reveal every enabled action on a 24 by 5 terminal', () {
@@ -1325,7 +1256,7 @@ void main() {
       expect(frame.rows.length, 3);
       expect(buttonIds(frame), contains('im:stop'));
       expect(buttonIds(frame), isNot(contains('im:settings')));
-      expect(rowWith(frame, 'esc closes'), 2);
+      expect(rowWith(frame, '[Esc Back]'), 2);
     });
 
     test('holds the frame invariants at absurd sizes', () {

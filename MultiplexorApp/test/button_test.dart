@@ -10,6 +10,11 @@ MonitorTheme _truecolor() => MonitorTheme.detect(
   isTty: true,
 );
 
+MonitorTheme _basic() => MonitorTheme.detect(
+  env: <String, String>{'TERM': 'xterm', 'LANG': 'en_US.UTF-8'},
+  isTty: true,
+);
+
 void main() {
   group('ButtonSpec', () {
     test('defaults danger to false and enabled to true', () {
@@ -17,7 +22,6 @@ void main() {
       expect(spec.shortcut, isNull);
       expect(spec.danger, isFalse);
       expect(spec.enabled, isTrue);
-      expect(spec.displayLabel, 'OK');
     });
 
     test('stores every field', () {
@@ -31,7 +35,6 @@ void main() {
       expect(spec.id, 'kill');
       expect(spec.label, 'KILL');
       expect(spec.shortcut, 'x');
-      expect(spec.displayLabel, 'X KILL');
       expect(spec.danger, isTrue);
       expect(spec.enabled, isFalse);
     });
@@ -46,405 +49,288 @@ void main() {
     });
   });
 
-  group('renderButton', () {
-    test('the stripped text is always "[ LABEL ]"', () {
-      final MonitorTheme theme = _truecolor();
-      for (final ButtonState state in ButtonState.values) {
-        expect(
-          Ansi.strip(renderButton(label: 'START', theme: theme, state: state)),
-          '[ START ]',
-          reason: state.name,
-        );
-      }
-    });
+  group('renderChip', () {
+    const ButtonSpec stop = ButtonSpec(id: 'a', label: 'Stop', shortcut: 's');
+    const ButtonSpec wipe = ButtonSpec(id: 'b', label: 'Wipe', danger: true);
 
-    test('visible width equals label.length + 4 for every state', () {
-      final MonitorTheme theme = _truecolor();
-      for (final ButtonState state in ButtonState.values) {
-        final String rendered = renderButton(
-          label: 'RESTART',
-          theme: theme,
-          state: state,
-        );
-        expect(
-          Ansi.visibleLength(rendered),
-          'RESTART'.length + 4,
-          reason: state.name,
-        );
-      }
-    });
-
-    test(
-      'at MonitorTheme.plain every state renders identical plain text with zero escapes',
-      () {
-        final MonitorTheme theme = MonitorTheme.plain();
+    test('takes the same columns in every state and theme', () {
+      for (final MonitorTheme theme in <MonitorTheme>[
+        _truecolor(),
+        _basic(),
+        MonitorTheme.plain(),
+      ]) {
         for (final ButtonState state in ButtonState.values) {
-          final String rendered = renderButton(
-            label: 'STOP',
-            theme: theme,
-            state: state,
-          );
-          expect(rendered, '[ STOP ]', reason: state.name);
-          expect(rendered.contains('\x1B'), isFalse, reason: state.name);
-        }
-      },
-    );
-
-    test('never emits a background SGR in any state or danger combination', () {
-      final MonitorTheme theme = _truecolor();
-      for (final ButtonState state in ButtonState.values) {
-        for (final bool danger in <bool>[false, true]) {
-          final String rendered = renderButton(
-            label: 'GO',
-            theme: theme,
-            state: state,
-            danger: danger,
-          );
-          expect(
-            rendered.contains('[48;'),
-            isFalse,
-            reason: '${state.name} danger=$danger',
-          );
+          for (final bool primary in <bool>[false, true]) {
+            final String chip = renderChip(
+              stop,
+              theme,
+              state: state,
+              primary: primary,
+            );
+            expect(Ansi.visibleLength(chip), chipWidth(stop, theme));
+          }
         }
       }
     });
 
-    group('normal state tones', () {
-      test(
-        'brackets are frame-toned and the label is text-toned when not danger',
-        () {
-          final MonitorTheme theme = _truecolor();
-          final String rendered = renderButton(label: 'OK', theme: theme);
-          expect(
-            rendered,
-            '${theme.paint('[ ', theme.frame)}'
-            '${theme.paint('OK', theme.text)}'
-            '${theme.paint(' ]', theme.frame)}',
-          );
+    test('is plain bracketed text without colour', () {
+      for (final ButtonState state in ButtonState.values) {
+        expect(
+          renderChip(stop, MonitorTheme.plain(), state: state),
+          '[s Stop]',
+        );
+      }
+    });
+
+    test('paints the key in the accent and the label on a fill', () {
+      final MonitorTheme theme = _truecolor();
+      final String chip = renderChip(stop, theme);
+      expect(chip, startsWith(theme.alternateRow));
+      expect(chip, contains('${theme.accent}s '));
+      expect(chip, contains('${theme.text}Stop'));
+    });
+
+    test('a hovered chip moves to the selection fill and turns bold', () {
+      final MonitorTheme theme = _truecolor();
+      final String chip = renderChip(stop, theme, state: ButtonState.hover);
+      expect(chip, startsWith(theme.selectionBar));
+      expect(chip, contains('${theme.bold}${theme.textStrong}Stop'));
+    });
+
+    test('danger keeps its colour until pressed', () {
+      final MonitorTheme theme = _truecolor();
+      expect(renderChip(wipe, theme), contains('${theme.danger}Wipe'));
+      expect(
+        renderChip(wipe, theme, state: ButtonState.hover),
+        contains('${theme.danger}Wipe'),
+      );
+      expect(
+        renderChip(wipe, theme, state: ButtonState.pressed),
+        isNot(contains(theme.danger)),
+      );
+    });
+
+    test('a disabled chip keeps its place but fades', () {
+      final MonitorTheme theme = _truecolor();
+      final String chip = renderChip(stop, theme, state: ButtonState.disabled);
+      expect(chip, contains('${theme.faint} s Stop '));
+      expect(chip, isNot(contains(theme.accent)));
+    });
+
+    test('stays bracketed on a 16-colour terminal', () {
+      expect(Ansi.strip(renderChip(stop, _basic())), '[s Stop]');
+    });
+  });
+
+  group('layoutChips', () {
+    const List<ButtonSpec> buttons = <ButtonSpec>[
+      ButtonSpec(id: 'yes', label: 'Select', shortcut: 'Enter'),
+      ButtonSpec(id: 'no', label: 'Back', shortcut: 'Esc'),
+    ];
+
+    test('brackets stand in for the fill without colour', () {
+      final ButtonRowRender chips = layoutChips(
+        buttons: buttons,
+        width: 40,
+        theme: MonitorTheme.plain(),
+      );
+      expect(chips.row, '[Enter Select] [Esc Back]');
+      expect(chips.spans.map((ButtonSpan s) => (s.colStart, s.colEnd)), [
+        (0, 14),
+        (15, 25),
+      ]);
+    });
+
+    test('a filled chip takes the same columns as a bracketed one', () {
+      final ButtonRowRender chips = layoutChips(
+        buttons: buttons,
+        width: 40,
+        theme: _truecolor(),
+      );
+      expect(Ansi.strip(chips.row), ' Enter Select   Esc Back ');
+      expect(chips.row, contains(_truecolor().alternateRow));
+    });
+
+    test('the primary and the hovered chip stand out', () {
+      final MonitorTheme theme = _truecolor();
+      final String row = layoutChips(
+        buttons: buttons,
+        width: 40,
+        theme: theme,
+        primaryId: 'yes',
+        hoveredId: 'no',
+      ).row;
+      expect(row, contains(theme.primaryButton));
+      expect(row, contains(theme.selectionBar));
+    });
+
+    test('loses its keys before it loses a chip', () {
+      final ButtonRowRender chips = layoutChips(
+        buttons: buttons,
+        width: 16,
+        theme: MonitorTheme.plain(),
+      );
+      expect(chips.row, '[Select] [Back]');
+      expect(
+        layoutChips(
+          buttons: buttons,
+          width: 10,
+          theme: MonitorTheme.plain(),
+        ).row,
+        '[Select]',
+      );
+    });
+
+    test('a toggle shows its state and a dropdown its arrow', () {
+      final String row = layoutChips(
+        buttons: const <ButtonSpec>[
+          ButtonSpec(id: 'a', label: 'Reuse', on: true),
+          ButtonSpec(id: 'b', label: 'Tests', on: false),
+          ButtonSpec(id: 'c', label: 'View', menu: true),
+        ],
+        width: 60,
+        theme: MonitorTheme.plain(),
+      ).row;
+      final MonitorGlyphs glyphs = MonitorGlyphs.unicode;
+      expect(
+        row,
+        '[${glyphs.bulletOn} Reuse] [${glyphs.bulletOff} Tests] '
+        '[View ${glyphs.dropdown}]',
+      );
+    });
+
+    test('a disabled chip is drawn but cannot be clicked', () {
+      final ButtonRowRender chips = layoutChips(
+        buttons: const <ButtonSpec>[
+          ButtonSpec(id: 'a', label: 'Start', enabled: false),
+        ],
+        width: 20,
+        theme: MonitorTheme.plain(),
+      );
+      expect(chips.row, '[Start]');
+      expect(chips.spans, isEmpty);
+    });
+  });
+
+  group('layoutHints', () {
+    const List<KeyHint> hints = <KeyHint>[
+      ('Esc', 'Back', 'back'),
+      ('Ctrl+K', 'Commands', 'commands'),
+      ('↑ ↓', 'Move', ''),
+      ('q', 'Quit', 'quit'),
+    ];
+
+    test('puts a target on every hint that has an id', () {
+      final ButtonRowRender hinted = layoutHints(
+        hints: hints,
+        width: 60,
+        theme: MonitorTheme.plain(),
+      );
+      expect(hinted.row, '  Esc Back  Ctrl+K Commands  ↑ ↓ Move  q Quit');
+      expect(
+        <String, String>{
+          for (final ButtonSpan span in hinted.spans)
+            span.id: '${hinted.row} '.substring(span.colStart, span.colEnd),
+        },
+        <String, String>{
+          'back': ' Esc Back ',
+          'commands': ' Ctrl+K Commands ',
+          'quit': ' q Quit ',
         },
       );
+    });
 
-      test(
-        'the label is danger-toned when danger is true, brackets stay frame-toned',
-        () {
-          final MonitorTheme theme = _truecolor();
-          final String rendered = renderButton(
-            label: 'KILL',
-            theme: theme,
-            danger: true,
-          );
-          expect(
-            rendered,
-            '${theme.paint('[ ', theme.frame)}'
-            '${theme.paint('KILL', theme.danger)}'
-            '${theme.paint(' ]', theme.frame)}',
-          );
-        },
+    test('skips one that does not fit and keeps the shorter ones', () {
+      expect(
+        layoutHints(hints: hints, width: 18, theme: MonitorTheme.plain()).row,
+        '  Esc Back  q Quit',
       );
     });
 
-    group('hover state tones', () {
-      test('the whole chip is accent + bold when not danger', () {
-        final MonitorTheme theme = _truecolor();
-        final String rendered = renderButton(
-          label: 'OK',
-          theme: theme,
-          state: ButtonState.hover,
-        );
-        expect(rendered, theme.paint('[ OK ]', '${theme.bold}${theme.accent}'));
-      });
-
-      test('the whole chip is danger + bold when danger is true', () {
-        final MonitorTheme theme = _truecolor();
-        final String rendered = renderButton(
-          label: 'KILL',
-          theme: theme,
-          state: ButtonState.hover,
-          danger: true,
-        );
-        expect(
-          rendered,
-          theme.paint('[ KILL ]', '${theme.bold}${theme.danger}'),
-        );
-      });
-    });
-
-    group('pressed state tones', () {
-      test('the whole chip is textStrong + bold regardless of danger', () {
-        final MonitorTheme theme = _truecolor();
-        final String normalPressed = renderButton(
-          label: 'OK',
-          theme: theme,
-          state: ButtonState.pressed,
-        );
-        final String dangerPressed = renderButton(
-          label: 'KILL',
-          theme: theme,
-          state: ButtonState.pressed,
-          danger: true,
-        );
-        expect(
-          normalPressed,
-          theme.paint('[ OK ]', '${theme.bold}${theme.textStrong}'),
-        );
-        expect(
-          dangerPressed,
-          theme.paint('[ KILL ]', '${theme.bold}${theme.textStrong}'),
-        );
-      });
-    });
-
-    group('disabled state tones', () {
-      test('the whole chip is faint regardless of danger', () {
-        final MonitorTheme theme = _truecolor();
-        final String normalDisabled = renderButton(
-          label: 'OK',
-          theme: theme,
-          state: ButtonState.disabled,
-        );
-        final String dangerDisabled = renderButton(
-          label: 'KILL',
-          theme: theme,
-          state: ButtonState.disabled,
-          danger: true,
-        );
-        expect(normalDisabled, theme.paint('[ OK ]', theme.faint));
-        expect(dangerDisabled, theme.paint('[ KILL ]', theme.faint));
-      });
+    test('the one under the pointer fills its target and moves nothing', () {
+      final MonitorTheme theme = _truecolor();
+      ButtonRowRender at(String? id) =>
+          layoutHints(hints: hints, width: 60, theme: theme, hotId: id);
+      expect(at('commands').row, isNot(at(null).row));
+      expect(Ansi.strip(at('commands').row), Ansi.strip(at(null).row));
     });
   });
 
   group('layoutButtonRow', () {
-    test('prints a shortcut prefix and includes it in the hitbox', () {
-      final ButtonRowRender rendered = layoutButtonRow(
-        buttons: const <ButtonSpec>[
-          ButtonSpec(id: 'start', label: 'START', shortcut: 's'),
-        ],
-        width: 20,
-        theme: MonitorTheme.plain(),
-        indent: 0,
-      );
-      expect(rendered.row, '[ S START ]${' ' * 9}');
-      expect(rendered.spans.single.colStart, 0);
-      expect(rendered.spans.single.colEnd, 11);
-    });
-
-    test(
-      'can suppress shortcut prefixes when a narrow row needs the space',
-      () {
-        final ButtonRowRender rendered = layoutButtonRow(
-          buttons: const <ButtonSpec>[
-            ButtonSpec(id: 'start', label: 'START', shortcut: 's'),
-          ],
-          width: 9,
-          theme: MonitorTheme.plain(),
-          indent: 0,
-          showShortcuts: false,
-        );
-        expect(rendered.row, '[ START ]');
-        expect(rendered.spans.single.colEnd, 9);
-      },
+    ButtonRowRender place(
+      List<ButtonSpec> buttons, {
+      int width = 30,
+      int indent = 1,
+      int gap = 1,
+      bool showShortcuts = true,
+    }) => layoutButtonRow(
+      buttons: buttons,
+      width: width,
+      theme: MonitorTheme.plain(),
+      indent: indent,
+      gap: gap,
+      showShortcuts: showShortcuts,
     );
 
-    test('sizes the hitbox of a wide label by its columns', () {
-      final ButtonRowRender rendered = layoutButtonRow(
-        buttons: const <ButtonSpec>[
-          ButtonSpec(id: 'start', label: '启动'),
-          ButtonSpec(id: 'stop', label: 'Stop'),
+    test('pads the row and moves the targets by the indent', () {
+      final ButtonRowRender rendered = place(
+        const <ButtonSpec>[
+          ButtonSpec(id: 'a', label: 'A', shortcut: 'x'),
+          ButtonSpec(id: 'b', label: 'B'),
         ],
-        width: 30,
-        theme: MonitorTheme.plain(),
+        indent: 2,
+        gap: 3,
+      );
+      expect(rendered.row, '  [x A]   [B]'.padRight(30));
+      expect(
+        rendered.spans.map((ButtonSpan s) => (s.id, s.colStart, s.colEnd)),
+        <(String, int, int)>[('a', 2, 7), ('b', 10, 13)],
+      );
+    });
+
+    test('leaves the keys out when asked to', () {
+      final ButtonRowRender rendered = place(
+        const <ButtonSpec>[ButtonSpec(id: 'a', label: 'START', shortcut: 's')],
         indent: 0,
+        width: 7,
+        showShortcuts: false,
       );
-      expect(rendered.row, startsWith('[ 启动 ] [ Stop ]'));
-      expect(rendered.spans.first.colEnd, 8);
-      expect(rendered.spans.last.colStart, 9);
+      expect(rendered.row, '[START]');
     });
 
-    test('row is exactly `width` visible columns', () {
-      final MonitorTheme theme = _truecolor();
-      final ButtonRowRender rendered = layoutButtonRow(
-        buttons: <ButtonSpec>[const ButtonSpec(id: 'a', label: 'OK')],
-        width: 40,
-        theme: theme,
-      );
-      expect(Ansi.visibleLength(rendered.row), 40);
+    test('sizes the target of a wide label by its columns', () {
+      final ButtonRowRender rendered = place(const <ButtonSpec>[
+        ButtonSpec(id: 'start', label: '启动'),
+        ButtonSpec(id: 'stop', label: 'Stop'),
+      ], indent: 0);
+      expect(rendered.row, startsWith('[启动] [Stop]'));
+      expect(rendered.spans.first.colEnd, 6);
+      expect(rendered.spans.last.colStart, 7);
     });
 
-    test('an empty buttons list produces an all-spaces row with no spans', () {
-      final MonitorTheme theme = _truecolor();
-      final ButtonRowRender rendered = layoutButtonRow(
-        buttons: <ButtonSpec>[],
-        width: 10,
-        theme: theme,
-      );
-      expect(rendered.row, ' ' * 10);
+    test('is blank when nothing fits', () {
+      final ButtonRowRender rendered = place(const <ButtonSpec>[
+        ButtonSpec(id: 'a', label: 'RESTART'),
+      ], width: 5);
+      expect(rendered.row, ' ' * 5);
       expect(rendered.spans, isEmpty);
+      expect(place(const <ButtonSpec>[], width: 10).row, ' ' * 10);
     });
 
-    test(
-      'a width too small for the first chip yields an all-spaces row and zero spans',
-      () {
-        final MonitorTheme theme = _truecolor();
-        final ButtonRowRender rendered = layoutButtonRow(
-          buttons: <ButtonSpec>[const ButtonSpec(id: 'a', label: 'RESTART')],
-          width: 5,
-          theme: theme,
-          indent: 0,
-        );
-        expect(rendered.row, ' ' * 5);
-        expect(rendered.spans, isEmpty);
-      },
-    );
-
-    test('spans exactly cover each rendered chip in the stripped row', () {
+    test('a press wins over a hover on the same button', () {
       final MonitorTheme theme = _truecolor();
-      final List<ButtonSpec> buttons = <ButtonSpec>[
-        const ButtonSpec(id: 'start', label: 'START'),
-        const ButtonSpec(id: 'stop', label: 'STOP'),
-        const ButtonSpec(id: 'kill', label: 'KILL', danger: true),
-      ];
-      final ButtonRowRender rendered = layoutButtonRow(
-        buttons: buttons,
-        width: 60,
-        theme: theme,
-      );
-      final String stripped = Ansi.strip(rendered.row);
-      expect(rendered.spans.length, buttons.length);
-      for (final ButtonSpan span in rendered.spans) {
-        final ButtonSpec spec = buttons.firstWhere(
-          (ButtonSpec b) => b.id == span.id,
-        );
-        final String expectedChip = '[ ${spec.label} ]';
-        expect(
-          stripped.substring(span.colStart, span.colEnd),
-          expectedChip,
-          reason: span.id,
-        );
-      }
-    });
-
-    test(
-      'chips are separated by `gap` spaces and start after `indent` spaces',
-      () {
-        final MonitorTheme theme = MonitorTheme.plain();
-        final ButtonRowRender rendered = layoutButtonRow(
-          buttons: <ButtonSpec>[
-            const ButtonSpec(id: 'a', label: 'A'),
-            const ButtonSpec(id: 'b', label: 'B'),
-          ],
-          width: 30,
-          theme: theme,
-          indent: 2,
-          gap: 3,
-        );
-        expect(rendered.row, '  [ A ]   [ B ]${' ' * (30 - 15)}');
-        // ButtonSpan has no `==` override, so compare fields directly rather
-        // than the objects themselves.
-        expect(rendered.spans.length, 2);
-        expect(rendered.spans[0].id, 'a');
-        expect(rendered.spans[0].colStart, 2);
-        expect(rendered.spans[0].colEnd, 7);
-        expect(rendered.spans[1].id, 'b');
-        expect(rendered.spans[1].colStart, 10);
-        expect(rendered.spans[1].colEnd, 15);
-      },
-    );
-
-    test('a disabled button is rendered but emits no span', () {
-      final MonitorTheme theme = MonitorTheme.plain();
-      final ButtonRowRender rendered = layoutButtonRow(
-        buttons: <ButtonSpec>[
-          const ButtonSpec(id: 'a', label: 'A', enabled: false),
-          const ButtonSpec(id: 'b', label: 'B'),
-        ],
-        width: 30,
-        theme: theme,
-      );
-      expect(rendered.spans.length, 1);
-      expect(rendered.spans.single.id, 'b');
-      expect(rendered.row.contains('[ A ]'), isTrue);
-    });
-
-    test(
-      'buttons that do not fully fit are dropped whole from the right, never clipped mid-chip',
-      () {
-        final MonitorTheme theme = MonitorTheme.plain();
-        final ButtonRowRender rendered = layoutButtonRow(
-          buttons: <ButtonSpec>[
-            const ButtonSpec(id: 'a', label: 'AAAA'), // chip width 8
-            const ButtonSpec(id: 'b', label: 'BBBB'), // chip width 8
-          ],
-          // indent(1) + 8 = 9 fits 'a'; +1 gap + 8 = 18 does not fit 'b'.
-          width: 12,
-          theme: theme,
-        );
-        expect(rendered.spans.length, 1);
-        expect(rendered.spans.single.id, 'a');
-        expect(rendered.row.contains('BBBB'), isFalse);
-        expect(rendered.row, ' [ AAAA ]${' ' * (12 - 9)}');
-      },
-    );
-
-    test('hoveredId selects the hover state for the matching chip only', () {
-      final MonitorTheme theme = _truecolor();
-      final ButtonRowRender rendered = layoutButtonRow(
-        buttons: <ButtonSpec>[
-          const ButtonSpec(id: 'a', label: 'A'),
-          const ButtonSpec(id: 'b', label: 'B'),
-        ],
-        width: 30,
-        theme: theme,
-        hoveredId: 'b',
-      );
-      final String expectedA = renderButton(label: 'A', theme: theme);
-      final String expectedB = renderButton(
-        label: 'B',
-        theme: theme,
-        state: ButtonState.hover,
-      );
-      expect(rendered.row.contains(expectedA), isTrue);
-      expect(rendered.row.contains(expectedB), isTrue);
-    });
-
-    test('pressedId wins over hoveredId when both match the same button', () {
-      final MonitorTheme theme = _truecolor();
-      final ButtonRowRender rendered = layoutButtonRow(
-        buttons: <ButtonSpec>[const ButtonSpec(id: 'a', label: 'A')],
+      const ButtonSpec button = ButtonSpec(id: 'a', label: 'A');
+      final String row = layoutButtonRow(
+        buttons: const <ButtonSpec>[button],
         width: 30,
         theme: theme,
         hoveredId: 'a',
         pressedId: 'a',
+      ).row;
+      expect(
+        row,
+        contains(renderChip(button, theme, state: ButtonState.pressed)),
       );
-      final String expected = renderButton(
-        label: 'A',
-        theme: theme,
-        state: ButtonState.pressed,
-      );
-      expect(rendered.row.contains(expected), isTrue);
     });
-
-    test(
-      'a disabled button ignores hoveredId/pressedId and renders disabled',
-      () {
-        final MonitorTheme theme = _truecolor();
-        final ButtonRowRender rendered = layoutButtonRow(
-          buttons: <ButtonSpec>[
-            const ButtonSpec(id: 'a', label: 'A', enabled: false),
-          ],
-          width: 30,
-          theme: theme,
-          hoveredId: 'a',
-          pressedId: 'a',
-        );
-        final String expected = renderButton(
-          label: 'A',
-          theme: theme,
-          state: ButtonState.disabled,
-        );
-        expect(rendered.row.contains(expected), isTrue);
-        expect(rendered.spans, isEmpty);
-      },
-    );
   });
 }

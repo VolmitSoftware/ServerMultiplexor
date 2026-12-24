@@ -1,19 +1,24 @@
+import 'dart:math' as math;
+
 import '../../utils/charts/area_chart.dart';
 import '../../utils/charts/braille_chart.dart';
 import '../../utils/charts/chart_scale.dart';
 import '../../utils/duration_format.dart';
 import '../../utils/terminal/ansi.dart';
+import '../../utils/terminal/button.dart';
 import '../../utils/terminal/panel.dart';
+import '../../utils/terminal/term_events.dart';
 import '../../utils/terminal/theme.dart';
+import '../runtime_state.dart';
 import 'metric_sample.dart';
+import 'monitor_console_pane.dart';
 import 'monitor_frame_util.dart';
 import 'monitor_hitbox.dart';
+import 'monitor_model.dart';
+import 'monitor_prompt_row.dart';
 
 /// Rows the detail header panel occupies: one content row plus its borders.
 const int _headerRows = 3;
-
-/// Rows the footer hint occupies.
-const int _footerRows = 1;
 
 /// Smallest chart panel that can carry a readable plot: two borders plus
 /// three plot rows (the braille renderer's own floor).
@@ -37,12 +42,6 @@ const int _gridMinColumns = 100;
 /// Bytes in a gibibyte — the MEM chart plots GiB so its gutter stays a
 /// readable number instead of a byte count.
 const double _bytesPerGib = 1073741824;
-
-const String _detailFooterHint = '[esc] back    r range    O console';
-
-/// Splits log paths on either separator so a recorded Windows path still
-/// yields its filename on a POSIX host.
-final RegExp _pathSeparator = RegExp(r'[\\/]');
 
 /// One chart in the detail grid: its panel title (with the current reading
 /// when there is one), the series it plots, and the bounds pinned on its
@@ -69,20 +68,15 @@ class _DetailChart {
 /// degrades to [buildResizeRequiredFrame]. Above it: a header panel, up to
 /// five charts (a 2x2 grid plus a full-width network chart from
 /// [_gridMinColumns] columns, otherwise stacked full width, dropping lower
-/// priority charts when the rows for a readable plot are not there), a log panel
-/// filling what is left, and a one-row footer hint.
+/// priority charts when the rows for a readable plot are not there), the
+/// console in what is left, and a footer that carries the prompt.
 ///
-/// Pure: no clock reads and no IO. [now] must be UTC, matching the UTC
+/// Pure apart from laying the console out. [now] must be UTC, matching the
 /// timestamps on [history]; every chart window is `[now - range, now]`.
-///
-/// [hoveredId] and [pressedId] are accepted but not yet consumed by any
-/// layout decision — they exist so callers can thread hover/press state
-/// through now; the frame renders identically regardless of their value
-/// until a later change reads them.
 MonitorFrame buildDetailFrame({
   required String instance,
   required List<MetricSample> history,
-  required List<String> logLines,
+  MonitorControls controls = const MonitorControls(),
   required int frame,
   required int columns,
   required int lines,
@@ -92,6 +86,8 @@ MonitorFrame buildDetailFrame({
   String? hoveredId,
   String? pressedId,
   String? pending,
+  bool blocked = false,
+  bool siblings = true,
   String? notice,
 }) {
   if (columns < monitorMinColumns || lines < monitorMinLines) {
@@ -114,24 +110,62 @@ MonitorFrame buildDetailFrame({
     range: range,
   );
   final bool grid = columns >= _gridMinColumns;
-  final int available = lines - _headerRows - _footerRows;
-  final List<int> chartHeights = _planChartHeights(
-    available: available,
-    grid: grid,
-  );
+  final bool typing = controls.prompt?.active == true;
+  // The key hints, under the line being typed when there is one.
+  final int footerRows = typing ? 2 : 1;
+  final int available = lines - _headerRows - footerRows;
+  final ConsolePane? console = controls.console;
+  final List<int> chartHeights = console?.zoomed == true
+      ? const <int>[]
+      : _planChartHeights(
+          available: available,
+          grid: grid,
+          reading: console?.focused == true,
+        );
   final int chartRows = chartHeights.fold<int>(0, (int a, int b) => a + b);
   final int logRows = available - chartRows;
+  final int logTop = lines - footerRows - logRows;
+  final ConsolePaneRender? log = console == null || logRows < 2
+      ? null
+      : renderConsolePane(
+          pane: console,
+          width: columns - 2,
+          height: logRows,
+          top: logTop,
+          left: 1,
+          theme: theme,
+          hot: hoveredId,
+          lit: pressedId,
+        );
+  final _DetailHeader header = _headerPanel(
+    instance: instance,
+    pending: pending,
+    blocked: blocked,
+    focused: console?.focused == true,
+    latest: latest,
+    frame: frame,
+    columns: columns,
+    theme: theme,
+    range: range,
+    hoveredId: hoveredId,
+    pressedId: pressedId,
+  );
+  final ButtonRowRender hints = layoutHints(
+    hints:
+        promptHints(
+          prompt: controls.prompt,
+          console: console,
+          leave: 'Done',
+          glyphs: theme.glyphs,
+        ) ??
+        _idleHints(siblings: siblings, glyphs: theme.glyphs),
+    width: columns - 2,
+    theme: theme,
+    hotId: hoveredId ?? pressedId,
+  );
 
   final List<String> rows = <String>[
-    ..._headerPanel(
-      instance: instance,
-      pending: pending,
-      latest: latest,
-      frame: frame,
-      columns: columns,
-      theme: theme,
-      range: range,
-    ),
+    ...header.rows,
     ..._charts(
       heights: chartHeights,
       charts: _resolveCharts(
@@ -150,42 +184,74 @@ MonitorFrame buildDetailFrame({
       badge: rangeLabel(range),
       now: now,
     ),
-    ..._logPanel(
-      latest: latest,
-      logLines: logLines,
-      rows: logRows,
-      columns: columns,
-      theme: theme,
-    ),
-    if (notice != null)
+    if (log == null)
+      ...List<String>.filled(logRows, '')
+    else
+      for (final (int index, String row) in log.rows.indexed)
+        theme.surface(' $row ', log.backgrounds[index]),
+    if (typing) '',
+    if (notice != null && !typing)
       theme.paint(
         Ansi.clipVisible(monitorPlainText(notice), columns),
         theme.accent,
       )
     else
-      theme.paint(
-        theme.panel.isNotEmpty
-            ? '  ${_wholeHints(_detailFooterHint, columns - 2)}'
-            : _wholeHints(_detailFooterHint, columns),
-        theme.muted,
-      ),
+      hints.row,
   ];
 
-  return padFrame(
-    MonitorFrame(rows: rows, hitboxes: const <MonitorHitbox>[]),
+  return overlayPrompt(
+    padFrame(
+      MonitorFrame(
+        rows: rows,
+        hitboxes: <MonitorHitbox>[
+          ..._targets(header.spans, 0),
+          ...?log?.hitboxes,
+          if (notice == null || typing) ..._targets(hints.spans, lines - 1),
+        ],
+      ),
+      columns: columns,
+      lines: lines,
+    ),
+    prompt: controls.prompt,
+    label: controls.promptLabel,
+    notice: notice == null ? null : monitorPlainText(notice),
     columns: columns,
-    lines: lines,
+    theme: theme,
+    hoveredId: hoveredId,
+    below: 1,
   );
 }
 
-/// As many of [hints]' ` · `-separated hints as fit [columns], dropped whole
-/// from the end so the row never ends mid-hint.
-String _wholeHints(String hints, int columns) {
-  final List<String> shown = hints.split(' · ');
-  while (shown.length > 1 && shown.join(' · ').length > columns) {
-    shown.removeLast();
-  }
-  return shown.join(' · ');
+List<MonitorHitbox> _targets(List<ButtonSpan> spans, int row) =>
+    <MonitorHitbox>[
+      for (final ButtonSpan span in spans)
+        MonitorHitbox(
+          id: span.id,
+          row: row,
+          colStart: span.colStart,
+          colEnd: span.colEnd,
+          kind: span.id == rangeHitId
+              ? MonitorHitKind.rangeChip
+              : MonitorHitKind.button,
+        ),
+    ];
+
+List<KeyHint> _idleHints({
+  required bool siblings,
+  required MonitorGlyphs glyphs,
+}) {
+  final bool ascii = glyphs.isAscii;
+  return <KeyHint>[
+    (ascii ? 'Right' : '→', 'Console', keyHitId(TermEventKind.arrowRight)),
+    if (siblings) ...<KeyHint>[
+      (ascii ? 'Up' : '↑', 'Previous', keyHitId(TermEventKind.arrowUp)),
+      (ascii ? 'Down' : '↓', 'Next', keyHitId(TermEventKind.arrowDown)),
+    ],
+    ('PgUp', 'Scroll', keyHitId(TermEventKind.pageUp)),
+    ('Ctrl+K', 'Commands', commandsHitId),
+    ('?', 'Keys', shortcutsHitId),
+    ('q', 'Quit', quitHitId),
+  ];
 }
 
 /// Splits the rows between charts and the log, then between the charts.
@@ -194,7 +260,12 @@ String _wholeHints(String hints, int columns) {
 /// one chart. The log keeps [_minLogRows] no matter what, and a chart is
 /// only planned when it clears [_minChartPanelRows] — better two honest
 /// charts than four slivers.
-List<int> _planChartHeights({required int available, required bool grid}) {
+List<int> _planChartHeights({
+  required int available,
+  required bool grid,
+  required bool reading,
+}) {
+  if (reading) available -= available ~/ 3;
   int logRows = available ~/ 4;
   if (logRows < _minLogRows) {
     logRows = _minLogRows;
@@ -380,14 +451,20 @@ List<ChartPoint> _series(
 
 /// The header panel: the instance name inlaid in the border, a spinner and
 /// range badge, and one `n/a`-disciplined roll-up row of the latest sample.
-List<String> _headerPanel({
+typedef _DetailHeader = ({List<String> rows, List<ButtonSpan> spans});
+
+_DetailHeader _headerPanel({
   required String instance,
   required String? pending,
+  required bool blocked,
+  required bool focused,
   required MetricSample? latest,
   required int frame,
   required int columns,
   required MonitorTheme theme,
   required Duration range,
+  required String? hoveredId,
+  required String? pressedId,
 }) {
   final double? tps = latest?.tps;
   final int? uptime = latest?.uptimeSeconds;
@@ -401,7 +478,7 @@ List<String> _headerPanel({
       ? null
       : networkTxRate(latest, networkUnit);
   final List<String> facts = <String>[
-    'STATE ${theme.paint(pending ?? monitorStateText(latest), pending != null
+    'STATE ${theme.paint(pending == null ? monitorStateText(latest) : '${monitorSpinner(theme, frame)} $pending', pending != null
         ? theme.warn
         : latest == null
         ? theme.faint
@@ -422,14 +499,100 @@ List<String> _headerPanel({
     facts.removeLast();
   }
 
-  return renderSection(
-    title: monitorPlainText(instance),
-    shaded: true,
-    badge: '${monitorSpinner(theme, frame)} DETAIL · ${rangeLabel(range)}',
-    content: <String>[theme.paint(facts.join(' · '), theme.text)],
-    width: columns,
+  final ButtonRowRender chips = _headerChips(
+    live: latest != null && latest.state != RuntimeState.stopped,
+    enabled: pending == null && !blocked,
+    focused: focused,
+    range: range,
+    room: inner - math.min(Ansi.visibleLength(instance), 16).toInt() - 4,
     theme: theme,
-    emphasis: PanelEmphasis.active,
+    hoveredId: hoveredId,
+    pressedId: pressedId,
+  );
+  final int edge = theme.panel.isEmpty ? 3 : 2;
+  return (
+    rows: renderSection(
+      title: monitorPlainText(instance),
+      shaded: true,
+      badge: Ansi.strip(chips.row),
+      styledBadge: chips.row,
+      content: <String>[theme.paint(facts.join(' · '), theme.text)],
+      width: columns,
+      theme: theme,
+      emphasis: PanelEmphasis.active,
+    ),
+    spans: shiftSpans(
+      chips.spans,
+      columns - edge - Ansi.visibleLength(chips.row),
+    ),
+  );
+}
+
+/// The buttons that fit in [room]. Restart goes first, Back never does.
+ButtonRowRender _headerChips({
+  required bool live,
+  required bool enabled,
+  required bool focused,
+  required Duration range,
+  required int room,
+  required MonitorTheme theme,
+  required String? hoveredId,
+  required String? pressedId,
+}) {
+  final List<ButtonSpec> buttons = <ButtonSpec>[
+    if (live) ...<ButtonSpec>[
+      ButtonSpec(
+        id: actRestartHitId,
+        label: 'Restart',
+        shortcut: 'R',
+        enabled: enabled,
+      ),
+      ButtonSpec(
+        id: actStopHitId,
+        label: 'Stop',
+        shortcut: 'S',
+        enabled: enabled,
+      ),
+    ] else
+      ButtonSpec(
+        id: actStartHitId,
+        label: 'Start',
+        shortcut: 's',
+        enabled: enabled,
+      ),
+    ButtonSpec(
+      id: rangeHitId,
+      label: rangeLabel(range),
+      shortcut: 'r',
+      menu: true,
+    ),
+    const ButtonSpec(
+      id: serverMenuHitId,
+      label: 'Actions',
+      shortcut: 'm',
+      menu: true,
+    ),
+    const ButtonSpec(id: detailBackHitId, label: 'Back', shortcut: 'Esc'),
+  ];
+  int width(int skip) => buttons
+      .skip(skip)
+      .fold(
+        -1,
+        (int sum, ButtonSpec button) =>
+            sum + 1 + chipWidth(button, theme, showShortcut: false),
+      );
+  int skip = 0;
+  while (skip < buttons.length - 1 && width(skip) > room) {
+    skip++;
+  }
+  return layoutChips(
+    buttons: buttons.sublist(skip),
+    width: room,
+    theme: theme,
+    hoveredId: hoveredId,
+    pressedId: pressedId,
+    // Typing goes to the console, so the letters do nothing here.
+    showShortcuts: !focused,
   );
 }
 
@@ -558,51 +721,3 @@ String _networkRateText(double? rate, NetworkRateUnit? unit) => switch (unit) {
   NetworkRateUnit.bytesPerSecond => formatBytesPerSecond(rate),
   null => 'n/a',
 };
-
-/// The log panel: the tail of [logLines] that fits, raw and faint. An empty
-/// tail says so rather than rendering an empty box.
-List<String> _logPanel({
-  required MetricSample? latest,
-  required List<String> logLines,
-  required int rows,
-  required int columns,
-  required MonitorTheme theme,
-}) {
-  if (rows < 3) {
-    return const <String>[];
-  }
-  final int inner = rows - 2;
-  final String? logPath = latest?.logPath;
-  final String badge = logPath == null || logPath.isEmpty
-      ? 'no log'
-      : monitorPlainText(logPath.split(_pathSeparator).last);
-
-  final List<String> content = <String>[];
-  if (logLines.isEmpty) {
-    content.add(theme.paint('log empty', theme.faint));
-  } else {
-    final int from = logLines.length > inner ? logLines.length - inner : 0;
-    for (int index = from; index < logLines.length; index++) {
-      content.add(theme.paint(monitorPlainText(logLines[index]), theme.text));
-    }
-  }
-  // Bottom-aligned: a short tail sits on the floor of the panel, where the
-  // newest line always is, instead of floating at its ceiling.
-  while (content.length < inner) {
-    content.insert(0, '');
-  }
-
-  return renderSection(
-    title: 'LOG',
-    badge: badge,
-    content: [
-      for (final (index, line) in content.indexed)
-        theme.surface(
-          Ansi.padVisible(Ansi.clipVisible(line, columns - 4), columns - 4),
-          index.isEven ? theme.panel : theme.alternateRow,
-        ),
-    ],
-    width: columns,
-    theme: theme,
-  );
-}

@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:multiplexor/services/monitor/monitor_operations.dart';
-import 'package:multiplexor/services/monitor/monitor_keymap.dart';
 import 'package:multiplexor/services/monitor/monitor_modal.dart';
 import 'package:test/test.dart';
 
@@ -12,7 +11,7 @@ void main() {
       for (final remote in [true, false]) {
         expect(
           MonitorCommand.forButton(InstanceModalAction.stop, remote: remote),
-          MonitorCommand.forKey(MonitorAction.stop),
+          MonitorCommand.stop,
         );
         expect(
           MonitorCommand.forButton(InstanceModalAction.start, remote: remote),

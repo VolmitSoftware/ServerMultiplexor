@@ -1,20 +1,28 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import '../terminal/ansi.dart';
+import '../terminal/button.dart';
+import '../terminal/panel.dart';
+import '../terminal/tab_bar.dart';
 import '../terminal/term_events.dart';
 import '../terminal/term_io.dart';
 import '../terminal/theme.dart';
-import '../terminal/panel.dart';
+import 'inline_frame.dart';
+import 'line_editor.dart';
+import 'line_input.dart';
 import 'prompt_layer.dart';
+import 'prompt_pointer.dart';
 
 part 'menu_layout.dart';
+part 'menu_list.dart';
 
-/// Thrown when the user backs out of a prompt with Escape.
+/// Thrown when the user backs out of a prompt with Escape or Ctrl-C.
 class PromptBackNavigation implements Exception {
   const PromptBackNavigation();
 
   @override
-  String toString() => 'Prompt cancelled with Escape';
+  String toString() => 'Prompt cancelled';
 }
 
 /// Thrown when stdin stops being readable mid-prompt.
@@ -37,11 +45,13 @@ class MenuEntry<T> {
     this.badgeColor,
     this.shortcut,
     this.labelColor,
+    this.checked,
     this.isSeparator = false,
   });
 
-  /// A non-selectable divider line. With a [label], renders as a dim
-  /// section heading; without, as a horizontal rule.
+  /// A non-selectable divider. With a [label] it starts a titled section,
+  /// which becomes a tab when the menu has more than one; without, it is a
+  /// horizontal rule.
   const MenuEntry.separator([String label = ''])
     : this(label, isSeparator: true);
 
@@ -61,31 +71,36 @@ class MenuEntry<T> {
   /// ANSI code applied to the label (e.g. red for destructive actions).
   /// Also used, bolded, when the entry is selected.
   final String? labelColor;
+
+  /// The state of a checkbox before the label, null for none.
+  final bool? checked;
   final bool isSeparator;
 
   bool get selectable => !isSeparator;
 }
 
-/// One live-refresh update from a menu's onTick callback.
-class MenuTick<T> {
-  const MenuTick(this.entries, {this.footer});
+/// Replacement content for an open menu, from its onKey callback: the same
+/// rows with new text, and the footer to show under them.
+typedef MenuUpdate<T> = ({List<MenuEntry<T>> entries, String? footer});
 
-  /// Replacement entries; applied only when the entry count is unchanged
-  /// (a structural change is picked up on the next full reload).
-  final List<MenuEntry<T>> entries;
-
-  /// Replacement footer; applied only when the menu was created with a
-  /// footer, so the repaint row count stays stable. Null keeps the
-  /// current footer.
-  final String? footer;
-}
+/// A key of a menu beyond moving and choosing: the [char] it sends, and how
+/// its chip names it.
+typedef MenuKey = ({String char, String key, String label});
 
 /// Interactive menu with keyboard and mouse support.
 ///
-/// Keys: arrows/wheel move, PageUp/PageDown move a screen, Enter activates,
-/// Escape goes back, digits jump, shortcut letters activate their entry
-/// directly, Shift+R clears and repaints. Mouse: a left click selects, and
-/// releasing it on the selected entry activates.
+/// Keys: arrows and the wheel move, PageUp/PageDown move a screen, Enter
+/// activates, Escape and Ctrl-C go back, digits jump, shortcut letters activate
+/// their entry directly, Ctrl+L repaints. Left, Right and Tab change tabs in a
+/// menu whose entries have titled sections. `/` filters a long menu; one
+/// without shortcuts filters on any typed character. The pointer selects the
+/// entry it is over, and a click activates it.
+///
+/// [onKey] sees each typed character first, with the selected entry and every
+/// entry in view, and returns the redrawn menu when it used the key; [keys]
+/// are the ones it wants shown. While the filter is open it is only offered
+/// the space. A click on an entry is offered to it as a space before it
+/// activates the entry. [acceptLabel] names what Enter does.
 ///
 /// A menu taller than the terminal shows a window of entries around the
 /// selection with "more" markers at the cut edges. Keys typed before the menu
@@ -96,521 +111,333 @@ Future<T> menuSelect<T>(
   List<MenuEntry<T>> entries, {
   int initialIndex = 0,
   bool echoSelection = true,
-  String? hint,
+  String acceptLabel = 'Select',
+  List<MenuKey> keys = const <MenuKey>[],
   String? footer,
-  Future<MenuTick<T>> Function()? onTick,
-  Duration tickInterval = const Duration(seconds: 1),
-  T? Function(String rawChar, MenuEntry<T> highlighted)? onActionKey,
+  MenuUpdate<T>? Function(String key, int index, List<int> listed)? onKey,
   bool discardPendingInput = true,
 }) async {
-  final List<int> selectable = <int>[
-    for (int i = 0; i < entries.length; i++)
-      if (entries[i].selectable) i,
-  ];
-  if (selectable.isEmpty) {
+  if (!entries.any((MenuEntry<T> entry) => entry.selectable)) {
     throw StateError('Menu "$title" requires at least one selectable entry.');
   }
-
-  final TermIo io = TermIo.instance;
-  if (!io.hasTerminal) {
-    return _menuLineFallback(title, entries, selectable);
+  if (!TermIo.instance.hasTerminal) return _menuLineFallback(title, entries);
+  final MenuEntry<T> chosen = _OpenMenu<T>(
+    title: title,
+    list: MenuList<T>(
+      entries,
+      initialIndex: initialIndex,
+      keysTaken: onKey != null,
+    ),
+    acceptLabel: acceptLabel,
+    keys: keys,
+    footer: footer,
+    onKey: onKey,
+  ).run(discardPendingInput: discardPendingInput);
+  if (echoSelection) {
+    stdout.writeln(
+      renderPromptResult(
+        prompt: title,
+        value: chosen.label,
+        theme: MonitorTheme.cached,
+      ),
+    );
   }
+  return chosen.value as T;
+}
 
-  int selected = selectable.contains(initialIndex)
-      ? initialIndex
-      : selectable.first;
+/// A menu on screen, in a dialog over the dashboard or inline in the
+/// scrollback.
+class _OpenMenu<T> {
+  _OpenMenu({
+    required this.title,
+    required this.list,
+    required this.acceptLabel,
+    required this.keys,
+    required this.footer,
+    required this.onKey,
+  });
 
-  final dialog = PromptLayer.current?.dialog();
-  final hintText = hint ?? 'Enter  Select     Esc  Back';
-  String? currentFooter = footer;
-  // Two border rows carry the title and the hint; a footer, when the menu has
-  // one, is a content row just above the bottom border.
-  final int tailLines = footer == null ? 2 : 3;
+  final String title;
+  final MenuList<T> list;
+  final String acceptLabel;
+  final List<MenuKey> keys;
+  final MenuUpdate<T>? Function(String key, int index, List<int> listed)? onKey;
+  String? footer;
 
-  /// The entries the last draw showed, and where the next one scrolls from.
-  /// Null until the first draw, which centers the selection.
-  MenuWindow shownWindow = MenuWindow.all(entries.length);
-  int itemHeight = 1;
-  int menuWidth = 0;
-  int? windowStart;
+  final TermIo _io = TermIo.instance;
+  final PromptDialog? _dialog = PromptLayer.current?.dialog();
+  final InlineFrame _inline = InlineFrame();
+  final PromptPointer<MenuTarget> _pointer = PromptPointer<MenuTarget>();
 
-  /// Rows the last draw wrote, which is what [clear] has to erase.
-  int drawnHeight = 0;
+  // Terminal geometry the last draw was made for.
+  int _columns = 0;
+  int _lines = 0;
 
-  /// Screen row the frame's first line currently occupies. Null while the
-  /// terminal has not answered a cursor-position query, in which case repaints
-  /// fall back to relative cursor moves.
-  int? frameTop;
+  /// The entries the last draw showed, and where the next one scrolls from:
+  /// null centers the selection.
+  MenuWindow _window = const MenuWindow.all(0);
+  int? _windowStart;
 
-  /// Where the last draw parked the cursor: column 1 of the frame's last row.
-  /// Any other position means something else wrote to the terminal since, so
-  /// the frame is no longer where it was drawn.
-  int? restingRow;
-  bool cursorReportsWork = true;
+  bool _pressedOutside = false;
+  bool _updated = false;
 
-  // Terminal geometry the current frame was drawn for. A resize reflows every
-  // row the terminal is holding, so nothing on screen can be trusted and the
-  // frame is redrawn on a cleared screen.
-  int lastColumns = io.terminalColumns;
-  int lastLines = io.terminalLines;
+  /// How often idle reads wake up to notice a resize.
+  static const Duration _resizePoll = Duration(milliseconds: 250);
 
-  /// Writes [rows] downward from the cursor's current row and leaves the cursor
-  /// on the last one. There is deliberately no trailing newline: a newline on
-  /// the bottom screen row scrolls the terminal, which would move the frame out
-  /// from under the next repaint.
-  void writeRowsFromCursor(List<String> rows) {
-    final StringBuffer out = StringBuffer();
-    for (int i = 0; i < rows.length; i++) {
-      if (i > 0) {
-        out.write('\n');
+  bool get _resized =>
+      _io.terminalColumns != _columns || _io.terminalLines != _lines;
+
+  /// What Enter, Esc and the menu's own keys do, in the order of their chips.
+  /// A letter is typed into an open filter, so its chip stops naming it there.
+  List<PromptKey> get _chips => <PromptKey>[
+    (
+      key: 'Enter',
+      label: acceptLabel,
+      event: const TermEvent(TermEventKind.enter),
+    ),
+    for (final MenuKey key in keys)
+      (
+        key: list.filtering && key.char != ' ' ? '' : key.key,
+        label: key.label,
+        event: TermEvent(TermEventKind.char, char: key.char),
+      ),
+    if (list.tabs.isNotEmpty)
+      (key: 'Tab', label: 'Switch', event: const TermEvent(TermEventKind.tab)),
+    (
+      key: 'Esc',
+      label: list.filtering ? 'Clear' : 'Back',
+      event: const TermEvent(TermEventKind.escape),
+    ),
+  ];
+
+  /// Shows the menu until an entry is chosen; backing out throws.
+  MenuEntry<T> run({required bool discardPendingInput}) {
+    _io.setRawMode(true);
+    if (discardPendingInput) _io.drainInput();
+    _io.hideCursor();
+    _io.enableMouse(hover: true);
+    try {
+      _draw();
+      while (true) {
+        final int? chosen = _next();
+        if (chosen != null) return list.entries[chosen];
       }
-      out.write('\r${Ansi.eraseLine}${rows[i]}');
+    } on TermInputUnavailable {
+      throw PromptInputUnavailable(
+        'stdin is not readable while waiting for "$title"',
+      );
+    } finally {
+      _dialog == null ? _inline.clear() : _dialog.close();
+      _io.disableMouse();
+      _io.showCursor();
+      // Leave raw mode before anything else prints: with OPOST off, "\n" does
+      // not return the carriage and the next line starts mid-column.
+      _io.setRawMode(false);
     }
-    stdout.write(out.toString());
   }
 
-  /// Cursor position, or null once the terminal has proven it does not report
-  /// one (queries are not retried after that).
-  TermCursor? queryCursor() {
-    if (!cursorReportsWork) {
+  void _draw({bool force = false}) {
+    final int columns = _columns = _io.terminalColumns;
+    final int lines = _lines = _io.terminalLines;
+    final PromptDialog? dialog = _dialog;
+    final MenuFrame frame = renderMenu<T>(
+      list,
+      title: title,
+      chips: _chips,
+      // An inline row that reached the last column would wrap and push the
+      // rest of the frame out of place.
+      columns: dialog == null ? columns - 1 : columns - 4,
+      lines: dialog == null ? lines : lines - 2,
+      theme: MonitorTheme.cached,
+      footer: footer,
+      notes: dialog?.notes(columns) ?? const <String>[],
+      padded: dialog != null,
+      windowStart: _windowStart,
+      hovered: _pointer.hovered,
+      pressed: _pointer.pressed,
+    );
+    _window = frame.window;
+    _windowStart = frame.window.start;
+    int? top;
+    if (dialog != null) {
+      dialog.draw(frame.rows, force: force);
+      if (!dialog.needsResize) top = dialog.top;
+      _pointer.left = dialog.left;
+    } else {
+      if (force) _inline.reset();
+      _inline.draw(frame.rows, MonitorTheme.cached);
+      final int? first = _inline.top;
+      if (first != null) top = first - 1;
+    }
+    _pointer
+      ..top = top ?? 0
+      ..areas = top == null ? <PromptArea<MenuTarget>>[] : frame.areas;
+  }
+
+  /// Handles one event and returns the entry it chose, if any.
+  int? _next() {
+    final TermEvent? event = _io.readEventTimeout(_resizePoll);
+    if (_resized) {
+      _pointer.hovered = _pointer.pressed = null;
+      _pressedOutside = false;
+      _draw();
+    }
+    if (event == null) return null;
+    if (_dialog?.needsResize == true &&
+        event.kind != TermEventKind.escape &&
+        event.kind != TermEventKind.ctrlC) {
       return null;
     }
-    final TermCursor? at = io.cursorPosition();
-    if (at == null) {
-      cursorReportsWork = false;
-    }
-    return at;
+    final (int, String) listing = (list.tab, list.query);
+    final Object look = _look;
+    _updated = false;
+    final int? chosen = _handle(event);
+    if (chosen != null) return chosen;
+    if ((list.tab, list.query) != listing) _windowStart = null;
+    if (_updated || _look != look) _draw();
+    return null;
   }
 
-  void draw({required bool repaint}) {
-    final int columns = io.terminalColumns;
-    final int lines = io.terminalLines;
-    final notes = dialog?.notes(columns) ?? const <String>[];
-    final padding =
-        dialog != null && lines >= entries.length + notes.length + tailLines + 6
-        ? 1
-        : 0;
-    final extra = dialog == null ? 0 : notes.length + 2 * padding + 2;
-    final int slots = lines - tailLines - extra;
-    itemHeight = menuItemHeight(entries.length, selectable.length, slots);
-    final MenuWindow window = menuWindow(
-      entryCount: entries.length,
-      slots: slots,
-      selected: selected,
-      previousStart: windowStart ?? selected - slots ~/ 2,
-      firstSelectable: selectable.first,
-      lastSelectable: selectable.last,
+  /// Everything on screen that an event can change.
+  Object get _look {
+    final MenuTarget? hovered = _pointer.hovered;
+    return (
+      list.selected,
+      list.tab,
+      list.filtering,
+      list.query,
+      hovered?.part == MenuPart.entry ? null : hovered,
+      _pointer.pressed?.part == MenuPart.chip ? _pointer.pressed : null,
     );
-    windowStart = window.start;
-    shownWindow = window;
-    final List<String> rows = renderMenuRows<T>(
-      entries,
-      selected: selected,
-      title: title,
-      hint: hintText,
-      footer: currentFooter,
-      columns: dialog == null ? columns : (columns - 3).clamp(1, columns),
-      theme: MonitorTheme.cached,
-      modalNotes: dialog == null ? null : notes,
-      padding: padding,
-      window: window,
-      itemHeight: itemHeight,
-    );
-    menuWidth = Ansi.visibleLength(rows.first);
-    final int previousHeight = drawnHeight;
-    drawnHeight = rows.length;
-    final bool resized = columns != lastColumns || lines != lastLines;
-    lastColumns = columns;
-    lastLines = lines;
-
-    if (dialog != null) {
-      dialog.draw(rows, force: !repaint || resized);
-      frameTop = dialog.top + 1 + notes.length + padding;
-      return;
-    }
-
-    // Parking the cursor at column 1 of the last row makes the resting position
-    // exact: it does not depend on how wide the terminal renders the glyphs in
-    // that row, so a position that differs on the next query really does mean
-    // foreign output landed in the frame.
-    void park(int top) {
-      final int lastRow = top + rows.length - 1;
-      frameTop = top;
-      restingRow = lastRow;
-      stdout.write('\x1B[$lastRow;1H');
-    }
-
-    if (!repaint) {
-      writeRowsFromCursor(rows);
-      final TermCursor? at = queryCursor();
-      if (at == null) {
-        frameTop = null;
-        restingRow = null;
-        return;
-      }
-      park(at.row - rows.length + 1);
-      return;
-    }
-
-    // Re-measure on every repaint. The cursor is the only record of where the
-    // frame actually sits, so anything that wrote to the terminal in between —
-    // subprocess output, an error trace, a scroll, a resize — is absorbed here
-    // instead of smearing stale copies of the frame down the screen.
-    final TermCursor? at = queryCursor();
-    if (at == null) {
-      // Relative fallback: climb to the old frame's top, draw over it, and
-      // blank whatever of a taller old frame is left below.
-      if (previousHeight > 1) {
-        stdout.write('\x1B[${previousHeight - 1}A');
-      }
-      writeRowsFromCursor(rows);
-      final int leftover = previousHeight - rows.length;
-      if (leftover > 0) {
-        stdout.write('${'\n\r${Ansi.eraseLine}' * leftover}\x1B[${leftover}A');
-      }
-      return;
-    }
-    final bool displaced = resized || at.row != restingRow || at.col != 1;
-    final int top = clampFrameTop(
-      desiredTop: at.row - rows.length + 1,
-      frameHeight: rows.length,
-      terminalLines: lines,
-    );
-    final StringBuffer out = StringBuffer();
-    if (resized) {
-      out.write(Ansi.eraseScreen);
-    } else {
-      final int bandTop = staleBandTop(
-        top: top,
-        previousTop: frameTop,
-        frameHeight: rows.length,
-        displaced: displaced,
-        cursorAtBottom: at.row >= lines,
-      );
-      final int bandBottom = staleBandBottom(
-        top: top,
-        previousTop: frameTop,
-        frameHeight: rows.length,
-        terminalLines: lines,
-        displaced: displaced,
-      );
-      for (int row = bandTop; row < top; row++) {
-        out.write('\x1B[$row;1H${Ansi.eraseLine}');
-      }
-      for (int row = top + rows.length; row <= bandBottom; row++) {
-        out.write('\x1B[$row;1H${Ansi.eraseLine}');
-      }
-    }
-    for (int i = 0; i < rows.length; i++) {
-      out.write('\x1B[${top + i};1H${Ansi.eraseLine}${rows[i]}');
-    }
-    stdout.write(out.toString());
-    park(top);
   }
 
-  /// Erases the frame, leaving the cursor on the row its top border occupied
-  /// so the caller can print its own line in the menu's place.
-  void clear() {
-    if (dialog != null) {
-      dialog.close();
-      return;
-    }
-    final int? top = frameTop;
-    if (top == null) {
-      final ({int up, int erase, int back}) moves = menuClearMoves(
-        frameHeight: drawnHeight,
-      );
-      stdout.write('\r\x1B[${moves.up}A');
-      for (int i = 0; i < moves.erase; i++) {
-        stdout.write('\r${Ansi.eraseLine}\x1B[1B');
-      }
-      stdout.write('\x1B[${moves.back}A');
-      return;
-    }
-    final ({int top, int bottom}) band = menuClearBand(
-      top: top,
-      frameHeight: drawnHeight,
-    );
-    final StringBuffer out = StringBuffer();
-    for (int row = band.top; row <= band.bottom; row++) {
-      out.write('\x1B[$row;1H${Ansi.eraseLine}');
-    }
-    out.write('\x1B[${band.top};1H');
-    stdout.write(out.toString());
-  }
-
-  void moveSelection(int delta) {
-    final int position = selectable.indexOf(selected);
-    final int next = (position + delta + selectable.length) % selectable.length;
-    selected = selectable[next];
-  }
-
-  /// Moves a screenful, keeping one entry of overlap, without wrapping.
-  void movePage(int direction) {
-    final int visible = shownWindow.end - shownWindow.start;
-    final int target = selected + direction * (visible > 2 ? visible - 1 : 1);
-    selected = direction > 0
-        ? selectable.firstWhere(
-            (int index) => index >= target,
-            orElse: () => selectable.last,
-          )
-        : selectable.lastWhere(
-            (int index) => index <= target,
-            orElse: () => selectable.first,
-          );
-  }
-
-  // No prompt line above the frame: the title is inlaid in the box's top
-  // border, which — unlike a line printed once — is redrawn with every
-  // repaint and so survives interleaved subprocess output.
-  io.setRawMode(true);
-  if (discardPendingInput) {
-    io.drainInput();
-  }
-  io.hideCursor();
-  io.enableMouse();
-  try {
-    draw(repaint: false);
-
-    /// Entry under a mouse click, using the row the last draw measured. Null
-    /// when the terminal does not report the cursor, or when the click missed
-    /// the entries — the borders and the footer are not clickable.
-    int? entryAt(TermEvent event) {
-      final int? first = frameTop;
-      final column = event.col - (dialog?.left ?? 0);
-      if (first == null || column < 1 || column > menuWidth) {
+  int? _handle(TermEvent event) {
+    switch (event.kind) {
+      case TermEventKind.mouseMove:
+      case TermEventKind.mouseDown:
+      case TermEventKind.mouseUp:
+        return _point(event);
+      case TermEventKind.wheelUp:
+      case TermEventKind.wheelDown:
+        list.move(event.kind == TermEventKind.wheelUp ? -1 : 1);
         return null;
-      }
-      final int? index = menuEntryAtRow(
-        row: event.row,
-        frameTop: first,
-        window: shownWindow,
-        entries: entries,
-        itemHeight: itemHeight,
-      );
-      if (index == null) {
-        return null;
-      }
-      return entries[index].selectable ? index : null;
+      default:
+        _pointer.hovered = null;
+        return _press(event);
     }
+  }
 
-    T finishWith(T value, String label) {
-      clear();
-      io.disableMouse();
-      io.showCursor();
-      // Leave raw mode before printing: with OPOST off, "\n" does not
-      // return the carriage and the next line starts mid-column.
-      io.setRawMode(false);
-      if (echoSelection) {
-        stdout.writeln(
-          renderPromptResult(
-            prompt: title,
-            value: label,
-            theme: MonitorTheme.cached,
-          ),
-        );
+  int? _point(TermEvent event) {
+    final MenuTarget? clicked = _pointer.follow(event);
+    final MenuTarget? over = _pointer.hovered;
+    if (over?.part == MenuPart.entry) list.select(over!.index);
+    if (event.kind != TermEventKind.mouseMove && event.button == 0) {
+      final bool outside = _dialog?.outside(event.row, event.col) ?? false;
+      if (event.kind == TermEventKind.mouseUp && outside && _pressedOutside) {
+        throw const PromptBackNavigation();
       }
-      return value;
+      _pressedOutside = event.kind == TermEventKind.mouseDown && outside;
     }
-
-    T finish(int index) =>
-        finishWith(entries[index].value as T, entries[index].label);
-
-    // Idle reads wake up this often to notice a resize, so the window is
-    // refitted without waiting for a key.
-    const Duration resizePoll = Duration(milliseconds: 250);
-    final Duration wait = onTick != null && tickInterval < resizePoll
-        ? tickInterval
-        : resizePoll;
-    final Stopwatch sinceTick = Stopwatch()..start();
-
-    /// A left press seen by this menu. A release without one (the tail of a
-    /// click that opened the menu, or another button) activates nothing.
-    int? pressedEntry;
-    bool outsidePress = false;
-
-    while (true) {
-      TermEvent? event;
-      try {
-        event = io.readEventTimeout(wait);
-      } on TermInputUnavailable {
-        throw PromptInputUnavailable(
-          'stdin is not readable while waiting for "$title"',
-        );
-      }
-
-      if (event == null) {
-        if (io.terminalColumns != lastColumns ||
-            io.terminalLines != lastLines) {
-          draw(repaint: true);
-        }
-        if (onTick == null || sinceTick.elapsed < tickInterval) {
-          continue;
-        }
-        sinceTick.reset();
-        // Refresh entries/footer and redraw in place. The refresh must
-        // preserve the row count so the repaint cursor math stays correct;
-        // a structural change is picked up on the next full reload instead.
-        MenuTick<T>? update;
-        try {
-          update = await onTick();
-        } catch (_) {
-          update = null;
-        }
-        if (update == null) {
-          continue;
-        }
-        bool changed = false;
-        if (update.entries.length == entries.length) {
-          // Column alignment is recomputed per draw, so badges that grow or
-          // shrink between ticks stay aligned.
-          entries = update.entries;
-          changed = true;
-        }
-        if (footer != null && update.footer != null) {
-          currentFooter = update.footer;
-          changed = true;
-        }
-        if (changed) {
-          // Re-assert mouse tracking with the repaint: programs sharing the
-          // tty (tmux console attach/detach) can reset it behind our back,
-          // and the enable sequence is idempotent. Self-heals within one
-          // tick instead of leaving the menu click-dead.
-          io.enableMouse();
-          draw(repaint: true);
-        }
-        continue;
-      }
-
-      if (dialog != null &&
-          (io.terminalColumns != lastColumns ||
-              io.terminalLines != lastLines)) {
-        pressedEntry = null;
-        outsidePress = false;
-        draw(repaint: true);
-      }
-      if (dialog?.needsResize == true &&
-          event.kind != TermEventKind.escape &&
-          event.kind != TermEventKind.ctrlC) {
-        continue;
-      }
-      switch (event.kind) {
-        case TermEventKind.arrowUp:
-        case TermEventKind.wheelUp:
-          moveSelection(-1);
-          draw(repaint: true);
-          break;
-        case TermEventKind.arrowDown:
-        case TermEventKind.wheelDown:
-          moveSelection(1);
-          draw(repaint: true);
-          break;
-        case TermEventKind.pageUp:
-          movePage(-1);
-          draw(repaint: true);
-          break;
-        case TermEventKind.pageDown:
-          movePage(1);
-          draw(repaint: true);
-          break;
-        case TermEventKind.home:
-          selected = selectable.first;
-          draw(repaint: true);
-          break;
-        case TermEventKind.end:
-          selected = selectable.last;
-          draw(repaint: true);
-          break;
-        case TermEventKind.enter:
-          return finish(selected);
-        case TermEventKind.escape:
-          clear();
-          io.disableMouse();
-          io.showCursor();
-          io.setRawMode(false);
-          throw const PromptBackNavigation();
-        case TermEventKind.ctrlC:
-          TermIo.instance.restoreTerminal();
-          stdout.writeln();
-          exit(130);
-        case TermEventKind.mouseDown:
-          if (event.button != 0) {
-            break;
-          }
-          outsidePress = dialog?.outside(event.row, event.col) ?? false;
-          final int? index = pressedEntry = entryAt(event);
-          if (index != null && index != selected) {
-            selected = index;
-            draw(repaint: true);
-          }
-          break;
-        case TermEventKind.mouseUp:
-          if (event.button == 0 &&
-              outsidePress &&
-              (dialog?.outside(event.row, event.col) ?? false)) {
-            throw const PromptBackNavigation();
-          }
-          outsidePress = false;
-          final int? pressed = pressedEntry;
-          pressedEntry = null;
-          final int? index = entryAt(event);
-          if (event.button == 0 &&
-              index != null &&
-              index == pressed &&
-              index == selected) {
-            return finish(index);
-          }
-          break;
-        case TermEventKind.char:
-          if (event.char == 'R') {
-            // Rebuild from a known cursor origin before callbacks or
-            // case-insensitive shortcuts can treat this as an action.
-            stdout.write('${Ansi.eraseScreen}\x1B[H');
-            frameTop = null;
-            restingRow = null;
-            lastColumns = io.terminalColumns;
-            lastLines = io.terminalLines;
-            io.hideCursor();
-            io.enableMouse();
-            draw(repaint: false);
-            break;
-          }
-          if (onActionKey != null) {
-            final T? actionValue = onActionKey(event.char, entries[selected]);
-            if (actionValue != null) {
-              return finishWith(actionValue, entries[selected].label);
-            }
-          }
-          final String char = event.char.toLowerCase();
-          final int digit = int.tryParse(char) ?? -1;
-          if (digit >= 1 && digit <= selectable.length) {
-            selected = selectable[digit - 1];
-            draw(repaint: true);
-            break;
-          }
-          for (final int i in selectable) {
-            if (entries[i].shortcut?.toLowerCase() == char) {
-              return finish(i);
-            }
-          }
-          break;
-        default:
-          break;
-      }
+    switch (clicked?.part) {
+      case MenuPart.entry:
+        return _offer(' ') ? null : clicked!.index;
+      case MenuPart.tab:
+        list.openTab(clicked!.index);
+      case MenuPart.filter:
+        list.openFilter();
+      case MenuPart.chip:
+        final TermEvent key = _chips[clicked!.index].event;
+        if (key.kind != TermEventKind.char) return _press(key);
+        _offer(key.char);
+      case null:
+        break;
     }
-  } finally {
-    dialog?.close();
-    io.disableMouse();
-    io.showCursor();
-    io.setRawMode(false);
+    return null;
+  }
+
+  int? _press(TermEvent event) {
+    final int screenful = math.max(1, _window.end - _window.start - 1);
+    switch (event.kind) {
+      case TermEventKind.arrowUp:
+        list.move(-1);
+      case TermEventKind.arrowDown:
+        list.move(1);
+      case TermEventKind.pageUp:
+        list.page(-screenful);
+      case TermEventKind.pageDown:
+        list.page(screenful);
+      case TermEventKind.home:
+        list.first();
+      case TermEventKind.end:
+        list.last();
+      case TermEventKind.arrowLeft || TermEventKind.arrowRight
+          when list.tabs.isNotEmpty && !list.filtering:
+        list.stepTab(event.kind == TermEventKind.arrowLeft ? -1 : 1);
+      case TermEventKind.tab when list.tabs.isNotEmpty:
+        list.stepTab(event.shift ? -1 : 1);
+      case TermEventKind.enter:
+        return list.selected;
+      case TermEventKind.escape when list.closeFilter():
+        break;
+      case TermEventKind.escape || TermEventKind.ctrlC:
+        throw const PromptBackNavigation();
+      case TermEventKind.control when event.char == 'l':
+        _io.hideCursor();
+        _io.enableMouse(hover: true);
+        _draw(force: true);
+      case TermEventKind.backspace when list.filtering:
+        list.edit(event);
+      case TermEventKind.char:
+        return _type(event);
+      default:
+        break;
+    }
+    return null;
+  }
+
+  int? _type(TermEvent event) {
+    final String char = event.char;
+    if (list.filtering) {
+      if (char != ' ' || !_offer(char)) list.edit(event);
+      return null;
+    }
+    if (_offer(char)) return null;
+    if (char == '/' && list.canFilter) {
+      list.openFilter();
+      return null;
+    }
+    if (list.typesToFilter) {
+      if (char != ' ') {
+        list
+          ..openFilter()
+          ..edit(event);
+      }
+      return null;
+    }
+    final int? digit = int.tryParse(char);
+    if (digit != null && list.jump(digit)) return null;
+    return list.shortcut(char);
+  }
+
+  /// Whether [onKey] used [key].
+  bool _offer(String key) {
+    final int? selected = list.selected;
+    if (onKey == null) return false;
+    if (selected == null) return true;
+    final MenuUpdate<T>? update = onKey!(key, selected, list.choices);
+    if (update == null) return false;
+    list.update(update.entries);
+    footer = update.footer;
+    _updated = true;
+    return true;
   }
 }
 
-Future<T> _menuLineFallback<T>(
-  String title,
-  List<MenuEntry<T>> entries,
-  List<int> selectable,
-) async {
+Future<T> _menuLineFallback<T>(String title, List<MenuEntry<T>> entries) async {
+  final List<int> selectable = <int>[
+    for (final (int index, MenuEntry<T> entry) in entries.indexed)
+      if (entry.selectable) index,
+  ];
   stdout.writeln('? $title');
   for (int position = 0; position < selectable.length; position++) {
     final MenuEntry<T> entry = entries[selectable[position]];

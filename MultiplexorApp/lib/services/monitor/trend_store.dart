@@ -318,9 +318,10 @@ class TrendStore {
   /// Rewrites [instance]'s file to only its [planCompaction] survivors once
   /// the file exceeds [TrendRetention.compactAfterBytes] or its oldest
   /// sample has passed [TrendRetention.totalWindow], and deletes it when
-  /// nothing survives. Writes to a `.tmp` sibling and atomically renames it
-  /// over the original so a concurrent reader never sees a partially-written
-  /// file. No-ops silently once [writeFailed].
+  /// nothing survives. Writes to a `.tmp` sibling of its own process and
+  /// atomically renames it over the original, so a concurrent reader never
+  /// sees a partially-written file and two dashboards never share one.
+  /// No-ops silently once [writeFailed].
   Future<void> compactIfNeeded(String instance, DateTime now) async {
     if (_writeFailed) {
       return;
@@ -348,7 +349,7 @@ class TrendStore {
       for (final MetricSample sample in survivors) {
         buffer.writeln(sample.toJsonLine());
       }
-      final File tmp = File('${file.path}.tmp');
+      final File tmp = File('${file.path}.$pid.tmp');
       await tmp.writeAsString(buffer.toString(), flush: true);
       await tmp.rename(file.path);
     } on IOException catch (error) {

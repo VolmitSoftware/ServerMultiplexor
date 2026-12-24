@@ -1,4 +1,3 @@
-import 'package:multiplexor/services/projects/project_build_limits.dart';
 import 'package:multiplexor/services/projects/project_model.dart';
 import 'package:multiplexor/services/projects/project_schedule.dart';
 import 'package:multiplexor/services/projects/project_store.dart';
@@ -53,6 +52,25 @@ void main() {
     },
   );
 
+  test('an untested build never answers a request for a tested one', () {
+    String? reuse({required bool allowUntested}) => projectReuseRun(
+      key: 'app:jar',
+      fingerprint: 'same',
+      retained: const <String, Object?>{
+        'fingerprint': 'same',
+        'runId': 'quick',
+        'untested': true,
+        'artifacts': <Object?>[
+          <String, Object?>{'file': 'app.jar', 'untested': true},
+        ],
+      },
+      history: const <Map<String, Object?>>[],
+      allowUntested: allowUntested,
+    );
+    expect(reuse(allowUntested: false), isNull);
+    expect(reuse(allowUntested: true), 'quick');
+  });
+
   test('a failed target can retry while unrelated jobs are still active', () {
     final failed = <String, Object?>{'key': 'iris:bukkit', 'status': 'failed'};
     final worker = ProjectWorker(ProjectStore('..'), {
@@ -70,20 +88,6 @@ void main() {
     expect(worker.usesWorkspace('other:build', ''), isTrue);
     expect(worker.usesWorkspace('other:api', ''), isTrue);
   });
-
-  ProjectScheduleEntry entry(
-    String key, {
-    int memoryMiB = 1024,
-    int workers = 2,
-    Duration duration = const Duration(minutes: 1),
-    Duration? priority,
-  }) => ProjectScheduleEntry(
-    key: key,
-    memoryMiB: memoryMiB,
-    workers: workers,
-    duration: duration,
-    priority: priority ?? duration,
-  );
 
   Map<String, Object?> job(String key, DateTime start, Duration duration) =>
       <String, Object?>{
@@ -109,96 +113,6 @@ void main() {
         'relativePath': id,
         'targets': targets,
       });
-
-  test('the longest critical path starts first', () {
-    expect(
-      projectScheduleStarts(
-        budget: ProjectBuildLimits(jobs: 1, memoryMiB: 8192, workers: 8),
-        running: <ProjectScheduleEntry>[],
-        ready: <ProjectScheduleEntry>[
-          entry('small:one'),
-          entry('heavy:one', duration: const Duration(minutes: 10)),
-        ],
-      ),
-      <String>['heavy:one'],
-    );
-  });
-
-  test(
-    'a reserved heavy target is only backfilled by work that cannot delay it',
-    () {
-      expect(
-        projectScheduleStarts(
-          budget: ProjectBuildLimits(jobs: 6, memoryMiB: 65536, workers: 16),
-          running: <ProjectScheduleEntry>[
-            entry('a:one', workers: 8, duration: const Duration(minutes: 5)),
-            entry('b:one', workers: 6, duration: const Duration(minutes: 1)),
-          ],
-          ready: <ProjectScheduleEntry>[
-            entry(
-              'heavy:one',
-              workers: 8,
-              duration: const Duration(minutes: 10),
-            ),
-            entry('long:one', duration: const Duration(minutes: 9)),
-            entry('short:one', duration: const Duration(seconds: 30)),
-          ],
-        ),
-        <String>['short:one'],
-      );
-    },
-  );
-
-  test('backfill uses capacity left over after the reservation starts', () {
-    expect(
-      projectScheduleStarts(
-        budget: ProjectBuildLimits(jobs: 6, memoryMiB: 65536, workers: 16),
-        running: <ProjectScheduleEntry>[
-          entry('a:one', workers: 10, duration: const Duration(minutes: 2)),
-        ],
-        ready: <ProjectScheduleEntry>[
-          entry(
-            'heavy:one',
-            workers: 12,
-            duration: const Duration(minutes: 10),
-          ),
-          entry('long:one', duration: const Duration(minutes: 9)),
-          entry('later:one', workers: 4, duration: const Duration(minutes: 8)),
-        ],
-      ),
-      <String>['long:one'],
-    );
-  });
-
-  test('a running target allows ready siblings within the shared budget', () {
-    expect(
-      projectScheduleStarts(
-        budget: ProjectBuildLimits(jobs: 4, memoryMiB: 8192, workers: 8),
-        running: <ProjectScheduleEntry>[entry('app:one')],
-        ready: <ProjectScheduleEntry>[
-          entry('app:two', duration: const Duration(minutes: 9)),
-          entry('other:one'),
-        ],
-      ),
-      <String>['app:two', 'other:one'],
-    );
-  });
-
-  test('targets that fit together all start in priority order', () {
-    expect(
-      projectScheduleStarts(
-        budget: ProjectBuildLimits(jobs: 3, memoryMiB: 8192, workers: 8),
-        running: <ProjectScheduleEntry>[],
-        ready: <ProjectScheduleEntry>[
-          entry('a:one'),
-          entry('b:one', duration: const Duration(minutes: 3)),
-          entry('c:one', duration: const Duration(minutes: 2)),
-          entry('d:one', duration: const Duration(minutes: 4)),
-        ],
-      ),
-      <String>['d:one', 'b:one', 'c:one'],
-    );
-  });
 
   test(
     'estimates use the recent median and unknown targets assume the longest',
@@ -236,6 +150,102 @@ void main() {
       expect(estimates['new:one'], const Duration(minutes: 7));
     },
   );
+
+  test('untested builds do not shorten the estimates of tested ones', () {
+    final DateTime start = DateTime.utc(2026, 10, 1);
+    final List<Map<String, Object?>> runs = <Map<String, Object?>>[
+      <String, Object?>{
+        'jobs': <Object?>[
+          <String, Object?>{
+            ...job('a:one', start, const Duration(minutes: 1)),
+            'untested': true,
+          },
+        ],
+      },
+      <String, Object?>{
+        'jobs': <Object?>[job('a:one', start, const Duration(minutes: 9))],
+      },
+    ];
+    expect(
+      projectDurationEstimates(runs, <String>['a:one'])['a:one'],
+      const Duration(minutes: 9),
+    );
+    expect(
+      projectDurationEstimates(runs, <String>[
+        'a:one',
+      ], untested: true)['a:one'],
+      const Duration(minutes: 1),
+    );
+  });
+
+  group('what a target needed before', () {
+    Map<String, Object?> built(
+      int peak, {
+      double? cores,
+      int scale = 1,
+      Map<String, Object?> extra = const <String, Object?>{},
+    }) => <String, Object?>{
+      'jobs': <Object?>[
+        <String, Object?>{
+          'key': 'a:one',
+          'status': 'succeeded',
+          'peakMemoryMiB': peak,
+          'typicalCores': ?cores,
+          'allocation': <String, Object?>{'heapScale': scale},
+          ...extra,
+        },
+      ],
+    };
+
+    test('its largest recent use counts, with room to grow', () {
+      final ProjectNeeds needs = projectNeeds(<Map<String, Object?>>[
+        built(2000, cores: 1.2),
+        built(8000, cores: 3.4),
+        built(3000, cores: 2),
+        built(1000),
+        built(1000),
+        built(90000, cores: 18),
+      ])['a:one']!;
+      expect(needs.memoryMiB, 10000);
+      expect(needs.cores, 5);
+      expect(needs.heapScale, 1);
+    });
+
+    test('new targets, cancelled and untested builds teach nothing', () {
+      expect(
+        projectNeeds(<Map<String, Object?>>[
+          built(900, extra: <String, Object?>{'status': 'cancelled'}),
+          built(900, extra: <String, Object?>{'untested': true}),
+          <String, Object?>{
+            'jobs': <Object?>[
+              <String, Object?>{'key': 'a:one', 'status': 'succeeded'},
+            ],
+          },
+        ]),
+        isEmpty,
+      );
+      expect(const ProjectNeeds().cores, isNull);
+      expect(const ProjectNeeds().memoryMiB, isNull);
+    });
+
+    test('larger heaps stay while the build uses them', () {
+      int scale(Map<String, Object?> latest) => projectNeeds(
+        <Map<String, Object?>>[latest, built(1000)],
+      )['a:one']!.heapScale;
+      expect(scale(built(9000, scale: 2)), 2);
+      expect(scale(built(2000, scale: 2)), 1);
+      expect(
+        scale(
+          built(
+            9000,
+            scale: 2,
+            extra: <String, Object?>{'status': 'failed', 'heapExhausted': true},
+          ),
+        ),
+        4,
+      );
+    });
+  });
 
   test('critical paths include the targets waiting on a prerequisite', () {
     ProjectPlan plan = ProjectPlan(

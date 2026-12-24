@@ -1,6 +1,5 @@
 import 'package:path/path.dart' as p;
 
-import 'project_build_limits.dart';
 import 'project_source.dart';
 
 Map<String, Object?> projectObject(Object? value) {
@@ -231,8 +230,6 @@ class ProjectTarget {
       tasks = projectStrings(json['tasks']),
       arguments = projectStrings(json['arguments']),
       java = projectPositive(json['java'], 25),
-      memoryMiB = projectPositive(json['memoryMiB'], projectWorkerMemoryMiB),
-      workers = projectPositive(json['workers'], 1),
       dependsOn = projectStrings(json['dependsOn']),
       artifactProperties =
           (json['artifactProperties'] == null
@@ -260,8 +257,6 @@ class ProjectTarget {
   final List<String> tasks;
   final List<String> arguments;
   final int java;
-  final int memoryMiB;
-  final int workers;
   final List<String> dependsOn;
   final Map<String, String> artifactProperties;
   final List<ProjectArtifact> artifacts;
@@ -271,8 +266,6 @@ class ProjectTarget {
     'tasks': tasks,
     'arguments': arguments,
     'java': java,
-    'memoryMiB': memoryMiB,
-    'workers': workers,
     'dependsOn': dependsOn,
     'artifactProperties': artifactProperties,
     'artifacts': artifacts

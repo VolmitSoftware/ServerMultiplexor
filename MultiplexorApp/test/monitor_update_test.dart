@@ -132,7 +132,7 @@ void main() {
           updateChecking: checking,
         );
         final MonitorFrame ready = frame();
-        expect(Ansi.strip(ready.rows.last), endsWith('[ u CHECK FOR UPDATE ]'));
+        expect(Ansi.strip(ready.rows.last), endsWith('[u CHECK FOR UPDATE]'));
         expect(Ansi.strip(ready.rows.last), contains('q quit'));
         final MonitorHitbox hit = ready.hitboxes.singleWhere(
           (MonitorHitbox hit) => hit.id == updateHitId,

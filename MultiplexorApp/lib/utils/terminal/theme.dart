@@ -124,6 +124,12 @@ String _encodeTone(ToneToken token, ColorDepth depth) {
   }
 }
 
+/// [token] as a background. Only for depths that have one to give.
+String _encodeFill(ToneToken token, ColorDepth depth) =>
+    depth == ColorDepth.truecolor
+    ? '\x1B[48;2;${token.rgb.join(';')}m'
+    : '\x1B[48;5;${token.ansi256}m';
+
 /// Palette tones: structure (frame/text/faint/muted) stays neutral grey,
 /// only data and state tones (ok/warn/crit/accent/info/danger) carry hue.
 /// `frameActive` intentionally mirrors `accent` (an active frame border is
@@ -198,6 +204,59 @@ class _Palette {
     ansi256: 168,
     basic: 5,
   );
+
+  // Fills of the control bar. 256 colors have no dark tints, so there only
+  // the key keeps its tone.
+  static const ToneToken controlOff = ToneToken(
+    rgb: <int>[13, 18, 24],
+    ansi256: 233,
+    basic: 0,
+  );
+  static const ToneToken control = ToneToken(
+    rgb: <int>[24, 35, 46],
+    ansi256: 236,
+    basic: 0,
+  );
+  static const ToneToken controlHot = ToneToken(
+    rgb: <int>[36, 56, 74],
+    ansi256: 239,
+    basic: 0,
+  );
+  static const ToneToken go = ToneToken(
+    rgb: <int>[14, 48, 36],
+    ansi256: 236,
+    basic: 0,
+  );
+  static const ToneToken goHot = ToneToken(
+    rgb: <int>[20, 72, 53],
+    ansi256: 239,
+    basic: 0,
+  );
+  static const ToneToken caution = ToneToken(
+    rgb: <int>[50, 38, 14],
+    ansi256: 236,
+    basic: 0,
+  );
+  static const ToneToken cautionHot = ToneToken(
+    rgb: <int>[76, 57, 18],
+    ansi256: 239,
+    basic: 0,
+  );
+  static const ToneToken stop = ToneToken(
+    rgb: <int>[58, 21, 29],
+    ansi256: 236,
+    basic: 0,
+  );
+  static const ToneToken stopHot = ToneToken(
+    rgb: <int>[86, 29, 41],
+    ansi256: 239,
+    basic: 0,
+  );
+  static const ToneToken onFill = ToneToken(
+    rgb: <int>[2, 18, 27],
+    ansi256: 16,
+    basic: 0,
+  );
 }
 
 /// Ramp stops for [MonitorRamp]. Basic-mode codes are authored (not
@@ -258,6 +317,7 @@ class MonitorGlyphs {
     required this.event,
     required this.latest,
     required this.selector,
+    required this.dropdown,
     required this.bulletOn,
     required this.bulletOff,
     required this.sparkGap,
@@ -284,6 +344,9 @@ class MonitorGlyphs {
   final String event;
   final String latest;
   final String selector;
+
+  /// Trails a control that opens a menu below itself.
+  final String dropdown;
   final String bulletOn;
   final String bulletOff;
   final String sparkGap;
@@ -330,6 +393,7 @@ class MonitorGlyphs {
     event: '┊',
     latest: '◆',
     selector: '▸',
+    dropdown: '▾',
     bulletOn: '●',
     bulletOff: '○',
     sparkGap: '·',
@@ -359,6 +423,7 @@ class MonitorGlyphs {
     event: ':',
     latest: '*',
     selector: '>',
+    dropdown: 'v',
     bulletOn: '*',
     bulletOff: 'o',
     sparkGap: '.',
@@ -392,16 +457,36 @@ double _clampUnit(double value) {
   return value;
 }
 
+/// What a control does to the thing it acts on.
+enum ControlTone { plain, go, caution, stop }
+
+/// The colors of one control. [edge] paints half cells in [background].
+typedef ControlFill = ({
+  String background,
+  String edge,
+  String key,
+  String label,
+});
+
 /// Full visual theme for the monitoring dashboard: a resolved [ColorDepth],
 /// a [MonitorGlyphs] set, and every tone/ramp accessor later tasks render
 /// with. Color is a data channel, not decoration: only [ok]/[warn]/[crit]/
 /// [accent]/[info]/[danger] and the ramps carry hue — [frame], [text],
 /// [faint], and [muted] stay neutral grey.
 class MonitorTheme {
-  const MonitorTheme._(this.depth, this.glyphs);
+  const MonitorTheme._(this.depth, this.glyphs, {this.transparent = false});
 
   final ColorDepth depth;
   final MonitorGlyphs glyphs;
+
+  /// Whether pages leave their background to the terminal. Cards, buttons and
+  /// marked rows keep theirs.
+  final bool transparent;
+
+  MonitorTheme withTransparency(bool transparent) =>
+      transparent == this.transparent
+      ? this
+      : MonitorTheme._(depth, glyphs, transparent: transparent);
 
   /// Resolves both the color depth ([detectColorDepth]) and the glyph set
   /// ([detectMonitorGlyphs]) from [env] and [isTty], defaulting to the real
@@ -465,10 +550,16 @@ class MonitorTheme {
   String get dim => depth == ColorDepth.none ? '' : Ansi.dim;
 
   String get canvas => switch (depth) {
+    ColorDepth.truecolor ||
+    ColorDepth.ansi256 when transparent => Ansi.bgDefault,
     ColorDepth.truecolor => '\x1B[48;2;4;6;9m',
     ColorDepth.ansi256 => '\x1B[48;5;16m',
     _ => '',
   };
+
+  /// Alternating backgrounds for the lists and logs of a page.
+  String get listRow => transparent ? canvas : panel;
+  String get listRowAlternate => transparent ? canvas : alternateRow;
 
   String get panel => switch (depth) {
     ColorDepth.truecolor => '\x1B[48;2;11;16;21m',
@@ -479,6 +570,13 @@ class MonitorTheme {
   String get alternateRow => switch (depth) {
     ColorDepth.truecolor => '\x1B[48;2;18;26;34m',
     ColorDepth.ansi256 => '\x1B[48;5;235m',
+    _ => '',
+  };
+
+  /// The row under the pointer, between [alternateRow] and [selectionBar].
+  String get hoverBar => switch (depth) {
+    ColorDepth.truecolor => '\x1B[48;2;24;37;48m',
+    ColorDepth.ansi256 => '\x1B[48;5;237m',
     _ => '',
   };
 
@@ -494,6 +592,46 @@ class MonitorTheme {
     ColorDepth.basic => Ansi.inverse,
     ColorDepth.none => '',
   };
+
+  /// The colors of a control in [tone]. Every string is empty where the
+  /// terminal has no color to fill with.
+  ControlFill controlFill(
+    ControlTone tone, {
+    bool off = false,
+    bool hot = false,
+    bool pressed = false,
+  }) {
+    if (depth == ColorDepth.none || depth == ColorDepth.basic) {
+      return (background: '', edge: '', key: '', label: '');
+    }
+    final ToneToken ink = switch (tone) {
+      ControlTone.plain => _Palette.accent,
+      ControlTone.go => _Palette.ok,
+      ControlTone.caution => _Palette.warn,
+      ControlTone.stop => _Palette.crit,
+    };
+    final ToneToken fill = pressed
+        ? ink
+        : off
+        ? _Palette.controlOff
+        : switch (tone) {
+            ControlTone.plain => hot ? _Palette.controlHot : _Palette.control,
+            ControlTone.go => hot ? _Palette.goHot : _Palette.go,
+            ControlTone.caution => hot ? _Palette.cautionHot : _Palette.caution,
+            ControlTone.stop => hot ? _Palette.stopHot : _Palette.stop,
+          };
+    final String label = pressed
+        ? _encodeTone(_Palette.onFill, depth)
+        : off
+        ? faint
+        : textStrong;
+    return (
+      background: _encodeFill(fill, depth),
+      edge: _encodeTone(fill, depth),
+      key: pressed || off ? label : _encodeTone(ink, depth),
+      label: label,
+    );
+  }
 
   /// Reapply the row background after each individual label's reset.
   String surface(String row, String background) {

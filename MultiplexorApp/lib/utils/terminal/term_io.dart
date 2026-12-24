@@ -22,11 +22,22 @@ class TermIo {
   static final TermIo instance = TermIo._();
 
   /// Clears drag/any-motion modes left by an interrupted older session, then
-  /// enables click reporting (`?1000`) and SGR coordinates (`?1006`). Passive
-  /// pointer motion is intentionally not tracked, so moving the mouse cannot
-  /// churn dashboard redraws.
+  /// enables click reporting (`?1000`) and SGR coordinates (`?1006`). Motion
+  /// is asked for separately, by the screens that react to it.
   static const String enableMouseSequence =
       '\x1B[?1003l\x1B[?1002l\x1B[?1000h\x1B[?1006h';
+
+  /// Adds motion reports while a button is held (`?1002`), for a screen that
+  /// follows drags. Motion without a button stays silent.
+  static const String enableDragSequence = '\x1B[?1002h';
+
+  /// Reports every motion (`?1003`), for a screen that highlights what the
+  /// pointer is over. Includes drags.
+  static const String enableHoverSequence = '\x1B[?1003h';
+
+  /// Pasted text arrives marked as such (`?2004`) instead of as typed keys.
+  static const String enablePasteSequence = '\x1B[?2004h';
+  static const String disablePasteSequence = '\x1B[?2004l';
 
   /// Tears the modes back down in reverse of [enableMouseSequence].
   static const String disableMouseSequence =
@@ -111,10 +122,40 @@ class TermIo {
     if (_viaWindows) {
       return WindowsConsole.instance.readByte(_idleTick);
     }
-    return stdin.readByteSync();
+    final Stopwatch read = Stopwatch()..start();
+    final int byte = stdin.readByteSync();
+    if (byte >= 0 ||
+        read.elapsedMilliseconds >= _instantRead.inMilliseconds ||
+        IOOverrides.current != null) {
+      _instantReads = 0;
+      return byte;
+    }
+    if (++_instantReads < _hungUpReads) return byte;
+    _instantReads = 0;
+    throw const TermInputUnavailable();
   }
 
-  void enableMouse() {
+  /// A hung-up terminal reads empty at once instead of after [_idleTick].
+  /// A blocking loop has to end there, or the SIGHUP handler never runs.
+  static const Duration _instantRead = Duration(milliseconds: 50);
+  static const int _hungUpReads = 20;
+  int _instantReads = 0;
+
+  bool _pasteEnabled = false;
+
+  void enablePaste() {
+    if (!hasTerminal) return;
+    _pasteEnabled = true;
+    stdout.write(enablePasteSequence);
+  }
+
+  void disablePaste() {
+    if (!_pasteEnabled) return;
+    _pasteEnabled = false;
+    if (stdout.hasTerminal) stdout.write(disablePasteSequence);
+  }
+
+  void enableMouse({bool drag = false, bool hover = false}) {
     if (!hasTerminal) {
       return;
     }
@@ -123,8 +164,13 @@ class TermIo {
     // attach/detach, subprocess cleanup) can reset tracking modes behind
     // our back, and the sequence is idempotent.
     _mouseEnabled = true;
-    WindowsConsole.instance.mouseReporting = true;
+    WindowsConsole.instance
+      ..mouseReporting = true
+      ..mouseDrag = drag || hover
+      ..mouseHover = hover;
     stdout.write(enableMouseSequence);
+    if (drag) stdout.write(enableDragSequence);
+    if (hover) stdout.write(enableHoverSequence);
   }
 
   void disableMouse() {
@@ -149,6 +195,9 @@ class TermIo {
       _console.showCursor();
     }
   }
+
+  /// Whether an event is already waiting for the next read.
+  bool get hasInput => _queue.isNotEmpty;
 
   /// Blocking read of the next input event. Requires raw mode.
   TermEvent readEvent() {
@@ -219,13 +268,17 @@ class TermIo {
   ///
   /// Requires raw mode, and [stopInputPump] before raw mode is left: a
   /// helper still reading in cooked mode would swallow the next prompt's
-  /// line. Returns false where reads stay synchronous (the Windows console,
-  /// whose reader state lives in this isolate, or no terminal at all).
+  /// line. Returns false where reads stay synchronous: the Windows console,
+  /// whose reader state lives in this isolate, a stdin replaced by
+  /// [IOOverrides], which another isolate cannot see, or no terminal at all.
   Future<bool> startInputPump() async {
     if (_pump != null) {
       return true;
     }
-    if (!hasTerminal || !_rawMode || _viaWindows) {
+    if (!hasTerminal ||
+        !_rawMode ||
+        _viaWindows ||
+        IOOverrides.current != null) {
       return false;
     }
     final _InputPump pump = _InputPump();
@@ -433,6 +486,7 @@ class TermIo {
     }
     _signalSubs.clear();
     disableMouse();
+    disablePaste();
     if (altScreenActive) {
       // Leave the alternate screen before anything else so the restored
       // primary screen keeps the scrollback the dashboard never touched.
@@ -556,8 +610,8 @@ Future<void> _pumpStdin(SendPort out) async {
     // Each pass yields so a stop request is seen within one read. A read
     // that came back empty at once (a hung-up terminal) must not spin.
     await Future<void>.delayed(
-      byte < 0 && read.elapsedMilliseconds < 50
-          ? const Duration(milliseconds: 50)
+      byte < 0 && read.elapsedMilliseconds < TermIo._instantRead.inMilliseconds
+          ? TermIo._instantRead
           : Duration.zero,
     );
   }

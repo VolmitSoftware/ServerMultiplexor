@@ -86,6 +86,12 @@ class ProjectBuildLimits {
   final int cacheGiB;
   String get jobsLabel => jobs == 1 ? '1 job' : '$jobs jobs';
   String get workersLabel => workers == 1 ? '1 worker' : '$workers workers';
+  String get summary => <String>[
+    if (mode == ProjectMode.quiet) 'Quiet',
+    if (mode == ProjectMode.hold) 'On hold',
+    if (auto) 'Automatic',
+    if (hasCeilings) '$jobsLabel / $memoryMiB MiB / $workersLabel',
+  ].join(' · ');
 
   /// Host capacity is a runtime observation and must never become policy.
   Map<String, Object?> toSettings() => <String, Object?>{

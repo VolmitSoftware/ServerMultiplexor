@@ -1,4 +1,5 @@
 import 'ansi.dart';
+import 'button.dart';
 import 'theme.dart';
 
 /// Visual emphasis for a panel's border, mapped to a theme border tone.
@@ -188,6 +189,58 @@ String _buildBottomBorder({
   return _forceWidth(buffer.toString(), width);
 }
 
+/// A rendered card and where its buttons landed on its last row.
+class CardRender {
+  const CardRender({required this.rows, required this.spans});
+
+  final List<String> rows;
+  final List<ButtonSpan> spans;
+}
+
+/// [renderPanel] with [buttons] set into the bottom border as chips.
+CardRender renderCard({
+  required String title,
+  required List<String> content,
+  required List<ButtonSpec> buttons,
+  required int width,
+  required MonitorTheme theme,
+  String? badge,
+  String? styledBadge,
+  String? primaryId,
+  String? hoveredId,
+  String? pressedId,
+  PanelEmphasis emphasis = PanelEmphasis.active,
+}) {
+  final List<String> rows = renderPanel(
+    title: title,
+    badge: badge,
+    styledBadge: styledBadge,
+    content: content,
+    width: width,
+    theme: theme,
+    emphasis: emphasis,
+  );
+  final ButtonRowRender chips = layoutChips(
+    buttons: buttons,
+    width: width - 6,
+    theme: theme,
+    hoveredId: hoveredId,
+    pressedId: pressedId,
+    primaryId: primaryId,
+  );
+  if (chips.row.isEmpty) {
+    return CardRender(rows: rows, spans: const <ButtonSpan>[]);
+  }
+  final MonitorGlyphs glyphs = theme.glyphs;
+  final String tone = _borderTone(theme, emphasis);
+  final int fill = width - 5 - Ansi.visibleLength(chips.row);
+  rows.last =
+      theme.paint('${glyphs.frameBl}${glyphs.frameH} ', tone) +
+      chips.row +
+      theme.paint(' ${glyphs.frameH * fill}${glyphs.frameBr}', tone);
+  return CardRender(rows: rows, spans: shiftSpans(chips.spans, 3));
+}
+
 /// Flat section with two-column gutters. Keeps the same row and column
 /// offsets as a panel so pointer targets work in monochrome terminals too.
 List<String> renderSection({
@@ -214,7 +267,7 @@ List<String> renderSection({
     );
   }
   final inner = width - 4;
-  final background = shaded ? theme.panel : theme.canvas;
+  final background = shaded ? theme.listRow : theme.canvas;
   final tone = switch (emphasis) {
     PanelEmphasis.normal => theme.textStrong,
     PanelEmphasis.active => theme.accent,

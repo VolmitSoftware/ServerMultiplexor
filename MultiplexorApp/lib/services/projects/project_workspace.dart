@@ -68,20 +68,23 @@ class ProjectWorkspace {
   }
 
   /// Gives the synced source at [relativePath] a Git directory at [head] that
-  /// shares the source's objects. Returns a note when Git is unavailable.
+  /// shares the source's objects. [tags] is the source's
+  /// [projectTagFingerprint]. Returns a note when Git is unavailable.
   Future<String?> attachGit(
     String source,
     String relativePath,
-    String head,
-  ) async {
+    String head, {
+    String? tags,
+  }) async {
     String directory = p.join(tree, relativePath);
     String git = p.join(directory, '.git');
+    if (await _gitCurrent(directory, head, tags)) return null;
     String failure = '';
     for (int attempt = 0; attempt < 2; attempt++) {
       try {
         if (FileSystemEntity.typeSync(git, followLinks: false) ==
             FileSystemEntityType.notFound) {
-          await _clone(source, git);
+          await _clone(source, git, relativePath);
         }
         await _git(<String>[
           'fetch',
@@ -102,8 +105,32 @@ class ProjectWorkspace {
     return 'Git history is unavailable in the build workspace: $failure';
   }
 
-  Future<void> _clone(String source, String git) async {
-    String staging = p.join(root.path, 'git-clone');
+  Future<bool> _gitCurrent(String directory, String head, String? tags) async {
+    // Without an index every file would look deleted to the build.
+    if (!File(p.join(directory, '.git', 'index')).existsSync()) return false;
+    ProjectToolResult? refs = await runProjectTool(
+      'git',
+      <String>['show-ref', '--head'],
+      workingDirectory: directory,
+      environment: projectGitEnvironment(),
+      timeout: const Duration(seconds: 30),
+    );
+    if (refs == null || refs.exitCode != 0) return false;
+    List<String> lines = refs.output.trim().split('\n');
+    String tagged = lines
+        .where((String line) => line.contains(' refs/tags/'))
+        .map((String line) => '$line\n')
+        .join();
+    return lines.contains('$head HEAD') &&
+        (tagged.isEmpty ? null : projectDigest(tagged)) == tags;
+  }
+
+  Future<void> _clone(String source, String git, String relativePath) async {
+    // Sources are cloned at the same time, so each needs its own staging.
+    String staging = p.join(
+      root.path,
+      'git-clone-${projectDigest(relativePath).substring(0, 16)}',
+    );
     await deletePath(staging);
     try {
       await _git(<String>[

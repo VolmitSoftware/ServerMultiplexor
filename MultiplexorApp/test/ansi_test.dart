@@ -210,6 +210,24 @@ void main() {
     });
   });
 
+  group('Ansi.skipVisible', () {
+    test('drops columns and keeps the style they were painted in', () {
+      const String text = '\x1B[31mab\x1B[0m\x1B[32mcdef\x1B[0mg';
+      final String rest = Ansi.skipVisible(text, 3);
+      expect(Ansi.strip(rest), 'defg');
+      expect(rest, startsWith('\x1B[32md'));
+      expect(rest, isNot(contains('\x1B[31m')));
+    });
+
+    test('blanks the uncovered half of a wide character', () {
+      expect(Ansi.skipVisible('\u4E2Dab', 1), ' ab');
+    });
+
+    test('is empty past the end', () {
+      expect(Ansi.strip(Ansi.skipVisible('abc', 5)), isEmpty);
+    });
+  });
+
   group('Ansi.ellipsize', () {
     test('leaves text that fits alone', () {
       expect(Ansi.ellipsize('short', 10, '…'), 'short');

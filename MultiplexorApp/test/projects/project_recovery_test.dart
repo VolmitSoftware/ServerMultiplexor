@@ -57,8 +57,6 @@ wait
                 'id': 'plugin',
                 'tasks': <String>['hold'],
                 'java': 25,
-                'memoryMiB': 512,
-                'workers': 1,
                 'artifacts': <Object?>[],
               },
             ],
@@ -89,11 +87,8 @@ wait
         worker = await Process.start(
           Platform.resolvedExecutable,
           <String>[
-            p.absolute('bin/main.dart'),
-            '--root',
+            p.absolute('test', 'support', 'project_worker_main.dart'),
             service.store.workspace,
-            'projects',
-            'worker',
             'recovery',
           ],
           environment: <String, String>{...Platform.environment}
@@ -225,7 +220,7 @@ wait
       }
     },
     skip: Platform.isWindows,
-    timeout: const Timeout(Duration(seconds: 90)),
+    timeout: const Timeout(Duration(minutes: 5)),
   );
 
   test('recovery fails deliveries a dead worker left running', () async {
@@ -291,7 +286,7 @@ Future<void> _waitFor(
   bool Function() ready, {
   required String Function() reason,
 }) async {
-  DateTime deadline = DateTime.now().add(const Duration(seconds: 40));
+  DateTime deadline = DateTime.now().add(const Duration(minutes: 3));
   while (!ready()) {
     if (DateTime.now().isAfter(deadline)) {
       fail(reason());

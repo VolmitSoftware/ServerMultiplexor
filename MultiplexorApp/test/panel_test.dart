@@ -1,4 +1,5 @@
 import 'package:multiplexor/utils/terminal/ansi.dart';
+import 'package:multiplexor/utils/terminal/button.dart';
 import 'package:multiplexor/utils/terminal/panel.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:test/test.dart';
@@ -410,6 +411,50 @@ void main() {
         styledByPanel.first,
         contains('${color.bold}${color.textStrong}HOSTS'),
       );
+    });
+  });
+
+  group('renderPanel with buttons', () {
+    const List<ButtonSpec> buttons = <ButtonSpec>[
+      ButtonSpec(id: 'yes', label: 'Select', shortcut: 'Enter'),
+      ButtonSpec(id: 'no', label: 'Back', shortcut: 'Esc'),
+    ];
+
+    test('sets the chips into the bottom border', () {
+      final CardRender card = renderCard(
+        title: 'Port',
+        content: const <String>['25565'],
+        buttons: buttons,
+        width: 40,
+        theme: MonitorTheme.plain(),
+      );
+      final String bottom = card.rows.last;
+      expect(bottom, startsWith('└─ [Enter Select] [Esc Back] ─'));
+      expect(Ansi.visibleLength(bottom), 40);
+      for (final ButtonSpan span in card.spans) {
+        expect(
+          bottom.substring(span.colStart, span.colEnd),
+          contains(span.id == 'yes' ? 'Select' : 'Back'),
+        );
+      }
+    });
+
+    test('keeps every row at the card width when it is narrow', () {
+      for (int width = 0; width < 30; width++) {
+        final CardRender card = renderCard(
+          title: 'Port',
+          content: const <String>['25565'],
+          buttons: buttons,
+          width: width,
+          theme: MonitorTheme.plain(),
+        );
+        for (final String row in card.rows) {
+          expect(Ansi.visibleLength(row), width, reason: '$width');
+        }
+        for (final ButtonSpan span in card.spans) {
+          expect(span.colEnd, lessThan(width));
+        }
+      }
     });
   });
 

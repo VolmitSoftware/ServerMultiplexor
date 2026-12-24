@@ -76,6 +76,7 @@ class ProjectDashboardNode {
       'running',
       'delivering',
       'preparing',
+      'paused',
       'queued',
       'blocked',
       'cancelled',

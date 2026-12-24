@@ -99,6 +99,88 @@ void main() {
   };
   DateTime now = DateTime.utc(2026, 1, 3, 0, 0, 40);
 
+  test('a group lights up under the pointer like a target', () {
+    final MonitorTheme theme = MonitorTheme.detect(
+      env: <String, String>{'COLORTERM': 'truecolor', 'LANG': 'en_US.UTF-8'},
+      isTty: true,
+    );
+    final List<ProjectDashboardNode> nodes = projectDashboardTree(
+      projectDashboardRows(catalog, null),
+      <String>{},
+    );
+    final String group = nodes.first.key;
+    bool lit(String? hovered) =>
+        renderProjectDashboard(
+          columns: 140,
+          lines: 30,
+          nodes: nodes,
+          checked: <String>{},
+          limits: ProjectBuildLimits.defaults(),
+          selected: 1,
+          run: null,
+          logs: const <String>[],
+          notice: '',
+          stale: false,
+          theme: theme,
+          now: DateTime.utc(2026),
+          hovered: hovered,
+        ).lines.any(
+          (String line) => RegExp(
+            '${RegExp.escape(theme.textStrong)}[^\x1B]*Iris',
+          ).hasMatch(line),
+        );
+    expect(lit(null), isFalse);
+    expect(lit(projectRowHover(group)), isTrue);
+  });
+
+  test('cancelled targets do not count as failed', () {
+    String render(Map<String, String> states) {
+      final Map<String, Object?> run = <String, Object?>{
+        'id': 'run-now',
+        'status': 'cancelled',
+        'jobs': <Object?>[
+          for (final MapEntry<String, String> state in states.entries)
+            _job(state.key, state.value),
+        ],
+      };
+      return renderProjectDashboard(
+        columns: 140,
+        lines: 30,
+        nodes: projectDashboardTree(
+          projectDashboardRows(catalog, run),
+          <String>{},
+        ),
+        checked: <String>{},
+        limits: ProjectBuildLimits.defaults(),
+        selected: 0,
+        run: run,
+        logs: const <String>[],
+        notice: '',
+        stale: false,
+        theme: MonitorTheme.plainAscii(),
+        now: DateTime.utc(2026),
+      ).lines.join('\n');
+    }
+
+    final String stopped = render(<String, String>{
+      'bukkit': 'succeeded',
+      'fabric': 'cancelled',
+      'forge': 'cancelled',
+    });
+    expect(stopped, contains('2 cancelled'));
+    expect(stopped, isNot(contains('failed')));
+    expect(stopped, contains('Rebuild cancelled'));
+
+    final String both = render(<String, String>{
+      'bukkit': 'failed',
+      'fabric': 'blocked',
+      'forge': 'cancelled',
+    });
+    expect(both, contains('2 failed'));
+    expect(both, contains('1 cancelled'));
+    expect(both, contains('Rebuild failed'));
+  });
+
   test('a queued target reads queued, not its older result', () {
     Map<String, ProjectDashboardRow> rows = <String, ProjectDashboardRow>{
       for (ProjectDashboardRow row in projectDashboardRows(
@@ -273,12 +355,16 @@ void main() {
           theme: theme,
           now: now,
         );
+        // The three header rows come first.
+        final List<String> below = <String>[
+          for (final String line in frame.lines.skip(3)) line.trim(),
+        ];
         expect(
-          frame.lines[1],
+          below[0],
           startsWith('RUNNING  1/3: 1 running, 1 queued, 1 reused / Iris'),
         );
         expect(
-          frame.lines[2],
+          below[1],
           allOf(
             contains(' 1/3 '),
             contains('queued: iris:fabric'),
@@ -286,7 +372,7 @@ void main() {
           ),
         );
         expect(
-          frame.lines[3],
+          below[2],
           allOf(
             startsWith('running'),
             contains('Iris api'),
@@ -294,7 +380,7 @@ void main() {
             endsWith('40s'),
           ),
         );
-        expect(frame.lines[4], startsWith('p Limits: 1 job '));
+        expect(below[3], startsWith('[p Limits]  1 job '));
         // The tree starts below the activity lines, and clicks follow it.
         int row = frame.targetRows.keys.single;
         expect(frame.lines[row], contains('Iris (4)'));
@@ -324,11 +410,11 @@ void main() {
       theme: MonitorTheme.plainAscii(),
       now: now,
     );
-    expect(frame.lines[2], startsWith('p Limits'));
+    expect(frame.lines[2], startsWith('  [p Limits]'));
     expect(frame.targetRows, isNotEmpty);
   });
 
-  test('scheduler snapshot shows live workers and admission reasons', () {
+  test('scheduler snapshot shows cores in use and what waits', () {
     for (final size in [(100, 16), (48, 8)]) {
       final frame = renderProjectDashboard(
         columns: size.$1,
@@ -345,19 +431,22 @@ void main() {
         now: now,
         allocation: {
           'running': 5,
-          'workersUsed': 15,
-          'workers': 16,
+          'coresUsed': 15,
+          'cores': 17,
           'ready': 3,
-          'waiting': {'memory pressure': 3},
+          'paused': <Object?>[],
+          'waiting': {'waiting for cores': 3},
         },
       );
       final text = frame.lines.join(' ').replaceAll(RegExp(r' +'), ' ');
-      expect(text, contains('5 targets running · 15/16 workers · 3 ready'));
-      expect(text, contains('3 memory pressure'));
+      expect(
+        text,
+        contains('5 targets open · 15 of 17 cores · 3 waiting for cores'),
+      );
     }
   });
 
-  test('a pending throttle leaves the running allocation visible', () {
+  test('paused builds and their reason are visible', () {
     final frame = renderProjectDashboard(
       columns: 120,
       lines: 24,
@@ -372,41 +461,48 @@ void main() {
       theme: MonitorTheme.plain(),
       now: now,
       allocation: {
-        'running': 1,
-        'workersUsed': 2,
-        'workers': 2,
-        'ready': 3,
-        'nextWorkers': 1,
-        'taskSlots': 1,
-        'reason': 'quiet',
-        'waitingTasks': [':test'],
+        'running': 3,
+        'coresUsed': 16,
+        'cores': 5,
+        'ready': 0,
+        'reason': 'machine busy',
+        'paused': <Object?>['a/one', 'a/two'],
+        'waiting': <String, Object?>{},
       },
     );
     final text = frame.lines.join(' ');
-    expect(text, contains('quiet · Waiting :test · next 1 · 1 task slot'));
-    expect(text, contains('2/2 workers'));
+    expect(
+      text,
+      contains('machine busy · 3 targets open · 2 paused · 16 cores'),
+    );
   });
 
-  test('the reuse switch is always on screen', () {
-    String limits(bool reuse) => renderProjectDashboard(
-      columns: 100,
-      lines: 24,
-      nodes: <ProjectDashboardNode>[],
-      checked: <String>{},
-      limits: ProjectBuildLimits(jobs: 1, memoryMiB: 2048, workers: 2),
-      selected: 0,
-      run: null,
-      reuse: reuse,
-      logs: <String>[],
-      notice: '',
-      stale: false,
-      theme: MonitorTheme.plainAscii(),
-      now: now,
-    ).lines.join('\n');
-    expect(limits(false), contains('u Reuse: off'));
-    expect(
-      limits(true),
-      contains('u Reuse: ON, unchanged targets skip Gradle'),
-    );
+  test('the build switches are always on screen', () {
+    String limits(bool reuse, {bool skipTests = false, int columns = 100}) =>
+        renderProjectDashboard(
+          columns: columns,
+          lines: 24,
+          nodes: <ProjectDashboardNode>[],
+          checked: <String>{},
+          limits: ProjectBuildLimits(jobs: 1, memoryMiB: 2048, workers: 2),
+          selected: 0,
+          run: null,
+          reuse: reuse,
+          skipTests: skipTests,
+          logs: <String>[],
+          notice: '',
+          stale: false,
+          theme: MonitorTheme.plainAscii(),
+          now: now,
+        ).lines.join('\n');
+    expect(limits(false), contains('u o Reuse'));
+    expect(limits(true), contains('u * Reuse'));
+    expect(limits(true), contains('T * Tests'));
+    expect(limits(true, skipTests: true), contains('T o Tests'));
+    final String narrow = limits(true, skipTests: true, columns: 50);
+    expect(narrow, contains('[* Reuse] [o Tests]'));
+    for (final String row in narrow.split('\n')) {
+      expect(row.length, lessThanOrEqualTo(50));
+    }
   });
 }

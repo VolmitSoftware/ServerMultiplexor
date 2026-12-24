@@ -1,64 +1,5 @@
 part of 'menu.dart';
 
-/// First screen row a frame of [frameHeight] rows may start on so that the
-/// whole frame stays on screen. Repaints address rows absolutely, so a frame
-/// that hangs off the bottom would otherwise scroll the terminal and move
-/// itself out from under the next repaint.
-///
-/// A frame taller than the screen cannot fit at all; it is pinned to the top
-/// and its tail is cut off rather than corrupting the rows above it.
-int clampFrameTop({
-  required int desiredTop,
-  required int frameHeight,
-  required int terminalLines,
-}) {
-  final int lastPossible = terminalLines - frameHeight + 1;
-  final int top = desiredTop > lastPossible ? lastPossible : desiredTop;
-  return top < 1 ? 1 : top;
-}
-
-/// First row to erase above a frame about to be redrawn at [top], so stale
-/// copies of the frame's head do not pile up.
-///
-/// While nothing else writes to the terminal ([displaced] false) there is
-/// nothing above the frame to clean. Foreign output either pushes the frame
-/// down — the rows it vacated, `[previousTop, top)`, are stale — or, when the
-/// cursor is already on the last screen row, scrolls the terminal, which slides
-/// a partial copy of the frame above [top]. That copy can be up to
-/// [frameHeight] rows tall, and the rows it scrolled over are gone regardless.
-int staleBandTop({
-  required int top,
-  required int? previousTop,
-  required int frameHeight,
-  required bool displaced,
-  required bool cursorAtBottom,
-}) {
-  if (displaced && cursorAtBottom) {
-    final int band = top - frameHeight;
-    return band < 1 ? 1 : band;
-  }
-  final int previous = previousTop ?? top;
-  return previous < top ? previous : top;
-}
-
-/// Last row to erase below a frame about to be redrawn at [top]: when foreign
-/// output moved the frame up, its previous copy left a tail below the new
-/// position. Returns a row before `top + frameHeight` when there is nothing to
-/// erase.
-int staleBandBottom({
-  required int top,
-  required int? previousTop,
-  required int frameHeight,
-  required int terminalLines,
-  required bool displaced,
-}) {
-  if (!displaced || previousTop == null || previousTop <= top) {
-    return top + frameHeight - 1;
-  }
-  final int tail = previousTop + frameHeight - 1;
-  return tail > terminalLines ? terminalLines : tail;
-}
-
 /// The run of entries a menu frame shows: entries `[start, end)`, below a
 /// "more above" row and above a "more below" row when those are set.
 class MenuWindow {
@@ -77,7 +18,7 @@ class MenuWindow {
   final bool moreAbove;
   final bool moreBelow;
 
-  /// Frame rows the window takes between the top border and the footer.
+  /// Frame rows the window takes at one row an entry.
   int get rows => end - start + (moreAbove ? 1 : 0) + (moreBelow ? 1 : 0);
 }
 
@@ -153,75 +94,36 @@ int menuItemHeight(int entries, int selectable, int slots) {
   return 1 + ((slots - entries - 2) ~/ selectable).clamp(0, 2);
 }
 
-/// Index of the entry drawn on screen row [row], or null when that row is not
-/// an entry row: the frame's first row is its top border, the "more" markers
-/// of [window] are not entries, and its last rows are the footer and the
-/// bottom border.
-///
-/// [frameTop] is the screen row the top border occupies, as the last draw
-/// measured it.
-int? menuEntryAtRow({
-  required int row,
-  required int frameTop,
-  required MenuWindow window,
-  int itemHeight = 1,
-  List<MenuEntry<Object?>>? entries,
-}) {
-  final int slot = row - frameTop - 1 - (window.moreAbove ? 1 : 0);
-  if (slot < 0) return null;
-  if (itemHeight > 1 && entries != null) {
-    int bottom = 0;
-    for (int i = window.start; i < window.end; i++) {
-      bottom += entries[i].isSeparator ? 1 : itemHeight;
-      if (slot < bottom) return i;
-    }
-    return null;
-  }
-  final int index = window.start + slot;
-  if (index >= window.end) {
-    return null;
-  }
-  return index;
+/// The parts of a menu that answer to the pointer.
+enum MenuPart { entry, tab, filter, chip }
+
+/// One of them: [index] counts the menu's entries, tabs or chips.
+typedef MenuTarget = ({MenuPart part, int index});
+
+/// A drawn menu: its card and what each part of it does.
+class MenuFrame {
+  const MenuFrame({
+    required this.rows,
+    required this.areas,
+    required this.window,
+  });
+
+  final List<String> rows;
+  final List<PromptArea<MenuTarget>> areas;
+
+  /// The run of [MenuList.listed] on screen.
+  final MenuWindow window;
 }
 
-/// The screen rows a frame of [frameHeight] rows drawn at [top] occupies, both
-/// inclusive: the band that has to be erased to take the frame off the screen.
-///
-/// The cursor parks on [top] — the row the top border occupied — so whatever
-/// the caller prints next lands in the menu's place.
-({int top, int bottom}) menuClearBand({
-  required int top,
-  required int frameHeight,
-}) => (top: top, bottom: top + frameHeight - 1);
+/// Columns a card row spends on its borders and their padding.
+const int _cardChrome = 4;
 
-/// The cursor moves that erase a frame of [frameHeight] rows when the terminal
-/// does not report a cursor position, starting from where a draw parks the
-/// cursor: column 1 of the frame's last row.
-///
-/// [up] reaches the frame's first row, [erase] rows are then erased downward
-/// (each erase advances a row), and [back] returns to the first row.
-({int up, int erase, int back}) menuClearMoves({required int frameHeight}) =>
-    (up: frameHeight - 1, erase: frameHeight, back: frameHeight);
+/// Columns the bottom border spends around its chips, and the top border
+/// around its title.
+const int _borderChrome = 6;
 
-/// Columns a framed row spends on its borders and their padding: `│ ` and
-/// ` │`.
-const int _menuChromeWidth = 4;
-
-/// Columns a border spends around its inlay: `┌─ `, a trailing space, and the
-/// closing corner.
-const int _menuInlayChromeWidth = 5;
-
-/// Columns a rule spends around an inlaid heading: `── ` and the space before
-/// the tail.
-const int _menuRuleChromeWidth = 4;
-
-/// Shortest tail an inlaid run keeps after it, so a title or heading never
-/// runs into the corner it is inlaid before.
-const int _menuInlayTailWidth = 2;
-
-/// Shortest border that still has room for a readable inlaid run. Below this
-/// the border is drawn solid instead.
-const int _menuMinInlayWidth = 8;
+/// Narrowest a menu gets when the terminal has the room.
+const int _menuMinInner = 46;
 
 /// Whether [theme] forbids escape bytes entirely (`NO_COLOR`, a dumb terminal,
 /// captured output). Caller-supplied colors — an entry's [MenuEntry.labelColor]
@@ -229,116 +131,14 @@ const int _menuMinInlayWidth = 8;
 /// than emitted unbalanced, so the frame is byte-for-byte plain text.
 bool _isColorless(MonitorTheme theme) => theme.depth == ColorDepth.none;
 
-/// Forces [text] to exactly [width] visible columns, clipping or padding as
-/// needed, so every emitted row lines up under the borders.
-String _menuForceWidth(String text, int width) {
-  final int safe = width < 0 ? 0 : width;
-  return Ansi.padVisible(Ansi.clipVisible(text, safe), safe);
-}
-
-/// A border row of [width] columns with [inlay] set into it after the corner:
-/// `┌─ INLAY ────┐`. Falls back to a solid rule when the border is too narrow
-/// to read an inlay in, and clips an inlay that would not fit.
-String _menuBorder({
-  required String left,
-  required String right,
-  required String inlay,
-  required int width,
-  required MonitorTheme theme,
-}) {
-  final MonitorGlyphs glyphs = theme.glyphs;
-  if (theme.panel.isNotEmpty && width >= _menuMinInlayWidth) {
-    final title = left == glyphs.frameTl;
-    final label = Ansi.ellipsize(inlay, width - 4, glyphs.ellipsis);
-    final rule = title
-        ? theme.paint(
-            glyphs.frameH * (width - 4 - Ansi.visibleLength(label)),
-            theme.divider,
-          )
-        : '';
-    return theme.surface(
-      _menuForceWidth('  $label  $rule', width),
-      theme.canvas,
-    );
-  }
-  final String tone = theme.frame;
-  if (width < _menuMinInlayWidth || Ansi.visibleLength(inlay) == 0) {
-    final String solid = '$left${glyphs.frameH * (width - 2)}$right';
-    return _menuForceWidth(theme.paint(solid, tone), width);
-  }
-  final String clipped = Ansi.clipVisible(
-    inlay,
-    width - _menuInlayChromeWidth - _menuInlayTailWidth,
-  );
-  final int fill = width - _menuInlayChromeWidth - Ansi.visibleLength(clipped);
-  final StringBuffer buffer = StringBuffer()
-    ..write(theme.paint('$left${glyphs.frameH} ', tone))
-    ..write(clipped)
-    ..write(
-      theme.paint(' ${glyphs.frameH * (fill < 0 ? 0 : fill)}$right', tone),
-    );
-  return _menuForceWidth(buffer.toString(), width);
-}
-
-/// Wraps [content] in the frame's vertical rules, padded to [width] columns.
-///
-/// A selected row is painted as a bar spanning everything between the rules:
-/// the background is re-asserted after every reset the content carries, or the
-/// bar would break up wherever a badge or detail ends its own styling.
-String _menuFramedRow(
-  String content, {
-  required bool isSelected,
-  required int width,
-  required MonitorTheme theme,
-}) {
-  final int inner = width - _menuChromeWidth < 0 ? 0 : width - _menuChromeWidth;
-  final String body = Ansi.padVisible(Ansi.clipVisible(content, inner), inner);
-  if (theme.panel.isNotEmpty) {
-    return theme.surface(
-      _menuForceWidth('  $body  ', width),
-      isSelected ? theme.selectionBar : theme.panel,
-    );
-  }
-  final String rule = theme.paint(theme.glyphs.frameV, theme.frame);
-  final String bar = isSelected ? theme.selectionBar : '';
-  if (bar.isEmpty) {
-    return _menuForceWidth('$rule $body $rule', width);
-  }
-  final String painted = body.replaceAll(Ansi.reset, '${Ansi.reset}$bar');
-  return _menuForceWidth('$rule$bar $painted ${Ansi.reset}$rule', width);
-}
-
-/// A separator drawn as a rule across the frame's [inner] columns, with
-/// [heading] — already uppercased, so it is sized as it is drawn — inlaid:
-/// `── SECTION ──────`.
-String _menuSeparatorRow(
-  String heading, {
-  required int inner,
-  required MonitorTheme theme,
-}) {
-  final String dash = theme.glyphs.frameH;
-  if (heading.isEmpty || inner < _menuMinInlayWidth) {
-    return theme.paint(dash * inner, theme.frame);
-  }
-  final String text = Ansi.clipVisible(
-    heading,
-    inner - _menuRuleChromeWidth - _menuInlayTailWidth,
-  );
-  final int fill = inner - _menuRuleChromeWidth - Ansi.visibleLength(text);
-  return theme.paint('$dash$dash ', theme.divider) +
-      theme.paint(text, '${theme.bold}${theme.accent}') +
-      theme.paint(' ${dash * (fill < 0 ? 0 : fill)}', theme.divider);
-}
-
-/// An inlaid run styled for [theme]: the tone where the theme has color, and
-/// stripped of any escapes the caller brought where it has none — the same
-/// rule the frame's rows follow.
-String _menuInlay(String text, String tone, MonitorTheme theme) =>
-    _isColorless(theme) ? Ansi.strip(text) : theme.paint(text, tone);
+/// Forces [text] to exactly [width] visible columns, so a background reaches
+/// both edges.
+String _fit(String text, int width, MonitorTheme theme) =>
+    Ansi.padVisible(Ansi.ellipsize(text, width, theme.glyphs.ellipsis), width);
 
 /// Styles a caller-provided run — a menu footer or an entry detail — that may
 /// already carry its own escapes: pre-styled text is passed through, plain text
-/// gets the faint tone, and a colorless theme gets neither.
+/// gets the muted tone, and a colorless theme gets neither.
 String _menuCallerText(String text, MonitorTheme theme) {
   if (_isColorless(theme)) {
     return Ansi.strip(text);
@@ -365,266 +165,369 @@ String renderPromptResult({
     '${theme.paint('·', theme.faint)} '
     '${theme.paint(value, valueTone ?? theme.ok)}';
 
-/// The terminal rows of one menu frame, in draw order: the top border with
-/// [title] inlaid, [itemHeight] rows per option in [window] and
-/// its "more" markers, the footer row when [footer] is set, and the bottom
-/// border with [hint] inlaid. Separators always occupy one row.
+/// Draws [list] as a card of at most [columns] by [lines]: the [notes] that
+/// led to it, its tabs, the filter field, the entries, the [footer] and the
+/// chips in the bottom border.
 ///
-/// The box is sized for every entry, not only the visible ones, so it keeps
-/// its width while the window scrolls.
-///
-/// The box is sized to its widest content and never wider than one column
-/// short of [columns]. A row that reaches the last column soft-wraps into a
-/// second terminal line, which makes the frame taller than the repaint
-/// arithmetic expects and leaves stale copies of its top rows behind on every
-/// refresh.
-List<String> renderMenuRows<T>(
-  List<MenuEntry<T>> entries, {
-  required int selected,
+/// The card is sized for every entry of every tab, so it keeps its size while
+/// the menu scrolls, changes tabs or is filtered. A menu taller than [lines]
+/// shows a window around the selection, scrolled from [windowStart], with
+/// "more" markers at the cut edges. [padded] adds blank rows where the card
+/// has the room.
+MenuFrame renderMenu<T>(
+  MenuList<T> list, {
   required String title,
-  required String hint,
-  required String? footer,
+  required List<PromptKey> chips,
   required int columns,
+  required int lines,
   required MonitorTheme theme,
-  MenuWindow? window,
-  int itemHeight = 1,
-  List<String>? modalNotes,
-  int padding = 0,
+  String? footer,
+  List<String> notes = const <String>[],
+  bool padded = false,
+  int? windowStart,
+  MenuTarget? hovered,
+  MenuTarget? pressed,
 }) {
-  final MenuWindow shown = window ?? MenuWindow.all(entries.length);
-  final int maxWidth = columns > 1 ? columns - 1 : 1;
-  int labelWidth = 0;
-  int badgeWidth = 0;
-  for (final MenuEntry<T> entry in entries) {
-    if (entry.selectable) {
-      final int label = Ansi.visibleLength(entry.label);
-      if (label > labelWidth) labelWidth = label;
-    }
-    final String? badge = entry.badge;
-    if (badge != null) {
-      final int columns = Ansi.visibleLength(badge);
-      if (columns > badgeWidth) badgeWidth = columns;
-    }
-  }
-  final bool hasShortcuts = entries.any(
-    (MenuEntry<T> e) => e.selectable && e.shortcut != null,
+  final List<List<int>> pages = list.pages;
+  final int tallest = pages.fold(
+    0,
+    (int most, List<int> page) => math.max(most, page.length),
   );
+  final int fixed = 2 + notes.length + (footer == null ? 0 : 1);
+  // The tabs and the filter take a row each, with a rule or a gap under it
+  // that a short terminal gives up.
+  final int bars = (list.tabs.isEmpty ? 0 : 1) + (list.canFilter ? 1 : 0);
+  final bool airy = lines - fixed - 2 * bars >= math.min(tallest, 6);
+  final int head = fixed + (airy ? 2 * bars : bars);
+  int gaps = padded
+      ? 2 + (notes.isEmpty ? 0 : 1) + (footer == null ? 0 : 1)
+      : 0;
+  if (lines - head - gaps < tallest) gaps = 0;
+  final int slots = math.max(1, lines - head - gaps);
 
-  // Entry content is width-independent, so it is built first and its widest
-  // row sizes the box. Separators are rules across the frame, so they can only
-  // be drawn once that width is known.
-  final List<String?> contents = <String?>[
-    for (int i = 0; i < entries.length; i++)
-      entries[i].isSeparator
-          ? null
-          : _renderEntryContent<T>(
-              entries[i],
-              isSelected: i == selected,
-              labelWidth: labelWidth,
-              badgeWidth: badgeWidth,
-              hasShortcuts: hasShortcuts,
-              theme: theme,
-            ),
+  int selectableIn(List<int> page) =>
+      page.where((int index) => list.entries[index].selectable).length;
+  final int spacious = pages
+      .map(
+        (List<int> page) =>
+            menuItemHeight(page.length, selectableIn(page), slots),
+      )
+      .reduce(math.min);
+  int rowsOf(List<int> page, int height) =>
+      page.length + (height - 1) * selectableIn(page);
+  final int body = math.min(
+    slots,
+    pages.map((List<int> page) => rowsOf(page, spacious)).reduce(math.max),
+  );
+  // Matches come from every tab, so they can outgrow the tallest one.
+  final int itemHeight = rowsOf(list.listed, spacious) <= body ? spacious : 1;
+
+  final int at = list.selected == null
+      ? 0
+      : math.max(0, list.listed.indexOf(list.selected!));
+  final MenuWindow window = itemHeight > 1
+      ? MenuWindow.all(list.listed.length)
+      : menuWindow(
+          entryCount: list.listed.length,
+          slots: body,
+          selected: at,
+          previousStart: windowStart ?? at - math.max(0, body - 3) ~/ 2,
+          firstSelectable: list.choices.isEmpty
+              ? 0
+              : list.listed.indexOf(list.choices.first),
+          lastSelectable: list.choices.isEmpty
+              ? null
+              : list.listed.indexOf(list.choices.last),
+        );
+
+  final Map<int, String> labels = _entryRows(list, theme);
+  final List<ButtonSpec> buttons = promptChips(chips);
+  final List<TabSpec> tabs = <TabSpec>[
+    for (final (int index, String heading) in list.tabs.indexed)
+      TabSpec(id: '$index', label: heading),
   ];
   final String styledFooter = footer == null
       ? ''
       : _menuCallerText(footer, theme);
-  // Headings and the title are drawn uppercased, so they are measured that way
-  // too: uppercasing can change a string's length.
-  final List<String> headings = <String>[
-    for (final MenuEntry<T> entry in entries)
-      entry.isSeparator ? entry.label.toUpperCase() : '',
-  ];
-  final String upperTitle = title.toUpperCase();
-  int hidden(int from, int to) {
-    int count = 0;
-    for (int i = from; i < to; i++) {
-      if (entries[i].selectable) count++;
+  final int inner = math.max(
+    1,
+    math.min(
+      columns - _cardChrome,
+      <int>[
+        _menuMinInner,
+        Ansi.visibleLength(title) + _borderChrome - _cardChrome,
+        buttons.fold(
+              -1,
+              (int sum, ButtonSpec chip) => sum + 1 + chipWidth(chip, theme),
+            ) +
+            _borderChrome -
+            _cardChrome,
+        tabs.fold(
+          -1,
+          (int sum, TabSpec tab) => sum + 3 + Ansi.visibleLength(tab.label),
+        ),
+        Ansi.visibleLength(styledFooter),
+        ...notes.map(Ansi.visibleLength),
+        ...labels.values.map(Ansi.visibleLength),
+      ].reduce(math.max),
+    ),
+  );
+  final int width = inner + _cardChrome;
+
+  final List<String> content = <String>[];
+  final List<PromptArea<MenuTarget>> areas = <PromptArea<MenuTarget>>[];
+  void row(String text, {String background = '', MenuTarget? target}) {
+    if (target != null) {
+      areas.add((
+        target: target,
+        row: content.length + 1,
+        start: 1,
+        end: width - 1,
+      ));
     }
-    return count;
+    content.add(theme.surface(_fit(text, inner, theme), background));
   }
 
-  final String? above = shown.moreAbove
-      ? _menuMoreRow(theme.glyphs.moreAbove, hidden(0, shown.start), theme)
-      : null;
-  final String? below = shown.moreBelow
-      ? _menuMoreRow(
-          theme.glyphs.moreBelow,
-          hidden(shown.end, entries.length),
-          theme,
-        )
-      : null;
-
-  int contentWidth = 0;
-  void demand(int width) {
-    if (width > contentWidth) {
-      contentWidth = width;
-    }
+  void gap(bool wanted) {
+    if (wanted) row('');
   }
 
-  /// Width the frame needs for a run inlaid in a border rather than in a row:
-  /// the border's own chrome and tail, less the side padding a row spends.
-  int inlayDemand(String text) =>
-      Ansi.visibleLength(text) +
-      _menuInlayChromeWidth +
-      _menuInlayTailWidth -
-      _menuChromeWidth;
+  bool lit(MenuTarget target) => target == hovered || target == pressed;
+  String? hotIndex(MenuPart part, MenuTarget? target) =>
+      target?.part == part ? '${target!.index}' : null;
 
-  for (int i = 0; i < entries.length; i++) {
-    final String? content = contents[i];
-    if (content != null) {
-      demand(Ansi.visibleLength(content));
-    } else if (headings[i].isNotEmpty) {
-      demand(
-        Ansi.visibleLength(headings[i]) +
-            _menuRuleChromeWidth +
-            _menuInlayTailWidth,
+  gap(gaps > 0);
+  for (final String note in notes) {
+    row(theme.paint(note, theme.text));
+  }
+  gap(gaps > 0 && notes.isNotEmpty);
+  if (tabs.isNotEmpty) {
+    final TabBarRender bar = renderTabBar(
+      tabs: tabs,
+      activeId: list.query.isEmpty ? '${list.tab}' : '',
+      hotId: hotIndex(MenuPart.tab, hovered),
+      width: inner,
+      theme: theme,
+      tall: true,
+    );
+    for (int line = 0; line < (airy ? 2 : 1); line++) {
+      for (final ButtonSpan span in bar.spans) {
+        areas.add((
+          target: (part: MenuPart.tab, index: int.parse(span.id)),
+          row: content.length + 1,
+          start: span.colStart + 2,
+          end: span.colEnd + 2,
+        ));
+      }
+      row(
+        line == 0
+            ? bar.rows[1]
+            : bar.rows[2] +
+                  theme.paint(
+                    theme.glyphs.frameH * (inner - bar.width),
+                    theme.divider,
+                  ),
       );
     }
   }
-  if (footer != null) {
-    demand(Ansi.visibleLength(styledFooter));
-  }
-  if (above != null) demand(Ansi.visibleLength(above));
-  if (below != null) demand(Ansi.visibleLength(below));
-  demand(inlayDemand(upperTitle));
-  demand(inlayDemand(hint));
-  if (modalNotes != null) {
-    demand(46);
-    for (final note in modalNotes) {
-      demand(Ansi.visibleLength(note));
-    }
-  } else if (theme.panel.isNotEmpty) {
-    demand(68);
-  }
-
-  final int desired = contentWidth + _menuChromeWidth;
-  final int width = desired > maxWidth ? maxWidth : desired;
-  final int inner = width - _menuChromeWidth < 0 ? 0 : width - _menuChromeWidth;
-
-  if (modalNotes != null) {
-    String row(String text, [bool selected = false]) => theme.surface(
-      _menuForceWidth(text, inner),
-      selected ? theme.selectionBar : theme.panel,
+  if (list.canFilter) {
+    const MenuTarget target = (part: MenuPart.filter, index: 0);
+    row(
+      _filterRow(list, inner, theme),
+      background: lit(target) ? theme.selectionBar : theme.alternateRow,
+      target: target,
     );
-    return renderPanel(
-      title: upperTitle,
-      width: width,
-      theme: theme,
-      emphasis: PanelEmphasis.active,
-      content: [
-        for (final note in modalNotes) row(theme.paint(note, theme.text)),
-        if (padding > 0) row(''),
-        if (above != null) row(above),
-        for (int i = shown.start; i < shown.end; i++)
-          if (entries[i].isSeparator)
-            row(_menuSeparatorRow(headings[i], inner: inner, theme: theme))
-          else
-            for (int line = 0; line < itemHeight; line++)
-              row(
-                line == (itemHeight - 1) ~/ 2 ? contents[i]! : '',
-                i == selected,
-              ),
-        if (below != null) row(below),
-        if (footer != null) row(styledFooter),
-        if (padding > 0) row(''),
-        row(theme.paint(hint, theme.muted)),
-      ],
-    );
+    gap(airy);
   }
-  return <String>[
-    _menuBorder(
-      left: theme.glyphs.frameTl,
-      right: theme.glyphs.frameTr,
-      inlay: _menuInlay(upperTitle, '${theme.bold}${theme.textStrong}', theme),
-      width: width,
-      theme: theme,
-    ),
-    if (above != null)
-      _menuFramedRow(above, isSelected: false, width: width, theme: theme),
-    for (int i = shown.start; i < shown.end; i++)
-      for (
-        int line = 0;
-        line < (entries[i].isSeparator ? 1 : itemHeight);
-        line++
-      )
-        _menuFramedRow(
-          entries[i].isSeparator
-              ? _menuSeparatorRow(headings[i], inner: inner, theme: theme)
-              : line == (itemHeight - 1) ~/ 2
-              ? contents[i]!
-              : '',
-          isSelected: contents[i] != null && i == selected,
-          width: width,
-          theme: theme,
-        ),
-    if (below != null)
-      _menuFramedRow(below, isSelected: false, width: width, theme: theme),
-    if (footer != null)
-      _menuFramedRow(
-        styledFooter,
-        isSelected: false,
-        width: width,
-        theme: theme,
+  final int firstRow = content.length;
+  int hidden(Iterable<int> cut) =>
+      cut.where((int index) => list.entries[index].selectable).length;
+  if (window.moreAbove) {
+    row(
+      _menuMoreRow(
+        theme.glyphs.moreAbove,
+        hidden(list.listed.take(window.start)),
+        theme,
       ),
-    _menuBorder(
-      left: theme.glyphs.frameBl,
-      right: theme.glyphs.frameBr,
-      inlay: _menuInlay(hint, theme.muted, theme),
-      width: width,
-      theme: theme,
-    ),
-  ];
+    );
+  }
+  for (final int index in list.listed.sublist(window.start, window.end)) {
+    final MenuEntry<T> entry = list.entries[index];
+    if (entry.isSeparator) {
+      row(_headingRow(menuHeading(entry.label), inner, theme));
+      continue;
+    }
+    for (int line = 0; line < itemHeight; line++) {
+      row(
+        line == (itemHeight - 1) ~/ 2 ? labels[index]! : '',
+        background: index == list.selected ? theme.selectionBar : '',
+        target: (part: MenuPart.entry, index: index),
+      );
+    }
+  }
+  if (list.listed.isEmpty) row(theme.paint(' No matches', theme.muted));
+  if (window.moreBelow) {
+    row(
+      _menuMoreRow(
+        theme.glyphs.moreBelow,
+        hidden(list.listed.skip(window.end)),
+        theme,
+      ),
+    );
+  }
+  while (content.length < firstRow + body) {
+    row('');
+  }
+  gap(gaps > 0 && footer != null);
+  if (footer != null) row(styledFooter);
+  gap(gaps > 0);
+
+  final CardRender card = renderCard(
+    title: title,
+    content: content,
+    buttons: buttons,
+    width: width,
+    theme: theme,
+    primaryId: '0',
+    hoveredId: hotIndex(MenuPart.chip, hovered),
+    pressedId: hotIndex(MenuPart.chip, pressed),
+  );
+  for (final ButtonSpan span in card.spans) {
+    areas.add((
+      target: (part: MenuPart.chip, index: int.parse(span.id)),
+      row: card.rows.length - 1,
+      start: span.colStart,
+      end: span.colEnd,
+    ));
+  }
+  return MenuFrame(rows: card.rows, areas: areas, window: window);
+}
+
+/// A section heading over the entries it introduces, or a plain rule.
+String _headingRow(String heading, int inner, MonitorTheme theme) {
+  final String text = heading.isEmpty
+      ? ''
+      : '${Ansi.clipVisible(heading, inner - 1)} ';
+  return theme.paint(text, theme.muted) +
+      theme.paint(
+        theme.glyphs.frameH * math.max(0, inner - Ansi.visibleLength(text)),
+        theme.divider,
+      );
+}
+
+/// The filter field: what was typed and how many entries are left, or the key
+/// that opens it.
+String _filterRow(MenuList<Object?> list, int inner, MonitorTheme theme) {
+  final String key = theme.paint(' / ', '${theme.bold}${theme.accent}');
+  if (!list.filtering) return key + theme.paint('Filter', theme.muted);
+  final String count = '${list.choices.length} ';
+  final int room = math.max(1, inner - 5 - count.length);
+  final ({String text, int back}) view = promptFieldView(
+    list.queryCharacters,
+    cursor: list.queryCharacters.length,
+    width: room,
+  );
+  final String typed =
+      theme.paint(view.text, theme.textStrong) +
+      (_isColorless(theme) ? '_' : theme.paint(' ', Ansi.inverse));
+  return key +
+      Ansi.padVisible(typed, room + 2) +
+      theme.paint(count, theme.muted);
 }
 
 /// A faint marker row for entries scrolled out of view: `↓ 12 more`.
-String _menuMoreRow(String glyph, int count, MonitorTheme theme) {
-  final String text = count > 0 ? '$glyph $count more' : glyph;
-  return _isColorless(theme) ? text : theme.paint(text, theme.faint);
+String _menuMoreRow(String glyph, int count, MonitorTheme theme) =>
+    theme.paint(count > 0 ? '$glyph $count more' : glyph, theme.faint);
+
+/// Every entry's row, by its index: marker, key, checkbox, label, badge and
+/// detail in shared columns.
+Map<int, String> _entryRows(MenuList<Object?> list, MonitorTheme theme) {
+  final List<MenuEntry<Object?>> entries = <MenuEntry<Object?>>[
+    for (final MenuEntry<Object?> entry in list.entries)
+      if (entry.selectable) entry,
+  ];
+  final int labelWidth = entries.fold(
+    0,
+    (int most, MenuEntry<Object?> entry) =>
+        math.max(most, Ansi.visibleLength(entry.label)),
+  );
+  final int badgeWidth = entries.fold(
+    0,
+    (int most, MenuEntry<Object?> entry) =>
+        math.max(most, Ansi.visibleLength(entry.badge ?? '')),
+  );
+  final bool keys = entries.any(
+    (MenuEntry<Object?> entry) => entry.shortcut != null,
+  );
+  return <int, String>{
+    for (final (int index, MenuEntry<Object?> entry) in list.entries.indexed)
+      if (entry.selectable)
+        index: _entryRow(
+          entry,
+          isSelected: index == list.selected,
+          labelWidth: labelWidth,
+          badgeWidth: badgeWidth,
+          keys: keys,
+          theme: theme,
+        ),
+  };
 }
 
-/// One entry's content, without the frame around it: marker, hotkey chip,
-/// label, badge, and detail columns.
-String _renderEntryContent<T>(
-  MenuEntry<T> entry, {
+String _entryRow(
+  MenuEntry<Object?> entry, {
   required bool isSelected,
   required int labelWidth,
   required int badgeWidth,
-  required bool hasShortcuts,
+  required bool keys,
   required MonitorTheme theme,
 }) {
   final bool colorless = _isColorless(theme);
-  final String marker = isSelected
-      ? theme.paint(theme.glyphs.selector, '${theme.bold}${theme.accent}')
-      : ' ';
-  // Shortcut keys render as small [k] button chips, lit on the selected row;
-  // menus without any shortcuts drop the column entirely.
-  final String key = !hasShortcuts
-      ? ''
-      : entry.shortcut == null
-      ? '    '
-      : ' ${theme.paint('[', theme.faint)}'
-            '${theme.paint(entry.shortcut!, isSelected ? theme.accent : theme.faint)}'
-            '${theme.paint(']', theme.faint)}';
-  final String? labelColor = colorless ? null : entry.labelColor;
-  final String padded = Ansi.padVisible(entry.label, labelWidth);
-  final String label = isSelected
-      ? theme.paint(padded, '${theme.bold}${labelColor ?? theme.textStrong}')
-      : labelColor == null
-      ? theme.paint(padded, theme.text)
-      : theme.paint(padded, labelColor);
-  final StringBuffer line = StringBuffer('$marker$key  $label');
-  if (entry.badge != null) {
-    final String badge = Ansi.padVisible(entry.badge!, badgeWidth);
-    line.write('  ');
+  final String accent = '${theme.bold}${theme.accent}';
+  final StringBuffer line = StringBuffer(
+    isSelected ? theme.paint(theme.glyphs.selector, accent) : ' ',
+  );
+  final String? shortcut = entry.shortcut;
+  if (keys) {
+    final bool filled = theme.alternateRow.isNotEmpty;
     line.write(
-      colorless ? badge : theme.paint(badge, entry.badgeColor ?? theme.faint),
+      shortcut == null
+          ? '    '
+          : theme.paint(filled ? '  $shortcut ' : ' [$shortcut]', theme.accent),
     );
-  } else if (badgeWidth > 0) {
-    line.write('  ${' ' * badgeWidth}');
   }
-  if (entry.detail != null && entry.detail!.isNotEmpty) {
-    line.write('  ${_menuCallerText(entry.detail!, theme)}');
+  line.write('  ');
+  final bool? checked = entry.checked;
+  if (checked != null) {
+    line.write(
+      checked ? theme.paint('[x] ', accent) : theme.paint('[ ] ', theme.muted),
+    );
   }
+  final String detail = entry.detail ?? '';
+  final String badge = entry.badge ?? '';
+  // Only a column with another one after it is padded, so a clipped row never
+  // ends in an ellipsis over blanks.
+  String column(String text, int width, bool last) {
+    final String plain = colorless ? Ansi.strip(text) : text;
+    return last ? plain : Ansi.padVisible(plain, width);
+  }
+
+  final String label = column(
+    entry.label,
+    labelWidth,
+    badge.isEmpty && detail.isEmpty,
+  );
+  final String? labelColor = colorless ? null : entry.labelColor;
+  line.write(
+    isSelected
+        ? theme.paint(label, '${theme.bold}${labelColor ?? theme.textStrong}')
+        : theme.paint(label, labelColor ?? theme.text),
+  );
+  if (badgeWidth > 0 && (badge.isNotEmpty || detail.isNotEmpty)) {
+    final String text = column(badge, badgeWidth, detail.isEmpty);
+    line.write(
+      '  ${colorless ? text : theme.paint(text, entry.badgeColor ?? theme.muted)}',
+    );
+  }
+  if (detail.isNotEmpty) line.write('  ${_menuCallerText(detail, theme)}');
   return line.toString();
 }

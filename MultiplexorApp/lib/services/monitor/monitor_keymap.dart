@@ -5,60 +5,62 @@ library;
 
 import '../../utils/terminal/term_events.dart';
 
-/// Everything the monitor screen can be asked to do by one input event.
-///
-/// [MonitorAction.up] and [MonitorAction.down] describe intent, not a
-/// keystroke: the screen decides contextually whether a wheel event moves
-/// the selection or cycles the chart range, based on where the pointer was.
-/// [MonitorAction.refresh] has no binding — an out-of-band refresh is
-/// available to callers, but the dashboard already sweeps on its own timer.
+/// Everything one key can ask of the dashboard while the prompt has no focus.
+/// [MonitorAction.up] and [MonitorAction.down] also stand for the wheel; the
+/// screen decides from the pointer what that scrolls.
 enum MonitorAction {
   up,
   down,
+  extendUp,
+  extendDown,
+  first,
+  last,
+  pageUp,
+  pageDown,
   open,
   detail,
+  start,
   restart,
   stop,
   kill,
   delete,
-  console,
+  attach,
+  focusConsole,
   consolesGrid,
+  slash,
+  find,
+  zoom,
+  filter,
+  sort,
   newInstance,
   projects,
   attention,
-  buildMenu,
+  resumeBuilds,
+  bulkMenu,
   workspaceCard,
+  versions,
   update,
   toggleSelection,
+  checkNext,
   setPrimary,
   selectAll,
+  invertSelection,
   clearSelection,
-  switchView,
+  toggleList,
+  commands,
+  shortcuts,
+  activity,
+  menu,
+  localTab,
+  remoteTab,
+  nextTab,
+  previousTab,
   switchConsumer,
   cycleRange,
-  refresh,
   repaint,
   quit,
   back,
   none,
-}
-
-/// The layer one Escape press leaves. Modal cards are above detail screens,
-/// and detail screens are above the dashboard, so Escape always unwinds one
-/// visible layer instead of unexpectedly quitting through it.
-enum MonitorBackTarget { modal, detail, dashboard }
-
-MonitorBackTarget monitorBackTarget({
-  required bool modalOpen,
-  required bool detailOpen,
-}) {
-  if (modalOpen) {
-    return MonitorBackTarget.modal;
-  }
-  if (detailOpen) {
-    return MonitorBackTarget.detail;
-  }
-  return MonitorBackTarget.dashboard;
 }
 
 /// The chart/history windows `r` cycles through, shortest first.
@@ -81,74 +83,75 @@ Duration nextRange(Duration current) {
   return monitorRanges[(index + 1) % monitorRanges.length];
 }
 
-/// The action [event] is bound to, or [MonitorAction.none] when it is bound
-/// to nothing.
+/// The action [event] is bound to, or [MonitorAction.none].
 ///
-/// Character bindings are case-sensitive and deliberately so: the uppercase
-/// keys (`S`, `X`, `O`) are the per-instance quick
-/// actions carried over from the legacy dashboard, and their lowercase
-/// counterparts must never trigger them by a slipped shift key. Shift+R
-/// repaints the current screen; plain `r` still cycles the chart range.
+/// Letters are case-sensitive. Uppercase ones interrupt a server (`S`, `R`,
+/// `X`), so a missed shift key never does.
 MonitorAction monitorActionForEvent(
   TermEvent event, {
   bool groupedLocal = false,
-}) {
-  switch (event.kind) {
-    case TermEventKind.arrowUp:
-    case TermEventKind.wheelUp:
-      return MonitorAction.up;
-    case TermEventKind.arrowDown:
-    case TermEventKind.wheelDown:
-      return MonitorAction.down;
-    case TermEventKind.enter:
-      return MonitorAction.open;
-    case TermEventKind.escape:
-      return MonitorAction.back;
-    case TermEventKind.ctrlC:
-      return MonitorAction.quit;
-    case TermEventKind.tab:
-      return MonitorAction.switchView;
-    case TermEventKind.char:
-      if (groupedLocal && event.char == ' ') {
-        return MonitorAction.setPrimary;
-      }
-      return _charAction(event.char);
-    case TermEventKind.backspace:
-    case TermEventKind.delete:
-      return MonitorAction.delete;
-    case TermEventKind.arrowLeft:
-    case TermEventKind.arrowRight:
-    case TermEventKind.home:
-    case TermEventKind.end:
-    case TermEventKind.pageUp:
-    case TermEventKind.pageDown:
-    case TermEventKind.mouseDown:
-    case TermEventKind.mouseUp:
-    case TermEventKind.mouseMove:
-    case TermEventKind.cursorReport:
-    case TermEventKind.ctrlK:
-    case TermEventKind.unknown:
-      return MonitorAction.none;
-  }
-}
+}) => switch (event.kind) {
+  TermEventKind.arrowUp when event.shift => MonitorAction.extendUp,
+  TermEventKind.arrowDown when event.shift => MonitorAction.extendDown,
+  TermEventKind.arrowUp || TermEventKind.wheelUp => MonitorAction.up,
+  TermEventKind.arrowDown || TermEventKind.wheelDown => MonitorAction.down,
+  TermEventKind.arrowRight => MonitorAction.focusConsole,
+  TermEventKind.home => MonitorAction.first,
+  TermEventKind.end => MonitorAction.last,
+  TermEventKind.pageUp => MonitorAction.pageUp,
+  TermEventKind.pageDown => MonitorAction.pageDown,
+  TermEventKind.enter => MonitorAction.open,
+  TermEventKind.escape => MonitorAction.back,
+  TermEventKind.ctrlC => MonitorAction.quit,
+  TermEventKind.ctrlK => MonitorAction.commands,
+  TermEventKind.tab when event.shift => MonitorAction.previousTab,
+  TermEventKind.tab => MonitorAction.nextTab,
+  TermEventKind.backspace || TermEventKind.delete => MonitorAction.delete,
+  TermEventKind.control => switch (event.char) {
+    'f' => MonitorAction.find,
+    'l' => MonitorAction.repaint,
+    'o' => MonitorAction.zoom,
+    _ => MonitorAction.none,
+  },
+  TermEventKind.char when groupedLocal && event.char == ' ' =>
+    MonitorAction.setPrimary,
+  TermEventKind.char => _charAction(event.char),
+  _ => MonitorAction.none,
+};
 
 MonitorAction _charAction(String char) => switch (char) {
+  '1' => MonitorAction.localTab,
+  '2' => MonitorAction.remoteTab,
+  '3' || 'p' => MonitorAction.projects,
+  'k' => MonitorAction.up,
+  'j' => MonitorAction.down,
+  'l' => MonitorAction.focusConsole,
+  '/' => MonitorAction.slash,
   ' ' => MonitorAction.toggleSelection,
-  'v' => MonitorAction.toggleSelection,
+  'v' => MonitorAction.checkNext,
   'a' => MonitorAction.selectAll,
+  'i' => MonitorAction.invertSelection,
   'x' => MonitorAction.clearSelection,
   'd' || 'D' => MonitorAction.detail,
-  'R' => MonitorAction.repaint,
+  's' => MonitorAction.start,
   'S' => MonitorAction.stop,
+  'R' => MonitorAction.restart,
   'X' => MonitorAction.kill,
-  'O' => MonitorAction.console,
+  'O' => MonitorAction.attach,
   'g' || 'G' => MonitorAction.consolesGrid,
+  'f' => MonitorAction.filter,
+  'o' => MonitorAction.sort,
+  'h' => MonitorAction.toggleList,
   'n' || '+' => MonitorAction.newInstance,
-  'p' => MonitorAction.projects,
   '!' => MonitorAction.attention,
-  'b' => MonitorAction.buildMenu,
+  'z' => MonitorAction.resumeBuilds,
+  'b' => MonitorAction.bulkMenu,
+  'm' => MonitorAction.menu,
   'w' => MonitorAction.workspaceCard,
+  'V' => MonitorAction.versions,
   'u' => MonitorAction.update,
+  '?' => MonitorAction.shortcuts,
+  'e' => MonitorAction.activity,
   'c' => MonitorAction.switchConsumer,
   'r' => MonitorAction.cycleRange,
   'q' => MonitorAction.quit,

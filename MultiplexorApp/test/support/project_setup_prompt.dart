@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:multiplexor/services/projects/project_build_limits.dart';
 import 'package:multiplexor/services/projects/project_dashboard_prompts.dart';
+import 'package:multiplexor/services/projects/project_dashboard_selection.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:multiplexor/utils/user_prompt.dart';
 

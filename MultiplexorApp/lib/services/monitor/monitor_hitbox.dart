@@ -4,6 +4,9 @@
 /// Everything in this library is pure: no clock reads, no IO, no mutation.
 library;
 
+import '../../utils/terminal/term_events.dart';
+import '../app_header.dart';
+
 /// The kind of interactive region a [MonitorHitbox] represents.
 enum MonitorHitKind {
   serverRow,
@@ -11,6 +14,7 @@ enum MonitorHitKind {
   checkbox,
   button,
   chart,
+  console,
   rangeChip,
   modalScrim,
 }
@@ -29,21 +33,63 @@ const String bulkStartHitId = 'bulk:start';
 const String bulkStopHitId = 'bulk:stop';
 const String bulkRestartHitId = 'bulk:restart';
 const String bulkDeleteHitId = 'bulk:delete';
+const String bulkMoreHitId = 'bulk:more';
 
-/// The id of the [MonitorHitKind.rangeChip] hitbox over the selected-server
-/// panel's badge — clicking it cycles the chart window, exactly as `r` does.
+/// The console pane: its tabs by [ConsoleTab] name, its lines, its scroll
+/// bar and the chip that returns to the newest line.
+const String consoleTabHitPrefix = 'console:tab:';
+const String consoleBodyHitId = 'console:body';
+const String consoleBarHitId = 'console:bar';
+const String consoleEndHitId = 'console:end';
+const String consoleZoomHitId = 'console:zoom';
+const String consoleWrapHitId = 'console:wrap';
+const String consoleCopyHitId = 'console:copy';
+const String consoleFindHitId = 'console:find';
+
+/// Moves typing to the console of the focused server.
+const String consoleSendHitId = 'console:send';
+
+/// The prompt line, and the rows of the list above it by position.
+const String promptHitId = 'app:prompt';
+const String suggestionHitPrefix = 'suggestion:';
+
+/// Table headings by [MonitorSort] name, and the active list filter.
+const String sortHitPrefix = 'sort:';
+const String sortReverseHitId = 'list:reverse';
+const String filterHitId = 'list:filter';
+
+/// Checks the server a menu was opened on, or copies names from it.
+const String checkHitId = 'list:check';
+const String copyNamesHitId = 'copy:names';
+
+/// The chart range over the selected server: a dropdown whose rows carry the
+/// window in minutes behind [rangeHitPrefix].
 const String rangeHitId = 'range';
+const String rangeHitPrefix = 'range:';
 
-/// The inactive provider label switches views just like the Tab key.
-const String viewSwitchHitId = 'view:switch';
+/// A hint in the footer that stands for a key, by [TermEventKind] name.
+const String keyHitPrefix = 'key:';
+
+String keyHitId(TermEventKind kind) => '$keyHitPrefix${kind.name}';
+
+const String quitHitId = 'app:quit';
+
+/// The dropdowns.
+const String consoleMenuHitId = 'menu:console';
+const String viewMenuHitId = 'menu:view';
+const String workspaceMenuHitId = 'menu:workspace';
+const String serverMenuHitId = 'menu:server';
+
+/// Leaves the full-page view of one server.
+const String detailBackHitId = 'view:back';
 const String serverVersionsHitId = 'view:server-versions';
 const String serverListHitId = 'view:server-list';
-
-/// Opens the current provider's workspace card without switching views.
-const String workspaceHeaderHitId = 'workspace:open';
 const commandsHitId = 'app:commands';
 const shortcutsHitId = 'app:shortcuts';
-const failureHitId = 'app:failure';
+const activityHitId = 'app:activity';
+
+/// Build news that needs someone; opens the project it is about.
+const String attentionHitId = 'app:attention';
 const String updateHitId = 'app:update';
 
 /// The selection action bar's button ids: what the chips over the selected
@@ -51,6 +97,7 @@ const String updateHitId = 'app:update';
 /// `monitor_screen.dart` dispatches on them, so — like [serverHitPrefix] —
 /// emitter and dispatcher name every one of them from here and cannot drift
 /// apart on a spelling.
+const String actStartHitId = 'act:start';
 const String actStopHitId = 'act:stop';
 const String actRestartHitId = 'act:restart';
 const String actConsoleHitId = 'act:console';
@@ -69,16 +116,17 @@ const String wsConsolesHitId = 'ws:consoles';
 const String wsConnectHitId = 'ws:connect';
 const String wsMoreHitId = 'ws:more';
 
-/// Every dashboard button id, header switch first and then both
-/// action bars. Both halves of the contract are pinned to this list: the
-/// builders emit exactly these ids (across the states that select between
-/// them) and the screen dispatches on exactly these ids, so a control can
-/// never be drawn with an id nothing acts on, nor acted on under an id nothing
-/// draws.
-const List<String> monitorBarHitIds = <String>[
-  viewSwitchHitId,
-  workspaceHeaderHitId,
+/// Every dashboard button id, the header first and then both action bars.
+/// Both halves of the contract are pinned to this list: the builders emit
+/// exactly these ids (across the states that select between them) and the
+/// screen dispatches on exactly these ids, so a control can never be drawn
+/// with an id nothing acts on, nor acted on under an id nothing draws.
+final List<String> monitorBarHitIds = <String>[
+  AppTab.local.hitId,
+  AppTab.remote.hitId,
+  workspaceMenuHitId,
   updateHitId,
+  actStartHitId,
   actStopHitId,
   actRestartHitId,
   actConsoleHitId,
@@ -88,6 +136,7 @@ const List<String> monitorBarHitIds = <String>[
   bulkStopHitId,
   bulkRestartHitId,
   bulkDeleteHitId,
+  bulkMoreHitId,
   clearSelectionHitId,
   wsNewHitId,
   wsBuildsHitId,
@@ -156,8 +205,8 @@ String? hitTest(
 ///
 /// A region activates only when the pointer was pressed and released over
 /// the same hitbox. Keeping this rule pure makes the mouse contract explicit
-/// for every target, including the header view switch: dragging off cancels
-/// the click, and releasing over a different control never activates either.
+/// for every target: dragging off cancels the click, and releasing over a
+/// different control never activates either.
 String? monitorReleaseTarget({
   required String? pressedId,
   required String? releasedId,

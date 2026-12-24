@@ -129,6 +129,8 @@ final class MinecraftConsoleCompletion {
 
   List<String> get players => _sorted(_players.values);
 
+  bool knows(String command) => _commands.containsKey(command.toLowerCase());
+
   /// Learns plugin/mod command roots after the operator successfully uses
   /// them, without persisting command text or arguments.
   void rememberCommand(String input) {

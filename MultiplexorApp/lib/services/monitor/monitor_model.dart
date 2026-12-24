@@ -9,21 +9,30 @@
 /// Everything in this library is pure: no clock reads and no IO.
 library;
 
+import 'dart:math' as math;
+
 import '../../utils/charts/braille_chart.dart';
 import '../../utils/duration_format.dart';
 import '../../utils/terminal/ansi.dart';
 import '../../utils/terminal/button.dart';
-import '../../utils/terminal/nebula.dart';
+import '../../utils/terminal/control_bar.dart';
 import '../../utils/terminal/panel.dart';
+import '../../utils/terminal/space.dart';
 import '../../utils/terminal/theme.dart';
+import '../app_header.dart';
 import '../instance_bulk.dart';
 import '../runtime_state.dart';
 import 'metric_sample.dart';
+import 'monitor_console_pane.dart';
 import 'monitor_frame_util.dart';
 import 'monitor_groups.dart';
 import 'monitor_hitbox.dart';
 import 'monitor_landing.dart';
-import 'monitor_nebula.dart';
+import 'monitor_layout.dart';
+import 'monitor_list_view.dart';
+import 'monitor_space.dart';
+import 'monitor_prompt.dart';
+import 'monitor_prompt_row.dart';
 import 'monitor_selection.dart';
 
 part 'monitor_stacked.dart';
@@ -31,11 +40,27 @@ part 'monitor_stacked.dart';
 bool fitsStackedDashboard(int columns, int lines) =>
     columns >= 56 && lines >= 18;
 
-/// A manual choice lasts across resizes and Local/Remote session changes.
-final class MonitorLayout {
-  final space = SpaceBackground();
-  bool listHidden = false;
-  void toggleList() => listHidden = !listHidden;
+/// The parts of the interactive dashboard that a snapshot does not carry.
+final class MonitorControls {
+  const MonitorControls({
+    this.prompt,
+    this.promptLabel = '',
+    this.console,
+    this.list,
+    this.total = 0,
+  });
+
+  final MonitorPrompt? prompt;
+
+  /// Who receives what is typed, when that is not the server on screen.
+  final String promptLabel;
+  final ConsolePane? console;
+  final MonitorListView? list;
+
+  /// Servers in the fleet, before the list filter.
+  final int total;
+
+  bool get filtered => list != null && list!.filter.trim().isNotEmpty;
 }
 
 /// The frame's fixed row budget, top-down: the header panel (a title border,
@@ -212,6 +237,7 @@ MonitorFrame buildMonitorFrame({
   String? notice,
   Map<String, String> pending = const {},
   List<String>? logLines,
+  MonitorControls controls = const MonitorControls(),
 }) {
   if (snapshot.groupedLocal &&
       columns >= 24 &&
@@ -283,6 +309,7 @@ MonitorFrame buildMonitorFrame({
       checked: checked,
       hovered: hoveredId,
       pressed: pressedId,
+      controls: controls,
     ).render(
       tick: frame,
       now: now,
@@ -290,7 +317,6 @@ MonitorFrame buildMonitorFrame({
       range: range,
       rollup: rollup,
       notice: notice,
-      logs: logLines,
       update: updateLabel,
       checking: updateChecking,
     );
@@ -474,7 +500,15 @@ MonitorFrame buildMonitorFrame({
                 remote: snapshot.view == MonitorView.remote,
                 groupedLocal: snapshot.groupedLocal,
               )
-            : _bulkButtons(snapshot, checked),
+            : <ButtonSpec>[
+                for (final ButtonSpec button in _bulkButtons(snapshot, checked))
+                  ButtonSpec(
+                    id: button.id,
+                    label: button.label.toUpperCase(),
+                    danger: button.danger,
+                    enabled: button.enabled,
+                  ),
+              ],
         columns - selectionLabel.length,
         indent: checked.isEmpty ? 1 : 0,
       ),
@@ -549,7 +583,7 @@ MonitorFrame buildMonitorFrame({
             updateLabel == 'u DEVELOPMENT BUILD'
       ? 'u DEV'
       : Ansi.clipVisible(updateLabel, columns ~/ 2 - 4);
-  final int updateWidth = buttonLabel == null ? 0 : buttonLabel.length + 4;
+  final int updateWidth = buttonLabel == null ? 0 : buttonLabel.length + 2;
   final int hintsWidth = columns - updateWidth - (updateWidth > 0 ? 1 : 0);
   String footer = notice == null
       ? theme.paint(
@@ -743,8 +777,8 @@ MonitorFrame _compactHome({
         focused || id == hoveredId
             ? theme.selectionBar
             : rows.length.isOdd
-            ? theme.panel
-            : theme.alternateRow,
+            ? theme.listRow
+            : theme.listRowAlternate,
       ),
     );
   }
@@ -836,16 +870,11 @@ List<ButtonSpec> _keepLastChip(
   int width, {
   int indent = 1,
 }) {
-  int needed(List<ButtonSpec> row) {
-    int total = indent;
-    for (int index = 0; index < row.length; index++) {
-      total +=
-          row[index].labelFor(showShortcut: true).length +
-          4 +
-          (index == 0 ? 0 : 1);
-    }
-    return total;
-  }
+  int needed(List<ButtonSpec> row) => row.fold(
+    indent - 1,
+    (int sum, ButtonSpec button) =>
+        sum + 1 + chipWidth(button, MonitorTheme.plain()),
+  );
 
   final List<ButtonSpec> kept = List<ButtonSpec>.of(buttons);
   while (kept.length > 1 && needed(kept) > width) {
@@ -855,35 +884,42 @@ List<ButtonSpec> _keepLastChip(
 }
 
 List<ButtonSpec> _bulkButtons(MonitorSnapshot snapshot, Set<String> checked) {
-  final busy = checked.any(snapshot.pending.containsKey);
-  bool eligible(InstanceBulkAction action) =>
-      !busy &&
-      checked.any(
-        (String instance) => monitorBulkEligible(snapshot, instance, action),
-      );
+  ButtonSpec button(
+    String id,
+    String shortcut,
+    String label,
+    InstanceBulkAction action, {
+    bool danger = false,
+  }) {
+    final int count = checked
+        .where(
+          (String instance) =>
+              !snapshot.pending.containsKey(instance) &&
+              monitorBulkEligible(snapshot, instance, action),
+        )
+        .length;
+    return ButtonSpec(
+      id: id,
+      label: count == 0 ? label : '$label $count',
+      shortcut: shortcut,
+      danger: danger,
+      enabled: count > 0,
+    );
+  }
+
   return <ButtonSpec>[
-    ButtonSpec(
-      id: bulkStartHitId,
-      label: 'START',
-      enabled: eligible(InstanceBulkAction.start),
-    ),
-    ButtonSpec(
-      id: bulkStopHitId,
-      label: 'STOP',
-      enabled: eligible(InstanceBulkAction.stop),
-    ),
-    ButtonSpec(
-      id: bulkRestartHitId,
-      label: 'RESTART',
-      enabled: eligible(InstanceBulkAction.restart),
-    ),
-    ButtonSpec(
-      id: bulkDeleteHitId,
-      label: 'DELETE',
+    button(bulkStartHitId, 's', 'Start', InstanceBulkAction.start),
+    button(bulkStopHitId, 'S', 'Stop', InstanceBulkAction.stop),
+    button(bulkRestartHitId, 'R', 'Restart', InstanceBulkAction.restart),
+    button(
+      bulkDeleteHitId,
+      'Del',
+      'Delete',
+      InstanceBulkAction.delete,
       danger: true,
-      enabled: eligible(InstanceBulkAction.delete),
     ),
-    const ButtonSpec(id: clearSelectionHitId, label: 'CLEAR'),
+    const ButtonSpec(id: bulkMoreHitId, label: 'More', shortcut: 'b'),
+    const ButtonSpec(id: clearSelectionHitId, label: 'Clear', shortcut: 'x'),
   ];
 }
 
@@ -1019,18 +1055,19 @@ List<String> _headerPanel({
             'RANGE ${rangeLabel(range)} · '
             '$instances SERVERS';
 
-  final String switchLabel = snapshot.view == MonitorView.local
-      ? 'REMOTE'
-      : 'LOCAL';
-  final String switchTone = pressedId == viewSwitchHitId
+  final AppTab other = snapshot.view == MonitorView.local
+      ? AppTab.remote
+      : AppTab.local;
+  final String switchLabel = other.label.toUpperCase();
+  final String switchTone = pressedId == other.hitId
       ? '${theme.bold}${theme.textStrong}'
-      : hoveredId == viewSwitchHitId
+      : hoveredId == other.hitId
       ? '${theme.bold}${theme.accent}'
       : theme.faint;
   const String workspaceLabel = 'W WORKSPACES';
-  final String workspaceTone = pressedId == workspaceHeaderHitId
+  final String workspaceTone = pressedId == workspaceMenuHitId
       ? '${theme.bold}${theme.textStrong}'
-      : hoveredId == workspaceHeaderHitId
+      : hoveredId == workspaceMenuHitId
       ? '${theme.bold}${theme.accent}'
       : theme.faint;
   final String spinner = monitorSpinner(theme, frame);
@@ -1080,10 +1117,11 @@ List<MonitorHitbox> _headerActionHitboxes(
     return const <MonitorHitbox>[];
   }
   final String row = Ansi.strip(header.first);
+  final AppTab other = view == MonitorView.local ? AppTab.remote : AppTab.local;
   final List<MonitorHitbox> hitboxes = <MonitorHitbox>[];
   for (final (String id, String label) in <(String, String)>[
-    (workspaceHeaderHitId, 'W WORKSPACES'),
-    (viewSwitchHitId, view == MonitorView.local ? 'REMOTE' : 'LOCAL'),
+    (workspaceMenuHitId, 'W WORKSPACES'),
+    (other.hitId, other.label.toUpperCase()),
   ]) {
     final int start = row.lastIndexOf(label);
     if (start < 0) continue;

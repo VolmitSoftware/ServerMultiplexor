@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:multiplexor/models/consumer_profile.dart';
 import 'package:multiplexor/services/consumer_service.dart';
 import 'package:multiplexor/services/manager_context.dart';
+import 'package:multiplexor/services/monitor/metric_sample.dart';
 import 'package:multiplexor/services/native_command_service.dart';
 import 'package:multiplexor/utils/process_runner.dart';
 import 'package:path/path.dart' as p;
@@ -94,6 +95,48 @@ void main() {
 
     expect(metadata('custom-version')['mc'], '1.21.11');
   });
+
+  test(
+    'a stopped server is listed with the version it was made with',
+    () async {
+      final File source = jar('external/server.jar');
+      for (final (String name, String type, String? version)
+          in <(String, String, String?)>[
+            ('lobby', 'paper', '26.3'),
+            ('build', 'craftbukkit', '26.4'),
+            ('mystery', 'custom', null),
+          ]) {
+        await create(<String>[
+          'create',
+          name,
+          '--type',
+          type,
+          '--jar',
+          source.path,
+          if (version != null) ...<String>['--mc', version],
+          '--isolated',
+        ]);
+      }
+      final CapturedResult result = await service.execute(<String>[
+        'runtime',
+        'metrics',
+      ], stream: false);
+      expect(
+        <String, String?>{
+          for (final String line in result.stdout.trim().split('\n'))
+            line.split('\t').first: MetricSample.fromMetricsTsv(
+              line,
+              DateTime(2026),
+            )!.version,
+        },
+        <String, String?>{
+          'build': 'CraftBukkit 26.4',
+          'lobby': 'Paper 26.3',
+          'mystery': null,
+        },
+      );
+    },
+  );
 
   test('unknown custom imports do not invent a Minecraft version', () async {
     final File source = jar('external/custom-26.2.jar');

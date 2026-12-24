@@ -1372,6 +1372,20 @@ final class PterodactylService {
     }
   }
 
+  /// Types [command] into the console of a running server.
+  Future<void> sendConsoleCommand(
+    String profileId,
+    String identifier,
+    String command,
+  ) async {
+    final _ClientHandle handle = await _clientFor(_requireProfile(profileId));
+    try {
+      await handle.client.sendConsoleCommand(identifier, command);
+    } finally {
+      handle.client.close();
+    }
+  }
+
   Future<void> requestGracefulStop(String profileId, String identifier) async {
     final _ClientHandle handle = await _clientFor(_requireProfile(profileId));
     try {

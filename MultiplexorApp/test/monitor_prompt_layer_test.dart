@@ -45,6 +45,22 @@ void main() {
     }
   });
 
+  test('a dialog over a transparent page leaves the page bare', () async {
+    final MonitorTheme clear = theme.withTransparency(true);
+    final List<String> rows = modalSurface(
+      base: List<String>.filled(9, 'page'),
+      card: <String>['UPDATE'],
+      columns: 40,
+      lines: 9,
+      theme: clear,
+    );
+    expect(rows.join(), isNot(contains(theme.canvas)));
+    expect(rows[4], contains(theme.panel));
+    await PromptLayer.over(<String>['page'], () async {
+      expect(PromptLayer.current!.theme.transparent, isTrue);
+    }, theme: clear);
+  });
+
   test(
     'review notes wrap without dropping a wide glyph or color escapes leaking',
     () {
@@ -60,80 +76,16 @@ void main() {
     },
   );
 
-  test('all three rows of a choice are clickable after padding and notes', () {
-    const entries = [MenuEntry('Upstream'), MenuEntry('Offline')];
-    final card = renderMenuRows(
-      entries,
-      selected: 1,
-      title: 'Update sources',
-      hint: 'Enter  Select     Esc  Back',
-      footer: null,
-      columns: 77,
-      theme: theme,
-      modalNotes: ['Review'],
-      padding: 1,
-      itemHeight: 3,
-    );
-    final frame = modalSurface(
-      base: [],
-      card: card,
-      columns: 80,
-      lines: 24,
-      theme: theme,
-    );
-    final top = (24 - card.length) ~/ 2;
-    final dialog = PromptDialog([], [])
-      ..top = top
-      ..height = card.length
-      ..width = Ansi.visibleLength(card.first)
-      ..left = (80 - Ansi.visibleLength(card.first)) ~/ 2;
-    expect(dialog.outside(top + 1, dialog.left), isTrue);
-    expect(dialog.outside(top + 1, dialog.left + 1), isFalse);
-    expect(dialog.outside(top + card.length + 1, 40), isTrue);
-    for (var i = 0; i < entries.length; i++) {
-      final middle =
-          frame.indexWhere((line) => line.contains(entries[i].label)) + 1;
-      for (final row in [middle - 1, middle, middle + 1]) {
-        expect(
-          menuEntryAtRow(
-            row: row,
-            frameTop: top + 3,
-            window: const MenuWindow.all(2),
-            entries: entries,
-            itemHeight: 3,
-          ),
-          i,
-        );
-      }
-    }
-  });
-
-  test('scrolled popup keeps the highlighted item above the footer', () {
-    final entries = List.generate(40, (i) => MenuEntry('Option $i'));
-    for (final i in [0, 20, 39]) {
-      final window = menuWindow(
-        entryCount: 40,
-        slots: 6,
-        selected: i,
-        previousStart: 0,
-      );
-      final card = renderMenuRows(
-        entries,
-        selected: i,
-        title: 'Options',
-        hint: 'Esc back',
-        footer: null,
-        columns: 45,
-        theme: theme,
-        window: window,
-        modalNotes: const [],
-      );
-      expect(card, hasLength(9));
-      final index = card.indexWhere(
-        (line) => Ansi.strip(line).contains('Option $i '),
-      );
-      expect(index, inInclusiveRange(1, 6));
-      expect(menuEntryAtRow(row: index + 1, frameTop: 1, window: window), i);
-    }
+  test('only a press beside the card is outside it', () {
+    final PromptDialog dialog = PromptDialog(<String>[], <String>[])
+      ..top = 4
+      ..height = 10
+      ..left = 8
+      ..width = 40;
+    expect(dialog.outside(5, 8), isTrue);
+    expect(dialog.outside(5, 9), isFalse);
+    expect(dialog.outside(14, 48), isFalse);
+    expect(dialog.outside(14, 49), isTrue);
+    expect(dialog.outside(15, 20), isTrue);
   });
 }

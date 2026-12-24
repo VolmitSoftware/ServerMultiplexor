@@ -12,6 +12,10 @@ void main() {
       expect(TermIo.enableMouseSequence, isNot(contains('?1002h')));
     });
 
+    test('hover adds motion without a button on top of clicks', () {
+      expect(TermIo.enableHoverSequence, '\x1B[?1003h');
+    });
+
     test('disable sequence tears down in reverse order', () {
       expect(
         TermIo.disableMouseSequence,

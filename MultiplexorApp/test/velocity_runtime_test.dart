@@ -388,61 +388,57 @@ void main() {
     },
   );
 
-  test(
-    'tmux proxy stop sends end and waits for the session to exit',
-    () async {
-      bool running = true;
-      final List<String> sent = <String>[];
-      final List<String> cleared = <String>[];
-      final ManagerContext context = ManagerContext(
-        rootDir: root.path,
-        verbose: false,
-      );
-      final NativeCommandService stoppingService = NativeCommandService(
-        context: context,
-        consumerService: consumers,
-        processExecutor: (String executable, List<String> args) async {
-          if (executable != 'tmux') return ProcessResult(0, 1, '', '');
-          if (args.first == 'list-panes') {
-            return ProcessResult(
-              0,
-              0,
-              running ? 'mc-plugin-proxy\t0\t1700000000\n' : '',
-              '',
-            );
+  test('tmux proxy stop sends end and waits for the session to exit', () async {
+    bool running = true;
+    final List<String> sent = <String>[];
+    final List<String> cleared = <String>[];
+    final ManagerContext context = ManagerContext(
+      rootDir: root.path,
+      verbose: false,
+    );
+    final NativeCommandService stoppingService = NativeCommandService(
+      context: context,
+      consumerService: consumers,
+      processExecutor: (String executable, List<String> args) async {
+        if (executable != 'tmux') return ProcessResult(0, 1, '', '');
+        if (args.first == 'list-panes') {
+          return ProcessResult(
+            0,
+            0,
+            running ? 'mc-plugin-proxy\t0\t1700000000\n' : '',
+            '',
+          );
+        }
+        if (args.first == 'send-keys') {
+          expect(args[args.indexOf('-t') + 1], '=mc-plugin-proxy:');
+          if (args.contains('-X') || args.last == 'C-u') {
+            // Copy mode and a half-typed line go before the command.
+            expect(sent, isEmpty);
+            cleared.add(args.last);
+          } else if (args.contains('-l')) {
+            sent.add(args.last);
+            expect(running, isTrue);
+          } else {
+            expect(args.last, 'Enter');
+            expect(sent, <String>['end']);
+            running = false;
           }
-          if (args.first == 'send-keys') {
-            expect(args[args.indexOf('-t') + 1], '=mc-plugin-proxy:');
-            if (args.contains('-X') || args.last == 'C-u') {
-              // Copy mode and a half-typed line go before the command.
-              expect(sent, isEmpty);
-              cleared.add(args.last);
-            } else if (args.contains('-l')) {
-              sent.add(args.last);
-              expect(running, isTrue);
-            } else {
-              expect(args.last, 'Enter');
-              expect(sent, <String>['end']);
-              running = false;
-            }
-            return ProcessResult(0, 0, '', '');
-          }
-          return ProcessResult(0, 1, '', '');
-        },
-      );
-      addTearDown(stoppingService.disposeRcon);
-      final CapturedResult stopped = await stoppingService.execute(<String>[
-        'runtime',
-        'stop',
-        'proxy',
-      ], stream: false);
-      expect(stopped.exitCode, 0, reason: stopped.stderr);
-      expect(stopped.stdout, contains('(graceful)'));
-      expect(sent, <String>['end']);
-      expect(cleared, <String>['cancel', 'C-u']);
-    },
-    skip: Platform.isWindows ? 'tmux runtime applies to macOS/Linux' : false,
-  );
+          return ProcessResult(0, 0, '', '');
+        }
+        return ProcessResult(0, 1, '', '');
+      },
+    );
+    addTearDown(stoppingService.disposeRcon);
+    final CapturedResult stopped = await stoppingService.execute(<String>[
+      'runtime',
+      'stop',
+      'proxy',
+    ], stream: false);
+    expect(stopped.exitCode, 0, reason: stopped.stderr);
+    expect(stopped.stdout, contains('(graceful)'));
+    expect(sent, <String>['end']);
+    expect(cleared, <String>['cancel', 'C-u']);
+  }, skip: Platform.isWindows ? 'tmux runtime applies to macOS/Linux' : false);
 
   test(
     'proxy sync uses Velocity source and startup preserves local changes',

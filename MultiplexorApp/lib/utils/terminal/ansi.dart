@@ -21,6 +21,7 @@ class Ansi {
 
   /// Deep blue background used for the selected menu row (256-color).
   static const String bgHighlight = '\x1B[48;5;23m';
+  static const String bgDefault = '\x1B[49m';
 
   /// Foreground escape sequence for the 256-color palette [index] (0-255).
   static String fg256(int index) => '\x1B[38;5;${index}m';
@@ -156,6 +157,39 @@ class Ansi {
       offset = next;
     }
     return (remaining < 0 ? ' ' : '') + text.substring(offset);
+  }
+
+  /// [text] without its first [width] columns, painted as it was: the styles
+  /// still open at the cut are opened again.
+  static String skipVisible(String text, int width) {
+    final StringBuffer open = StringBuffer();
+    int offset = 0;
+    int visible = 0;
+    while (offset < text.length) {
+      final int end = _escapeEnd(text, offset);
+      if (text.codeUnitAt(offset) == 0x1B && end > offset) {
+        final String code = text.substring(offset, end);
+        if (code == reset) {
+          open.clear();
+        } else {
+          open.write(code);
+        }
+        offset = end;
+        continue;
+      }
+      final int rune = _runeAt(text, offset, text.length);
+      int columns = runeColumns(rune);
+      int next = offset + (rune > 0xFFFF ? 2 : 1);
+      if (columns == 1 && _emojiSelectorAt(text, next, text.length)) {
+        columns = 2;
+        next++;
+      }
+      if (visible >= width && columns > 0) break;
+      visible += columns;
+      offset = next;
+    }
+    final String half = visible > width ? ' ' * (visible - width) : '';
+    return '$open$half${text.substring(offset)}';
   }
 
   /// [text] clipped to [width] columns, ending in [marker] when anything was

@@ -1,7 +1,5 @@
-import 'dart:async';
 import 'dart:io';
 
-import 'package:multiplexor/services/projects/project_admission.dart';
 import 'package:multiplexor/services/projects/project_build_limits.dart';
 import 'package:multiplexor/services/projects/project_governor.dart';
 import 'package:multiplexor/services/projects/project_host.dart';
@@ -9,29 +7,27 @@ import 'package:test/test.dart';
 
 ProjectBuildLimits limits([ProjectMode mode = ProjectMode.auto]) =>
     ProjectBuildLimits(
-      jobs: 1,
-      workers: 2,
-      memoryMiB: 2048,
+      jobs: 8,
+      workers: 8,
+      memoryMiB: 16384,
       mode: mode,
       auto: true,
     );
-const normal = ProjectHostSample(
+
+ProjectHostSample host({
+  double builds = 0,
+  double other = 0,
+  bool pressure = false,
+  int thermal = 0,
+}) => ProjectHostSample(
   8,
   16384,
   10000,
-  false,
-  100,
-  {},
-  buildCores: 8,
-);
-const pressure = ProjectHostSample(
-  8,
-  16384,
-  10000,
-  true,
-  100,
-  {},
-  buildCores: 8,
+  pressure,
+  100 * (builds + other) / 8,
+  const <int, int>{},
+  buildCores: builds,
+  thermal: thermal,
 );
 
 void main() {
@@ -49,6 +45,28 @@ void main() {
       }
     },
   );
+
+  test('work the coordinator does itself counts as build load', () async {
+    final ProjectHostProbe probe = ProjectHostProbe();
+    // Copying sources and running Git happen before a target has a process.
+    final Process helper = await Process.start('/bin/sh', <String>[
+      '-c',
+      'while :; do :; done',
+    ]);
+    try {
+      await probe.sample(<int>{});
+      final Stopwatch elapsed = Stopwatch()..start();
+      double? cores;
+      while ((cores ?? 0) <= 0 && elapsed.elapsed.inSeconds < 20) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        cores = (await probe.sample(<int>{})).buildCores;
+      }
+      expect(cores, greaterThan(0));
+    } finally {
+      helper.kill(ProcessSignal.sigkill);
+      await helper.exitCode;
+    }
+  }, skip: Platform.isWindows);
 
   test('CPU time parser accepts BSD and Linux ps output', () {
     expect(projectCpuMillis('4:12.34'), 252340);
@@ -87,177 +105,120 @@ void main() {
     },
   );
 
-  test('high build CPU alone does not reduce capacity', () {
-    final governor = ProjectGovernor();
-    const busy = ProjectHostSample(
-      8,
-      16384,
-      10000,
-      false,
-      100,
-      {},
-      buildCores: 1,
+  ProjectGovernor governor(
+    List<ProjectHostSample> samples, {
+    ProjectMode mode = ProjectMode.auto,
+    double? serverTps,
+  }) {
+    final ProjectGovernor governor = ProjectGovernor();
+    Duration now = Duration.zero;
+    for (final ProjectHostSample sample in samples) {
+      governor.observe(sample, limits(mode), now, serverTps: serverTps);
+      now += const Duration(seconds: 2);
+    }
+    return governor;
+  }
+
+  test('one core stays free and builds never count as competition', () {
+    expect(governor(<ProjectHostSample>[host()]).cores, 7);
+    expect(governor(<ProjectHostSample>[host(builds: 8)]).cores, 7);
+  });
+
+  test('other programs shrink the budget by what they use on average', () {
+    final List<ProjectHostSample> steady = List<ProjectHostSample>.filled(
+      6,
+      host(builds: 3, other: 4),
     );
-    for (final host in [normal, normal, busy]) {
-      governor.observe(host);
-      governor.decide(host, limits(), Duration.zero);
-      expect(governor.nextWorkers, 2);
-    }
-    governor.observe(busy);
-    governor.decide(busy, limits(), const Duration(seconds: 2));
-    expect(governor.nextWorkers, 1);
-    expect(governor.reason, 'other CPU load');
-    governor.observe(normal);
-    for (final second in [4, 4, 4, 6, 12, 13, 14]) {
-      governor.decide(normal, limits(), Duration(seconds: second));
-      expect(governor.nextWorkers, second < 6 ? 1 : 2);
-    }
-  });
-
-  test('a brief load spike releases spare cores within two samples', () {
-    final g = ProjectGovernor();
-    final host = ProjectBuildLimits(
-      auto: true,
-      jobs: 8,
-      workers: 8,
-      memoryMiB: 16384,
+    expect(governor(steady).cores, 3);
+    expect(governor(steady).otherCores, 4);
+    // One busy sample in ten seconds is no reason to change course.
+    expect(
+      governor(<ProjectHostSample>[
+        for (int index = 0; index < 5; index++) host(builds: 3),
+        host(builds: 3, other: 5),
+      ]).cores,
+      6,
     );
-    const burst = ProjectHostSample(
-      8,
-      16384,
-      10000,
-      false,
-      100,
-      {},
-      buildCores: 0,
+    expect(
+      governor(List<ProjectHostSample>.filled(6, host(other: 8))).cores,
+      1,
     );
-    g.observe(burst);
-    g.observe(burst);
-    g.decide(burst, host, Duration.zero);
-    expect(g.nextWorkers, 1);
-    g.observe(normal);
-    for (final seconds in [2, 4, 6, 8]) {
-      g.decide(normal, host, Duration(seconds: seconds));
-      expect(g.nextWorkers, {2: 1, 4: 5, 6: 7, 8: 8}[seconds]);
+  });
+
+  test('idle cores count once they were idle for ten seconds', () {
+    final ProjectHostSample quiet = host(builds: 2);
+    expect(governor(<ProjectHostSample>[quiet, quiet]).idleCores, isNull);
+    expect(
+      governor(List<ProjectHostSample>.filled(6, quiet)).idleCores,
+      closeTo(6, 0.01),
+    );
+  });
+
+  test('memory pressure, heat and slow servers stop new builds', () {
+    for (final (ProjectHostSample sample, double? tps, String reason)
+        in <(ProjectHostSample, double?, String)>[
+          (host(pressure: true), null, 'memory pressure'),
+          (host(thermal: 2), null, 'thermal pressure'),
+          (host(), 18.9, 'low server TPS'),
+        ]) {
+      final ProjectGovernor strained = governor(<ProjectHostSample>[
+        sample,
+      ], serverTps: tps);
+      expect(strained.reason, reason);
+      expect(strained.strained, isTrue);
     }
+    expect(
+      governor(<ProjectHostSample>[host()], serverTps: 19.2).reason,
+      isNull,
+    );
   });
 
-  test('pressure pauses task admission then allows one draining task', () {
-    final governor = ProjectGovernor();
-    for (final second in [0, 15, 29, 30, 40]) {
-      governor.decide(pressure, limits(), Duration(seconds: second));
-      expect(governor.canLend, isFalse);
-      expect(governor.nextWorkers, 0);
-      expect(governor.taskSlots, second < 30 ? 0 : 1);
+  test('slow servers need 19.5 TPS to recover', () {
+    final ProjectGovernor governor = ProjectGovernor();
+    void observe(int second, double? tps) => governor.observe(
+      host(),
+      limits(),
+      Duration(seconds: second),
+      serverTps: tps,
+    );
+    observe(0, 18.9);
+    observe(2, 19.2);
+    expect(governor.strained, isTrue);
+    observe(4, 19.6);
+    expect(governor.strained, isFalse);
+    observe(6, 12);
+    observe(8, null);
+    expect(governor.strained, isFalse, reason: 'the reading expired');
+  });
+
+  test('servers that stay slow without builds stop holding them back', () {
+    final ProjectGovernor governor = ProjectGovernor();
+    void observe(int second, double tps) => governor.observe(
+      host(),
+      limits(),
+      Duration(seconds: second),
+      serverTps: tps,
+    );
+    for (int second = 0; second <= 60; second += 2) {
+      observe(second, 12);
     }
-    governor.decide(normal, limits(), const Duration(seconds: 41));
-    expect(governor.nextWorkers, 1);
-    expect(governor.reason, 'recovering');
-    expect(governor.canLend, isFalse);
+    expect(governor.strained, isFalse);
+    observe(62, 20);
+    observe(64, 12);
+    expect(governor.strained, isTrue);
   });
 
-  test('hold only stops new targets, quiet limits subsequent tasks', () {
-    final governor = ProjectGovernor();
-    governor.decide(normal, limits(ProjectMode.hold), Duration.zero);
-    expect(governor.canLend, isFalse);
-    expect(governor.nextWorkers, 0);
-    expect(governor.taskSlots, 2);
-    governor.decide(normal, limits(ProjectMode.quiet), Duration.zero);
-    expect(governor.canLend, isFalse);
-    expect(governor.nextWorkers, 1);
-    expect(governor.taskSlots, 1);
+  test('hold and quiet are not a strain on the machine', () {
+    final ProjectGovernor hold = governor(<ProjectHostSample>[
+      host(),
+    ], mode: ProjectMode.hold);
+    expect(hold.reason, 'new builds on hold');
+    expect(hold.strained, isFalse);
+    final ProjectGovernor quiet = governor(<ProjectHostSample>[
+      host(),
+    ], mode: ProjectMode.quiet);
+    expect(quiet.reason, 'quiet');
+    expect(quiet.cores, 1);
+    expect(quiet.strained, isFalse);
   });
-
-  test('slow servers use hysteresis, missing readings expire', () {
-    final g = ProjectGovernor();
-    g.decide(normal, limits(), Duration.zero, serverTps: 18.9);
-    expect(g.canLend, isFalse);
-    expect(g.taskSlots, 1);
-    g.decide(normal, limits(), const Duration(seconds: 5), serverTps: 19.2);
-    expect(g.reason, 'low server TPS');
-    g.decide(normal, limits(), const Duration(seconds: 6));
-    expect(g.reason, 'recovering');
-    g.decide(normal, limits(), const Duration(seconds: 16));
-    expect(g.taskSlots, 2);
-  });
-
-  test('serious heat reduces concurrency, critical heat stops admission', () {
-    final g = ProjectGovernor();
-    for (final heat in [2, 3]) {
-      g.decide(
-        ProjectHostSample(8, 16384, 10000, false, 0, {}, thermal: heat),
-        limits(),
-        Duration.zero,
-      );
-      expect(g.reason, 'thermal pressure');
-      expect(g.taskSlots, heat == 2 ? 1 : 0);
-    }
-  });
-
-  test(
-    'queue wakeups handle hold, cancellation and resume without relaunch',
-    () async {
-      var policy = limits(ProjectMode.hold);
-      final admission = ProjectAdmission(
-        () => policy,
-        probe: (_) async => normal,
-      );
-      bool cancelled = false;
-      Future<int> submit() => admission.run(
-        run: 'r',
-        key: 'demo',
-        ceiling: limits(),
-        memory: 2048,
-        workers: 2,
-        auto: true,
-        cancelled: () => cancelled,
-        build: (a) async {
-          expect(a.testForks, 1);
-          expect(a.workers, 1);
-          return a.workers;
-        },
-      );
-      final waiting = submit();
-      await Future<void>.delayed(Duration.zero);
-      expect(admission.snapshot['waiting'], {'new builds on hold': 1});
-      cancelled = true;
-      admission.wake();
-      await expectLater(waiting, throwsStateError);
-      cancelled = false;
-      final resumed = submit();
-      await Future<void>.delayed(Duration.zero);
-      policy = limits(ProjectMode.quiet);
-      admission.wake();
-      expect(await resumed, 1);
-    },
-  );
-
-  test(
-    'running grants survive a reduction while the task allowance changes',
-    () async {
-      var policy = limits();
-      final admission = ProjectAdmission(
-        () => policy,
-        probe: (_) async => normal,
-      );
-      final done = Completer<void>();
-      final job = admission.run(
-        run: 'r',
-        key: 'demo',
-        ceiling: policy,
-        memory: 2048,
-        workers: 2,
-        auto: true,
-        build: (a) => done.future,
-      );
-      await Future<void>.delayed(Duration.zero);
-      policy = limits(ProjectMode.quiet);
-      admission.wake();
-      await Future<void>.delayed(Duration.zero);
-      expect(admission.snapshot['workersUsed'], 2);
-      expect(admission.snapshot['taskSlots'], 1);
-      done.complete();
-      await job;
-    },
-  );
 }

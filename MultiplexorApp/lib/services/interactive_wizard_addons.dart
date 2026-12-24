@@ -143,7 +143,12 @@ extension _AddonWizard on InteractiveWizard {
       validator: (text) => RegExp(r'^[a-z0-9][a-z0-9-]*$').hasMatch(text),
       validationMessage: 'Use lowercase letters, digits and hyphens.',
     );
-    final name = await Ui.input('Display name', defaultValue: id);
+    final name = await Ui.input(
+      'Display name',
+      initialValue: id,
+      validator: (String value) => value.trim().isNotEmpty,
+      validationMessage: 'Enter a name.',
+    );
     final types = kind == 'mod'
         ? ['fabric', 'forge', 'neoforge']
         : ['paper', 'purpur', 'spigot', 'folia', 'leaf', 'canvas', 'mohist'];
@@ -222,11 +227,11 @@ extension _AddonWizard on InteractiveWizard {
       }
       final component = components[index];
       if (needsStop && {'addons', 'server'}.contains(component)) {
-        final name = result['instance'] as String;
-        Ui.note(
-          'Enter list in the console. Wait until nobody is online, then enter stop and wait for shutdown.',
+        final String name = result['instance'] as String;
+        final bool? open = await Ui.step<bool>(
+          () => Ui.confirm('Open the console to stop $name first?'),
         );
-        if (!await Ui.confirm('Open the console for $name?')) return;
+        if (open != true) continue;
         await _shellRun(['runtime', 'console', name]);
         needsStop = false;
       }
@@ -239,7 +244,6 @@ extension _AddonWizard on InteractiveWizard {
   }
 
   /// Returns false on a command failure so setup cannot reach its first start.
-  /// Escape propagates to the dashboard's existing back-navigation handler.
   Future<bool> _configureInstanceAddons(
     String name, {
     bool duringSetup = false,
@@ -269,12 +273,9 @@ extension _AddonWizard on InteractiveWizard {
 
       checklist = WizardAddonChecklist.parse(result.stdout);
       if (!checklist.versionRequired) break;
-      Ui.note(
-        'Enter this server\'s Minecraft version to choose compatible addons.',
-      );
       requestedMinecraft = await Ui.input(
         'Minecraft version for $name',
-        validator: _looksLikeMinecraftVersion,
+        validator: looksLikeMinecraftVersion,
         validationMessage: 'Use a version like 1.21.11 or 26.1.2.',
       );
     }
@@ -286,8 +287,6 @@ extension _AddonWizard on InteractiveWizard {
       return true;
     }
 
-    Ui.note('Check addons to install; uncheck managed addons to remove them.');
-    Ui.note('ViaBackwards automatically includes ViaVersion.');
     final Set<int> selection = await Ui.checklist(
       'Addons for $name',
       checklist.labels,

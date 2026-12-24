@@ -652,6 +652,25 @@ void main() {
       },
     );
 
+    test('leaves the file another process is compacting into alone', () async {
+      final TrendStore store = TrendStore(
+        tempDir,
+        retention: const TrendRetention(compactAfterBytes: 1),
+      );
+      final DateTime now = DateTime.utc(2026, 7, 30, 12, 3, 0);
+      await store.append(
+        'survival',
+        sample(ts: now, instance: 'survival', players: 1),
+      );
+      final File other = File('${store.fileFor('survival').path}.tmp')
+        ..writeAsStringSync('half written');
+
+      await store.compactIfNeeded('survival', now);
+
+      expect(other.readAsStringSync(), 'half written');
+      expect(await store.read('survival', now: now), hasLength(1));
+    });
+
     test(
       'rewrites the file with compaction survivors once over the threshold, and it rereads cleanly',
       () async {
@@ -684,10 +703,9 @@ void main() {
         await store.compactIfNeeded('survival', now);
 
         // No leftover temp file after the atomic rename.
-        expect(
-          File('${store.fileFor('survival').path}.tmp').existsSync(),
-          isFalse,
-        );
+        expect(tempDir.listSync().map((FileSystemEntity e) => e.path), <String>[
+          store.fileFor('survival').path,
+        ]);
 
         final List<MetricSample> survivors = await store.read(
           'survival',

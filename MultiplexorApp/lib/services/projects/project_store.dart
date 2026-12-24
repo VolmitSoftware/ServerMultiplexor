@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'project_admission.dart';
 import 'project_build_limits.dart';
@@ -322,6 +321,22 @@ class ProjectStore {
     }
   }
 
+  /// The sources a target has retained artifacts from, as
+  /// [ProjectSource.key]s.
+  List<String> retainedSources(String project, String target) {
+    Directory root = Directory(p.join(workDirectory.path, 'artifacts'));
+    if (!root.existsSync()) return <String>[];
+    return <String>[
+      for (Directory folder in root.listSync().whereType<Directory>())
+        if (projectSourceFolderParts(p.basename(folder.path)) case (
+          String owner,
+          String source,
+        ) when owner == project)
+          if (File(p.join(folder.path, target, _artifactRecord)).existsSync())
+            source,
+    ]..sort();
+  }
+
   /// Catalog targets with kept build outputs from their project's selected
   /// source, as `project:target`. Checks only that the record exists, so the
   /// dashboard can poll it.
@@ -359,7 +374,8 @@ class ProjectStore {
 
   /// Replaces the retained outputs of a target built from [source] with
   /// [artifacts], each naming its built file as `source`. Returns the records
-  /// pointing at the copies, each carrying the source as `buildSource`.
+  /// pointing at the copies, each carrying the source as `buildSource`. A
+  /// file that no longer matches its given `sha256` leaves the old ones.
   Future<List<Map<String, Object?>>> retainArtifacts(
     String project,
     String target, {
@@ -367,6 +383,7 @@ class ProjectStore {
     required String fingerprint,
     required List<Map<String, Object?>> artifacts,
     ProjectSource source = const ProjectSource.workingTree(),
+    bool untested = false,
   }) async {
     Directory retained = artifactDirectory(project, target, source: source.key);
     Directory staging = Directory(
@@ -382,13 +399,18 @@ class ProjectStore {
           throw StateError('Artifact filename collision: $name');
         }
         await output.copy(staged.path);
+        String hash = await projectFileHash(staged);
+        if ((artifact['sha256'] ?? hash) != hash) {
+          throw FileSystemException('Artifact changed', output.path);
+        }
         records.add(<String, Object?>{
           for (MapEntry<String, Object?> entry in artifact.entries)
             if (entry.key != 'source') entry.key: entry.value,
           'file': p.join(retained.path, name),
-          'sha256': await projectFileHash(staged),
+          'sha256': hash,
           'size': staged.lengthSync(),
           'buildSource': source.toJson(),
+          if (untested) 'untested': true,
         });
       }
       projectAtomicJson(
@@ -400,6 +422,7 @@ class ProjectStore {
           'runId': runId,
           'fingerprint': fingerprint,
           'source': source.toJson(),
+          if (untested) 'untested': true,
           'retainedAt': DateTime.now().toUtc().toIso8601String(),
           'artifacts': records,
         },
@@ -580,6 +603,7 @@ class ProjectStore {
           }
         }
       }
+      if (!runFile(previousId).existsSync()) continue;
       // A fresh copy: the store's cached records must not change in place.
       Map<String, Object?> previous = projectReadJson(runFile(previousId));
       for (Map<String, Object?> job in (previous['jobs'] as List<Object?>).map(
@@ -601,6 +625,8 @@ class ProjectStore {
       previous['status'] = previousId == cancelId ? 'cancelled' : 'interrupted';
       previous['finishedAt'] = DateTime.now().toUtc().toIso8601String();
       previous['error'] = 'Build worker heartbeat expired';
+      // `projects kill` can delete the record while its processes stop.
+      if (!runFile(previousId).existsSync()) continue;
       projectAtomicJson(runFile(previousId), previous);
     }
   }
@@ -726,9 +752,8 @@ class ProjectStore {
             run: 'scan',
             key: 'metadata:$candidate',
             ceiling: policy,
-            auto: policy.auto,
-            workers: 1,
-            memory: min(projectWorkerMemoryMiB, policy.memoryMiB),
+            cores: 1,
+            memoryMiB: projectWorkerMemoryMiB,
             build: (allocation) => readProjectDeclaration(
               allocation: allocation,
               sources: sourceRoot,
@@ -843,7 +868,7 @@ Future<BuildProject> readProjectDeclaration({
     arguments: <String>[
       '--no-daemon',
       '--console=plain',
-      ...allocation.gradleArguments(directory, const []),
+      ...allocation.gradleArguments(projectJvm: projectJvmArguments(directory)),
       '--init-script',
       init.path,
       '-q',

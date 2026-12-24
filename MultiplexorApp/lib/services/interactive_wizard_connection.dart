@@ -36,7 +36,7 @@ final class RemoteConnectionForm {
     required this.save,
     this.terminal = const DartProjectTerminal(),
     MonitorTheme? theme,
-  }) : theme = theme ?? Ui.theme;
+  }) : theme = theme ?? PromptLayer.current?.theme ?? Ui.theme;
 
   final List<PterodactylProfile> profiles;
   final RemoteConnectionAction<void> test;
@@ -399,8 +399,7 @@ final class RemoteConnectionForm {
     } else {
       final inner = math.min(width - 4, 96);
       final left = (width - inner) ~/ 2;
-      final tall = height >= 16;
-      final stride = ((height - (tall ? 11 : 8)) ~/ _fields.length).clamp(1, 3);
+      final stride = ((height - 9) ~/ _fields.length).clamp(1, 3);
       void line(String text, {String? background}) {
         rows.add(
           ' ' * (modal ? 0 : left) +
@@ -434,8 +433,8 @@ final class RemoteConnectionForm {
           line(text, background: active ? theme.selectionBar : theme.panel);
         }
       }
-      final actionRows = tall ? 3 : 1;
-      while (rows.length < height - actionRows - (modal ? 5 : 4) - offset) {
+      final int gap = height >= 16 ? 1 : 0;
+      while (rows.length < height - (modal ? 6 : 5) - gap - offset) {
         rows.add('');
       }
       line(theme.paint(_safeRemoteText(_hint()), theme.muted));
@@ -458,6 +457,7 @@ final class RemoteConnectionForm {
                 _ => 'Back',
               }
             : item.label;
+        if (theme.primaryButton.isNotEmpty) return text;
         return item == focused ? '${theme.glyphs.selector} $text' : '  $text';
       }
 
@@ -469,26 +469,16 @@ final class RemoteConnectionForm {
         ])
           ButtonSpec(id: item.name, label: actionLabel(item), enabled: !_busy),
       ];
-      final actions = layoutActions(
+      final actions = layoutChips(
         buttons: buttons,
         width: inner,
         theme: theme,
-        tall: tall,
-        showShortcuts: false,
         primaryId: _focus.field ? 'save' : _focus.name,
         pressedId: _pressed?.name,
       );
-      for (final row in actions) {
-        _hits[rows.length] = [
-          for (final span in row.spans)
-            ButtonSpan(
-              id: span.id,
-              colStart: left + span.colStart,
-              colEnd: left + span.colEnd,
-            ),
-        ];
-        line(row.row);
-      }
+      _hits[rows.length] = shiftSpans(actions.spans, left);
+      line(actions.row);
+      if (gap > 0) rows.add('');
       line(theme.paint('Tab next    Enter select    Esc back', theme.muted));
     }
     final bodyHeight = modal ? height - 2 : height;

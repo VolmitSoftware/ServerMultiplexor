@@ -6,11 +6,14 @@ import 'dart:async';
 import 'dart:io';
 
 import 'prompt/flow_notice.dart';
+import 'prompt/line_editor.dart';
 import 'prompt/line_input.dart';
 import 'prompt/menu.dart';
+import 'prompt/prompt_card.dart';
 import 'prompt/prompt_layer.dart';
-import 'terminal/panel.dart';
 import 'terminal/ansi.dart';
+import 'terminal/button.dart';
+import 'terminal/panel.dart';
 import 'terminal/term_events.dart';
 import 'terminal/term_io.dart';
 import 'terminal/theme.dart';
@@ -99,9 +102,38 @@ class Ui {
     contextLine('   ${theme.paint(message, theme.muted)}');
   }
 
-  /// Ends a flow without a key press: [message] is shown on the dashboard
-  /// the flow returns to.
-  static void report(String message) => FlowNotice.post(message);
+  /// Ends a step without a key press: [message] is shown by the menu or the
+  /// dashboard the flow returns to.
+  static void report(String message) {
+    PromptLayer.current?.note(message);
+    FlowNotice.post(message);
+  }
+
+  /// Opens [menu] and runs [act] on its answer. Backing out of a prompt inside
+  /// [act] opens the menu again; backing out of the menu itself leaves.
+  static Future<R> branch<T, R>(
+    Future<T> Function() menu,
+    Future<R> Function(T choice) act,
+  ) async {
+    while (true) {
+      final T choice = await menu();
+      try {
+        return await act(choice);
+      } on PromptBackNavigation {
+        continue;
+      }
+    }
+  }
+
+  /// Runs what one row of a menu does. Backing out of a prompt inside it
+  /// returns null, so the menu can open again instead of the flow ending.
+  static Future<T?> step<T>(Future<T> Function() flow) async {
+    try {
+      return await flow();
+    } on PromptBackNavigation {
+      return null;
+    }
+  }
 
   /// Announces a long-running step before streamed command output.
   static void doing(String message) {
@@ -116,18 +148,8 @@ class Ui {
     return TermIo.instance.shielded(operation);
   }
 
-  static const List<String> _spinnerFrames = <String>[
-    '⠋',
-    '⠙',
-    '⠹',
-    '⠸',
-    '⠼',
-    '⠴',
-    '⠦',
-    '⠧',
-    '⠇',
-    '⠏',
-  ];
+  static List<String> get _spinnerFrames =>
+      (theme.glyphs.isAscii ? r'|/-\' : '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏').split('');
 
   /// Runs silent background work shielded while animating a spinner next to
   /// [message]. Only for operations that do not write to stdout themselves
@@ -143,11 +165,12 @@ class Ui {
     final TermIo io = TermIo.instance;
     final dialog = PromptLayer.current?.dialog(consume: false);
     io.hideCursor();
+    final List<String> frames = _spinnerFrames;
     int frame = 0;
     final Timer timer = Timer.periodic(const Duration(milliseconds: 80), (
       Timer _,
     ) {
-      final String glyph = _spinnerFrames[frame % _spinnerFrames.length];
+      final String glyph = frames[frame % frames.length];
       frame++;
       if (dialog != null) {
         dialog.draw(
@@ -155,7 +178,13 @@ class Ui {
             title: 'Working',
             width: PromptDialog.cardWidth(io.terminalColumns),
             theme: theme,
-            content: ['', theme.paint('$glyph  $message', theme.accent), ''],
+            emphasis: PanelEmphasis.active,
+            content: <String>[
+              '',
+              '${theme.paint(glyph, theme.accent)}  '
+                  '${theme.paint(message, theme.text)}',
+              '',
+            ],
           ),
         );
         return;
@@ -180,63 +209,50 @@ class Ui {
     }
   }
 
-  /// Waits for any key (Enter/Space/click). Drains stale input first so a
-  /// key pressed during preceding work cannot skip the pause.
-  static Future<void> pause({
-    String message = 'any key to continue · esc back',
-  }) async {
+  /// Waits for any key. Drains stale input first so a key pressed during
+  /// preceding work cannot skip the pause.
+  static Future<void> pause() async {
     if (!hasTerminal) {
+      return;
+    }
+    final PromptDialog? dialog = PromptLayer.current?.dialog();
+    if (dialog != null && dialog.messages.isNotEmpty) {
+      try {
+        readResultCard(dialog);
+      } on TermInputUnavailable {
+        return;
+      }
       return;
     }
     final TermIo io = TermIo.instance;
     io.drainInput();
-    final String text = Ansi.clipVisible(message, io.terminalColumns - 4);
-    final dialog = PromptLayer.current?.dialog();
-    final popup = dialog != null && dialog.messages.isNotEmpty;
-    if (!popup) stdout.write('   ${theme.paint(text, theme.muted)}');
+    final String keys = renderKeyHints(
+      const <(String, String)>[('Enter', 'Continue'), ('Esc', 'Back')],
+      io.terminalColumns - 4,
+      theme,
+      gap: '   ',
+    );
+    stdout.write('   $keys');
     io.setRawMode(true);
     io.hideCursor();
     try {
-      int columns = 0, lines = 0;
       while (true) {
-        if (popup &&
-            (columns != io.terminalColumns || lines != io.terminalLines)) {
-          columns = io.terminalColumns;
-          lines = io.terminalLines;
-          dialog.draw(
-            renderPanel(
-              title: 'Result',
-              theme: theme,
-              width: PromptDialog.cardWidth(columns),
-              content: [
-                '',
-                ...dialog.notes(columns),
-                '',
-                theme.paint(message, theme.muted),
-              ],
-            ),
-          );
-        }
-        final event = popup
-            ? io.readEventTimeout(const Duration(milliseconds: 200))
-            : io.readEvent();
-        if (event == null) continue;
+        final TermEvent event = io.readEvent();
         switch (event.kind) {
           case TermEventKind.ctrlC:
-            io.restoreTerminal();
-            stdout.writeln();
-            exit(130);
           case TermEventKind.escape:
-            if (!popup) stdout.write('\r${Ansi.eraseLine}');
+            stdout.write('\r${Ansi.eraseLine}');
             throw const PromptBackNavigation();
           case TermEventKind.mouseDown:
+          case TermEventKind.mouseUp:
+          case TermEventKind.mouseMove:
           case TermEventKind.wheelUp:
           case TermEventKind.wheelDown:
           case TermEventKind.unknown:
           case TermEventKind.cursorReport:
             continue;
           default:
-            if (!popup) stdout.write('\r${Ansi.eraseLine}');
+            stdout.write('\r${Ansi.eraseLine}');
             return;
         }
       }
@@ -246,7 +262,6 @@ class Ui {
       io.setRawMode(false);
       stdout.writeln();
     } finally {
-      dialog?.close();
       io.showCursor();
       io.setRawMode(false);
     }
@@ -275,80 +290,69 @@ class Ui {
     return options[index];
   }
 
-  /// Checkbox-style multi-select with explicit bulk controls.
-  ///
-  /// Enter or Space toggles an item. Select All and Deselect All are kept as
-  /// ordinary mouse/keyboard-accessible rows, and Done returns the selected
-  /// option indexes in source order.
+  /// Checkbox-style multi-select: Space or a click toggles a row, `a` toggles
+  /// every row in view and Enter accepts. Returns the checked option indexes.
   static Future<Set<int>> checklist(
     String title,
     List<String> options, {
     Set<int> initiallySelected = const <int>{},
   }) async {
+    const int done = -1;
     final Set<int> selected = <int>{
       for (final int index in initiallySelected)
         if (index >= 0 && index < options.length) index,
     };
-    int initialIndex = 0;
+    void toggle(int index) {
+      if (!selected.remove(index)) selected.add(index);
+    }
+
+    List<MenuEntry<int>> entries() => <MenuEntry<int>>[
+      for (final (int index, String option) in options.indexed)
+        MenuEntry<int>(option, value: index, checked: selected.contains(index)),
+      // Piped input has no Enter key of its own to finish with.
+      if (!hasTerminal) const MenuEntry<int>('Done', value: done),
+    ];
+    String footer() => '${selected.length} of ${options.length} selected';
 
     while (true) {
-      final List<MenuEntry<int>> entries = <MenuEntry<int>>[
-        for (int index = 0; index < options.length; index++)
-          MenuEntry<int>(
-            '${selected.contains(index) ? '[x]' : '[ ]'} ${options[index]}',
-            value: index,
-          ),
-        const MenuEntry<int>.separator('selection'),
-        const MenuEntry<int>('Select All', value: -1, shortcut: 'a'),
-        const MenuEntry<int>('Deselect All', value: -2, shortcut: 'x'),
-        const MenuEntry<int>('Done', value: -3, shortcut: 'd'),
-      ];
-      final int action = await menuSelect<int>(
+      final int answer = await menuSelect<int>(
         title,
-        entries,
-        initialIndex: initialIndex,
+        entries(),
         echoSelection: false,
-        hint: 'Space  Toggle    d  Done    Esc  Back',
-        footer: '${selected.length} of ${options.length} selected',
-        // Reopened after every toggle: keys typed meanwhile are meant for it.
-        discardPendingInput: false,
-        onActionKey: (String rawChar, MenuEntry<int> highlighted) =>
-            rawChar == ' ' ? highlighted.value : null,
+        acceptLabel: 'Done',
+        keys: const <MenuKey>[
+          (char: ' ', key: 'Space', label: 'Toggle'),
+          (char: 'a', key: 'a', label: 'All'),
+        ],
+        footer: footer(),
+        onKey: (String key, int index, List<int> listed) {
+          if (key == ' ') {
+            toggle(index);
+          } else if (key.toLowerCase() == 'a') {
+            if (selected.containsAll(listed)) {
+              selected.removeAll(listed);
+            } else {
+              selected.addAll(listed);
+            }
+          } else {
+            return null;
+          }
+          return (entries: entries(), footer: footer());
+        },
       );
-
-      if (action == -3) {
-        _inputAccepted(title, '${selected.length} selected');
-        return Set<int>.unmodifiable(selected);
-      }
-      if (action == -1) {
-        selected.addAll(<int>[
-          for (int index = 0; index < options.length; index++) index,
-        ]);
-        initialIndex = options.length + 1;
-        continue;
-      }
-      if (action == -2) {
-        selected.clear();
-        initialIndex = options.length + 2;
-        continue;
-      }
-      if (action >= 0 && action < options.length) {
-        selected.contains(action)
-            ? selected.remove(action)
-            : selected.add(action);
-        initialIndex = action;
-      }
+      if (hasTerminal || answer == done) break;
+      toggle(answer);
     }
+    _inputAccepted(title, '${selected.length} selected');
+    return Set<int>.unmodifiable(selected);
   }
 
-  static String _inputPrompt(String message, {String? hint}) {
+  static String _inputPrompt(String message) {
     final MonitorTheme theme = Ui.theme;
-    final String hintPart = hint == null || hint.isEmpty
-        ? ''
-        : ' ${theme.paint('($hint)', theme.muted)}';
     return '${theme.paint('?', '${theme.bold}${theme.accent}')} '
-        '${theme.paint(message, '${theme.bold}${theme.text}')}'
-        '$hintPart ${theme.paint(theme.glyphs.selector, theme.accent)} ';
+        '${theme.paint(message, '${theme.bold}${theme.text}')} '
+        '${theme.paint('(esc back)', theme.muted)} '
+        '${theme.paint(theme.glyphs.selector, theme.accent)} ';
   }
 
   static void _inputAccepted(
@@ -366,194 +370,136 @@ class Ui {
     );
   }
 
-  /// Line input with optional default and validation. Escape goes back.
+  /// Line input that opens with [initialValue] in the field, ready to edit or
+  /// clear. An answer [validator] rejects stays in the field with
+  /// [validationMessage] under it. Escape goes back.
   static Future<String> input(
     String prompt, {
-    String? defaultValue,
+    String initialValue = '',
     bool Function(String)? validator,
     String? validationMessage,
   }) async {
+    if (hasTerminal) {
+      final String value = _readTerminalLine(
+        prompt,
+        initial: initialValue,
+        validate: _lineValidator(validator, validationMessage),
+      ).trim();
+      _inputAccepted(prompt, value);
+      return value;
+    }
     while (true) {
-      String? raw;
-      if (hasTerminal) {
-        raw = _readTerminalLine(prompt, defaultValue: defaultValue);
-      } else {
-        stdout.write(
-          defaultValue == null || defaultValue.isEmpty
-              ? '$prompt: '
-              : '$prompt [$defaultValue]: ',
-        );
-        try {
-          raw = stdin.readLineSync();
-        } catch (_) {
-          raw = null;
-        }
-        if (raw == null) {
-          throw PromptInputUnavailable(
-            'stdin is not readable while waiting for input "$prompt"',
-          );
-        }
-      }
-
-      String value = raw.trim();
-      if (value.isEmpty && defaultValue != null) {
-        value = defaultValue;
-      }
-      if (validator == null || validator(value)) {
-        if (hasTerminal) {
-          _inputAccepted(prompt, value);
-        }
-        return value;
-      }
+      stdout.write(
+        initialValue.isEmpty ? '$prompt: ' : '$prompt [$initialValue]: ',
+      );
+      final String typed = _readPipedLine(prompt).trim();
+      final String value = typed.isEmpty ? initialValue : typed;
+      if (validator == null || validator(value)) return value;
       warn(validationMessage ?? 'Invalid input');
     }
   }
 
   /// Masked line input for secrets like PINs. Renders one '*' per character.
-  /// Enter submits, Backspace deletes the last character, Escape backs out.
-  static Future<String> secret(String prompt) async {
-    if (!hasTerminal) {
+  static Future<String> secret(
+    String prompt, {
+    bool Function(String)? validator,
+    String? validationMessage,
+  }) async {
+    if (hasTerminal) {
+      final String value = _readTerminalLine(
+        prompt,
+        masked: true,
+        validate: _lineValidator(validator, validationMessage),
+      ).trim();
+      _inputAccepted(prompt, '•' * value.runes.length);
+      return value;
+    }
+    while (true) {
       stdout.write('$prompt: ');
-      try {
-        final String? value = stdin.readLineSync();
-        if (value != null) return value.trim();
-      } catch (_) {
-        throw PromptInputUnavailable(
-          'stdin is not readable while waiting for "$prompt"',
-        );
-      }
+      final String value = _readPipedLine(prompt).trim();
+      if (validator == null || validator(value)) return value;
+      warn(validationMessage ?? 'Invalid input');
+    }
+  }
+
+  static String? Function(String)? _lineValidator(
+    bool Function(String)? validator,
+    String? message,
+  ) => validator == null
+      ? null
+      : (String text) =>
+            validator(text.trim()) ? null : message ?? 'Invalid input';
+
+  static String _readPipedLine(String prompt) {
+    String? line;
+    try {
+      line = stdin.readLineSync();
+    } on Exception {
+      line = null;
+    }
+    if (line == null) {
       throw PromptInputUnavailable(
         'stdin is not readable while waiting for "$prompt"',
       );
     }
-
-    final String value = _readTerminalLine(prompt, masked: true);
-    _inputAccepted(prompt, '•' * value.runes.length);
-    return value;
+    return line;
   }
 
   static String _readTerminalLine(
     String prompt, {
-    String? defaultValue,
+    String initial = '',
+    String? Function(String)? validate,
     bool masked = false,
   }) {
-    final TermIo io = TermIo.instance;
-    io.disableMouse();
-    io.drainInput();
-    final String hint = <String>[
-      if (defaultValue != null && defaultValue.isNotEmpty) defaultValue,
-      'esc back',
-    ].join(' · ');
-    final dialog = PromptLayer.current?.dialog(
-      extra: [
-        prompt,
-        if (defaultValue != null && defaultValue.isNotEmpty)
-          'Default  $defaultValue',
-      ],
-    );
+    final PromptDialog? dialog = PromptLayer.current?.dialog(question: prompt);
     if (dialog != null) {
-      io.setRawMode(true);
-      int columns = 0, lines = 0;
-      List<String> current = const [];
-      int position = 0;
-      void draw(List<String> characters, int cursor) {
-        current = characters;
-        position = cursor;
-        columns = io.terminalColumns;
-        lines = io.terminalLines;
-        final width = PromptDialog.cardWidth(columns);
-        final room = (width - 6).clamp(1, width);
-        final view = promptFieldView(
-          characters,
-          cursor: cursor,
-          width: room,
-          masked: masked,
-        );
-        final notes = dialog.notes(columns);
-        final field = theme.surface(
-          ' ${Ansi.padVisible(view.text, room)} ',
-          theme.selectionBar,
-        );
-        final card = renderPanel(
-          title: masked ? 'Secure input' : 'Input',
-          theme: theme,
-          width: width,
-          emphasis: PanelEmphasis.active,
-          content: [
-            ...notes,
-            '',
-            field,
-            '',
-            theme.paint('Enter  Accept    Esc  Back', theme.muted),
-          ],
-        );
-        dialog.draw(
-          card,
-          cursorRow: notes.length + 2,
-          cursorColumn: 3 + Ansi.visibleLength(view.text) - view.back,
-        );
-      }
-
       try {
-        return readPromptLine(
-          readEvent: () {
-            while (true) {
-              if (columns != io.terminalColumns || lines != io.terminalLines) {
-                draw(current, position);
-              }
-              final event = io.readEventTimeout(
-                const Duration(milliseconds: 200),
-              );
-              if (event == null) continue;
-              if (columns != io.terminalColumns || lines != io.terminalLines) {
-                draw(current, position);
-              }
-              if (!dialog.needsResize ||
-                  event.kind == TermEventKind.escape ||
-                  event.kind == TermEventKind.ctrlC) {
-                return event;
-              }
-            }
-          },
-          redraw: draw,
-          onInterrupt: () {
-            io.restoreTerminal();
-            exit(130);
-          },
+        return readLineCard(
+          dialog,
+          prompt,
+          initial: initial,
+          validate: validate,
+          masked: masked,
         );
       } on TermInputUnavailable {
         throw PromptInputUnavailable(
           'stdin is not readable while waiting for "$prompt"',
         );
-      } finally {
-        dialog.close();
-        io.showCursor();
-        io.setRawMode(false);
       }
     }
+    final TermIo io = TermIo.instance;
+    io.disableMouse();
+    io.drainInput();
     // Keep the field on its own line. Long URLs and pasted keys scroll within
     // it instead of wrapping over the prompt or requiring cursor reports.
-    stdout.writeln(_inputPrompt(prompt, hint: hint));
+    stdout.writeln(_inputPrompt(prompt));
     io.setRawMode(true);
     io.showCursor();
     try {
       return readPromptLine(
+        initial: initial,
+        validate: validate,
         readEvent: io.readEvent,
-        redraw: (List<String> characters, int cursor) {
+        redraw: (LineEditor line, String? error) {
+          if (error != null) {
+            stdout.write(
+              '\r${Ansi.eraseLine}  ${theme.paint(error, theme.danger)}\r\n',
+            );
+          }
           final ({String text, int back}) view = promptFieldView(
-            characters,
-            cursor: cursor,
+            line.characters,
+            cursor: line.cursor,
             width: (io.terminalColumns - 4).clamp(1, 10000),
             masked: masked,
           );
-          final field = '  ${view.text}';
-          final padded = theme.panel.isEmpty
+          final String field = '  ${view.text}';
+          final String padded = theme.panel.isEmpty
               ? field
               : Ansi.padVisible(
                   field,
                   (io.terminalColumns - 1).clamp(1, 10003),
                 );
-          final back =
+          final int back =
               view.back +
               Ansi.visibleLength(padded) -
               Ansi.visibleLength(field);
@@ -561,11 +507,6 @@ class Ui {
             '\r${Ansi.eraseLine}${theme.surface(padded, theme.panel)}',
           );
           if (back > 0) stdout.write('\x1B[${back}D');
-        },
-        onInterrupt: () {
-          io.restoreTerminal();
-          stdout.writeln();
-          exit(130);
         },
       );
     } on TermInputUnavailable {
@@ -604,24 +545,21 @@ class Ui {
       return value == 'y' || value == 'yes';
     }
 
-    final layer = PromptLayer.current;
-    if (layer != null &&
-        layer.dialog(extra: [prompt], consume: false) != null) {
-      layer.note(prompt);
-      final answer = await menuSelect<bool>(
-        destructive ? 'Confirm action' : 'Confirm',
-        [
-          MenuEntry(
-            'Yes',
-            value: true,
-            shortcut: 'y',
-            labelColor: destructive ? theme.crit : null,
-          ),
-          const MenuEntry('No', value: false, shortcut: 'n'),
-        ],
-        echoSelection: false,
-        initialIndex: defaultValue ? 0 : 1,
-      );
+    final PromptDialog? dialog = PromptLayer.current?.dialog(question: prompt);
+    if (dialog != null) {
+      final bool answer;
+      try {
+        answer = readConfirmCard(
+          dialog,
+          prompt,
+          defaultValue: defaultValue,
+          destructive: destructive,
+        );
+      } on TermInputUnavailable {
+        throw PromptInputUnavailable(
+          'stdin is not readable while waiting for confirmation "$prompt"',
+        );
+      }
       _inputAccepted(
         prompt,
         answer ? 'yes' : 'no',
@@ -629,7 +567,6 @@ class Ui {
       );
       return answer;
     }
-    layer?.clear();
     final TermIo io = TermIo.instance;
     io.drainInput();
     // Button-style chips: the default answer is a filled key, the other
@@ -678,13 +615,10 @@ class Ui {
           case TermEventKind.enter:
             return finish(defaultValue);
           case TermEventKind.escape:
+          case TermEventKind.ctrlC:
             io.setRawMode(false);
             stdout.write(erase);
             throw const PromptBackNavigation();
-          case TermEventKind.ctrlC:
-            io.restoreTerminal();
-            stdout.writeln();
-            exit(130);
           case TermEventKind.char:
             final String char = event.char.toLowerCase();
             if (char == 'y') {

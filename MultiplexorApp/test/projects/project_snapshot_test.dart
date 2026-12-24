@@ -279,6 +279,25 @@ void main() {
     );
   });
 
+  test('a file edited before its snapshot is reported', () async {
+    final Directory source = Directory(p.join(fixture.path, 'source'))
+      ..createSync();
+    final File main = File(p.join(source.path, 'Main.java'))
+      ..writeAsStringSync('captured');
+    final ProjectSourceTree tree = await indexProjectSources(source.path);
+    expect(projectSourcesChanged(tree), isFalse);
+    main.writeAsStringSync('edited after capture');
+    expect(projectSourcesChanged(tree), isTrue);
+    await expectLater(
+      snapshotProjectSources(
+        tree,
+        Directory(p.join(fixture.path, 'snapshots')),
+        <String>['Main.java'],
+      ),
+      throwsA(isA<ProjectSourceChangedException>()),
+    );
+  });
+
   test('cached hashes are reused while size and timestamp match', () async {
     Directory source = Directory(p.join(fixture.path, 'source'))..createSync();
     File file = File(p.join(source.path, 'Main.java'))
@@ -316,6 +335,64 @@ void main() {
       syncProjectTree(tree, p.join(fixture.path, 'workspace')),
       throwsA(isA<FileSystemException>()),
     );
+  });
+
+  test('only build files count as definitions', () {
+    for (String path in <String>[
+      'build.gradle',
+      'settings.gradle.kts',
+      'gradle.properties',
+      'adapters/fabric/gradle.properties',
+      'gradle/libs.versions.toml',
+      'catalogs/tools.versions.toml',
+      'gradle/targets.json',
+      'gradle/minecraft-versions/26.3.json',
+      'gradle/gradle-daemon-jvm.properties',
+      'gradle/wrapper/gradle-wrapper.properties',
+      'adapters/fabric/gradle/wrapper/gradle-wrapper.properties',
+      'buildSrc/src/main/groovy/Plugin.groovy',
+      'buildSrc/src/main/resources/names.json',
+      'build-logic/settings.gradle',
+      'build-logic/gradle/libs.versions.toml',
+      'build-logic/src/main/kotlin/java-rules.gradle.kts',
+    ]) {
+      expect(projectDefinitionFile(path), isTrue, reason: path);
+    }
+    for (String path in <String>[
+      'src/main/resources/lang/en_US.toml',
+      'src/main/resources/pack/biomes/frogs.json',
+      'src/main/resources/log4j2.properties',
+      'src/main/resources/gradle/help.json',
+      'core/schema/gloss.schema.json',
+      'package.json',
+      'src/main/java/Main.java',
+    ]) {
+      expect(projectDefinitionFile(path), isFalse, reason: path);
+    }
+  });
+
+  test('data files the declaration names count as definitions', () async {
+    Directory source = Directory(p.join(fixture.path, 'source'));
+    void write(String path, String content) => File(p.join(source.path, path))
+      ..createSync(recursive: true)
+      ..writeAsStringSync(content);
+    write(
+      'gradle/multiplexor.gradle',
+      "file('src/main/resources/native-targets.properties')",
+    );
+    write('src/main/resources/native-targets.properties', 'versions=26.3');
+    write('src/main/resources/other.properties', 'name=first');
+    Future<String> hash() async {
+      ProjectSourceTree tree = await indexProjectSources(source.path);
+      expect(tree.definitionHash, await projectDefinitionHash(source));
+      return tree.definitionHash;
+    }
+
+    String before = await hash();
+    write('src/main/resources/other.properties', 'name=second');
+    expect(await hash(), before);
+    write('src/main/resources/native-targets.properties', 'versions=26.4');
+    expect(await hash(), isNot(before));
   });
 
   test('definition hashes match the build files of a copied tree', () async {

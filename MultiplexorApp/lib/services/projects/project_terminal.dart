@@ -13,6 +13,20 @@ abstract interface class ProjectTerminal {
   void restore();
 }
 
+/// Paces redraws while the pointer moves, which it reports faster than frames
+/// can be drawn.
+class ProjectFramePace {
+  final Stopwatch _sinceFrame = Stopwatch()..start();
+  bool _moving = false;
+
+  bool get due => !_moving || _sinceFrame.elapsedMilliseconds >= 30;
+
+  void drawn() => _sinceFrame.reset();
+
+  void read(TermEvent? event) =>
+      _moving = event?.kind == TermEventKind.mouseMove;
+}
+
 class DartProjectTerminal implements ProjectTerminal {
   const DartProjectTerminal();
 
@@ -31,7 +45,7 @@ class DartProjectTerminal implements ProjectTerminal {
     _io.setRawMode(true);
     stdout.write('\x1B[?1049h');
     _io.altScreenActive = true;
-    _io.enableMouse();
+    _io.enableMouse(hover: true);
     _io.drainInput();
     _io.hideCursor();
   }

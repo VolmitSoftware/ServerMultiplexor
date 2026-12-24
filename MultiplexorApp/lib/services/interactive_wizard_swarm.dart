@@ -94,7 +94,7 @@ extension _SwarmWizard on InteractiveWizard {
     }
     final String origin = await Ui.input(
       'Origin x,y,z',
-      defaultValue: '0,80,0',
+      initialValue: '0,80,0',
       validator: (String value) {
         try {
           GameplaySwarmSettings.parse(
@@ -245,7 +245,7 @@ extension _SwarmWizard on InteractiveWizard {
     int maximum,
   ) => Ui.input(
     label,
-    defaultValue: '$fallback',
+    initialValue: '$fallback',
     validator: (String value) {
       final int? number = RegExp(r'^\d+$').hasMatch(value)
           ? int.tryParse(value)

@@ -106,6 +106,7 @@ String projectJobState(Map<String, Object?> job) {
   if (job['deliveryStatus'] == 'running') return 'delivering';
   String status = projectText(job['status']);
   if (status.isEmpty) return 'not built';
+  if (status == 'running' && job['paused'] == true) return 'paused';
   if (status != 'succeeded') return status;
   if ((job['deliveryWarning'] ?? job['deliveryError']) != null) {
     return 'undelivered';
@@ -159,7 +160,7 @@ class ProjectRunTally {
       total++;
       String state = projectJobState(job);
       String result = switch (state) {
-        'preparing' || 'delivering' => 'running',
+        'preparing' || 'delivering' || 'paused' => 'running',
         'blocked' || 'interrupted' => 'failed',
         'undelivered' => job['reusedFrom'] != null ? 'reused' : 'built',
         _ => state,
@@ -309,6 +310,10 @@ class ProjectBuildOptions {
   /// Whether a target with unchanged sources skips Gradle and serves its
   /// last jars.
   bool reuse;
+
+  /// Leaves Gradle's Test tasks out. Not saved: a switch forgotten in an
+  /// earlier session would ship untested jars.
+  bool skipTests = false;
   String packaging;
 
   Map<String, Object?> toJson() => <String, Object?>{
@@ -360,10 +365,14 @@ class ProjectDashboardRow {
     final allocation = job['allocation'];
     if (allocation is! Map<String, Object?>) return const [];
     return [
-      '${allocation['workers']} workers · ${allocation['memoryMiB']} MiB reserved',
-      'Gradle heap ${allocation['daemonHeapMiB']} MiB · fork heap ${allocation['forkHeapMiB']} MiB · ${allocation['testForks']} test forks',
+      '${allocation['workers']} cores · ${allocation['reservedMiB']} MiB reserved',
+      'Up to ${allocation['daemonHeapMiB']} MiB for Gradle · ${allocation['testForks']} test JVMs with ${allocation['forkHeapMiB']} MiB each',
       if (job['peakMemoryMiB'] case final int peak)
-        'Peak process-tree memory $peak MiB',
+        <String>[
+          if (job['typicalCores'] case final num cores)
+            'Used ${cores.toStringAsFixed(1)} cores',
+          'peak $peak MiB',
+        ].join(' · '),
     ];
   }
 
@@ -387,9 +396,10 @@ class ProjectDashboardRow {
   /// a finished one's jars went; then the source it was built from when that
   /// is not the working tree.
   String get detail => <String>[
+    if (job['untested'] == true) 'untested',
     switch (displayStatus) {
       'queued' => waiting,
-      'preparing' || 'running' || 'delivering' => task,
+      'preparing' || 'running' || 'paused' || 'delivering' => task,
       'built' || 'reused' || 'undelivered' => delivery.text,
       'not built' => '',
       _ => projectText((job['error']?.toString() ?? '').split('\n').first),

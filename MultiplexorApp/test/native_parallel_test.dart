@@ -207,69 +207,61 @@ void main() {
     skip: Platform.isWindows ? 'Mocks the tmux backend' : false,
   );
 
-  test(
-    'failed launches release reservations for a later batch',
-    () async {
-      await create('a');
-      File(
-        p.join(consumerRoot, 'instances', 'a', 'server.properties'),
-      ).writeAsStringSync(
-        'enable-rcon=true\nrcon.port=invalid\n',
-        mode: FileMode.append,
-      );
-      failStart = true;
-      final CapturedResult first = await service.execute(<String>[
-        'instance',
-        'bulk',
-        'start',
-        'a',
-      ], stream: false);
-      expect(first.exitCode, 1);
-      final Set<int> failedPorts = assigned.single;
-      failStart = false;
-      final CapturedResult second = await service.execute(<String>[
-        'instance',
-        'bulk',
-        'start',
-        'a',
-      ], stream: false);
-      expect(second.exitCode, 0, reason: second.stderr);
-      expect(assigned.last, failedPorts);
-    },
-    skip: Platform.isWindows ? 'Mocks the tmux backend' : false,
-  );
+  test('failed launches release reservations for a later batch', () async {
+    await create('a');
+    File(
+      p.join(consumerRoot, 'instances', 'a', 'server.properties'),
+    ).writeAsStringSync(
+      'enable-rcon=true\nrcon.port=invalid\n',
+      mode: FileMode.append,
+    );
+    failStart = true;
+    final CapturedResult first = await service.execute(<String>[
+      'instance',
+      'bulk',
+      'start',
+      'a',
+    ], stream: false);
+    expect(first.exitCode, 1);
+    final Set<int> failedPorts = assigned.single;
+    failStart = false;
+    final CapturedResult second = await service.execute(<String>[
+      'instance',
+      'bulk',
+      'start',
+      'a',
+    ], stream: false);
+    expect(second.exitCode, 0, reason: second.stderr);
+    expect(assigned.last, failedPorts);
+  }, skip: Platform.isWindows ? 'Mocks the tmux backend' : false);
 
-  test(
-    'restart waits for each stop while different servers overlap',
-    () async {
-      for (final String name in <String>['a', 'b']) {
-        await create(name);
-        File(p.join(consumerRoot, 'state', 'runtime', '$name.log'))
-          ..createSync(recursive: true)
-          ..writeAsStringSync('[Server thread/INFO]: Done (1.0s)!');
-      }
-      sessions.addAll(<String>['mc-plugin-a', 'mc-plugin-b']);
-      holdStops = true;
-      stopObserved = Completer<void>();
-      final Future<CapturedResult> result = service.execute(<String>[
-        'instance',
-        'bulk',
-        'restart',
-        'a',
-        'b',
-      ], stream: false);
-      await stopObserved!.future.timeout(const Duration(seconds: 3));
-      expect(starts, isEmpty);
-      for (final Completer<void> gate in stops.values) {
-        gate.complete();
-      }
-      final CapturedResult output = await result;
-      expect(output.exitCode, 0, reason: output.stderr);
-      expect(starts.keys.toSet(), <String>{'mc-plugin-a', 'mc-plugin-b'});
-      expect(output.stdout, contains('2 succeeded, 0 skipped, 0 failed'));
-    },
-    skip: Platform.isWindows ? 'Mocks the tmux backend' : false,
-  );
+  test('restart waits for each stop while different servers overlap', () async {
+    for (final String name in <String>['a', 'b']) {
+      await create(name);
+      File(p.join(consumerRoot, 'state', 'runtime', '$name.log'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('[Server thread/INFO]: Done (1.0s)!');
+    }
+    sessions.addAll(<String>['mc-plugin-a', 'mc-plugin-b']);
+    holdStops = true;
+    stopObserved = Completer<void>();
+    final Future<CapturedResult> result = service.execute(<String>[
+      'instance',
+      'bulk',
+      'restart',
+      'a',
+      'b',
+    ], stream: false);
+    await stopObserved!.future.timeout(const Duration(seconds: 3));
+    expect(starts, isEmpty);
+    for (final Completer<void> gate in stops.values) {
+      gate.complete();
+    }
+    final CapturedResult output = await result;
+    expect(output.exitCode, 0, reason: output.stderr);
+    expect(starts.keys.toSet(), <String>{'mc-plugin-a', 'mc-plugin-b'});
+    expect(output.stdout, contains('2 succeeded, 0 skipped, 0 failed'));
+  }, skip: Platform.isWindows ? 'Mocks the tmux backend' : false);
 
   test('invalid concurrency rejects before any mutation', () async {
     await create('a');

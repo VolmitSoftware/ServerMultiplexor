@@ -159,67 +159,55 @@ void main() {
     timeout: const Timeout(Duration(minutes: 1)),
   );
 
-  test(
-    'invalid options exit 2 and cannot create an instance',
-    () async {
-      for (final List<String> args in <List<String>>[
-        <String>['instance', 'create', 'typo', '--isolate'],
-        <String>['server', 'create', 'missing', '--mc'],
-      ]) {
-        final ProcessResult result = await run(args);
-        expect(
-          result.exitCode,
-          2,
-          reason: '${result.stdout}\n${result.stderr}',
-        );
-        expect(result.stderr, contains('[ERROR]'));
-      }
-      final Directory instances = Directory(
-        p.join(root.path, 'consumers', 'plugin-consumers', 'instances'),
-      );
-      expect(instances.listSync(), isEmpty);
-    },
-    timeout: const Timeout(Duration(minutes: 1)),
-  );
+  test('invalid options exit 2 and cannot create an instance', () async {
+    for (final List<String> args in <List<String>>[
+      <String>['instance', 'create', 'typo', '--isolate'],
+      <String>['server', 'create', 'missing', '--mc'],
+    ]) {
+      final ProcessResult result = await run(args);
+      expect(result.exitCode, 2, reason: '${result.stdout}\n${result.stderr}');
+      expect(result.stderr, contains('[ERROR]'));
+    }
+    final Directory instances = Directory(
+      p.join(root.path, 'consumers', 'plugin-consumers', 'instances'),
+    );
+    expect(instances.listSync(), isEmpty);
+  }, timeout: const Timeout(Duration(minutes: 1)));
 
-  test(
-    'per-instance runtime tuning survives executable dispatch',
-    () async {
-      expect(
-        (await run(<String>[
-          'instance',
-          'create',
-          'demo',
-          '--isolated',
-        ])).exitCode,
-        0,
-      );
-      final ProcessResult set = await run(<String>[
-        'runtime',
-        'settings',
-        'set-heap',
-        '6G',
-        '--instance=demo',
-      ]);
-      expect(set.exitCode, 0, reason: '${set.stderr}');
-      final ProcessResult show = await run(<String>[
-        'runtime',
-        'settings',
-        'show',
-        '--instance',
+  test('per-instance runtime tuning survives executable dispatch', () async {
+    expect(
+      (await run(<String>[
+        'instance',
+        'create',
         'demo',
-      ]);
-      expect(show.exitCode, 0, reason: '${show.stderr}');
-      expect(show.stdout, contains('6G'));
-      expect(show.stdout, contains('demo'));
-      final ProcessResult defaults = await run(<String>[
-        'runtime',
-        'settings',
-        'show',
-      ]);
-      expect(defaults.exitCode, 0, reason: '${defaults.stderr}');
-      expect(defaults.stdout, contains('4G'));
-    },
-    timeout: const Timeout(Duration(minutes: 1)),
-  );
+        '--isolated',
+      ])).exitCode,
+      0,
+    );
+    final ProcessResult set = await run(<String>[
+      'runtime',
+      'settings',
+      'set-heap',
+      '6G',
+      '--instance=demo',
+    ]);
+    expect(set.exitCode, 0, reason: '${set.stderr}');
+    final ProcessResult show = await run(<String>[
+      'runtime',
+      'settings',
+      'show',
+      '--instance',
+      'demo',
+    ]);
+    expect(show.exitCode, 0, reason: '${show.stderr}');
+    expect(show.stdout, contains('6G'));
+    expect(show.stdout, contains('demo'));
+    final ProcessResult defaults = await run(<String>[
+      'runtime',
+      'settings',
+      'show',
+    ]);
+    expect(defaults.exitCode, 0, reason: '${defaults.stderr}');
+    expect(defaults.stdout, contains('4G'));
+  }, timeout: const Timeout(Duration(minutes: 1)));
 }

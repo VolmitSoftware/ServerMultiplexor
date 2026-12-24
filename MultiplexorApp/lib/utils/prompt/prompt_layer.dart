@@ -11,13 +11,22 @@ import '../terminal/theme.dart';
 /// A nested workspace (e.g. Projects) supplies its own frozen backdrop.
 /// Inheriting it through the flow keeps standalone CLI prompts independent.
 final class PromptLayer {
-  PromptLayer(this.base);
+  PromptLayer(this.base, this.theme);
   final List<String> base;
+
+  /// How the workspace below is drawn.
+  final MonitorTheme theme;
   final _notes = <String>[];
   static final _key = Object();
   static PromptLayer? get current => Zone.current[_key] as PromptLayer?;
-  static Future<T> over<T>(List<String> rows, Future<T> Function() flow) =>
-      runZoned(flow, zoneValues: {_key: PromptLayer(rows)});
+  static Future<T> over<T>(
+    List<String> rows,
+    Future<T> Function() flow, {
+    MonitorTheme? theme,
+  }) => runZoned(
+    flow,
+    zoneValues: {_key: PromptLayer(rows, theme ?? MonitorTheme.cached)},
+  );
 
   void note(String text) {
     if (_notes.length < 100) _notes.add(text);
@@ -26,10 +35,11 @@ final class PromptLayer {
   void clear() => _notes.clear();
 
   /// A long report or a large review stays in the terminal transcript.
-  /// Never put a dialog on top of a warning it cannot display in full.
-  PromptDialog? dialog({List<String> extra = const [], bool consume = true}) {
+  /// Never put a dialog on top of a warning it cannot display in full, or of
+  /// the [question] it asks.
+  PromptDialog? dialog({String? question, bool consume = true}) {
     final io = TermIo.instance;
-    final messages = [..._notes, ...extra];
+    final messages = [..._notes];
     if (consume) clear();
     if (!io.hasTerminal ||
         io.altScreenActive ||
@@ -38,16 +48,19 @@ final class PromptLayer {
         messages.length >= 100) {
       return null;
     }
-    final dialog = PromptDialog(base, messages);
-    return dialog.notes(io.terminalColumns).length <= io.terminalLines - 8
-        ? dialog
+    final columns = io.terminalColumns;
+    final rows = PromptDialog.wrap([...messages, ?question], columns);
+    return rows.length <= io.terminalLines - 8
+        ? PromptDialog(base, messages, theme)
         : null;
   }
 }
 
 final class PromptDialog {
-  PromptDialog(this.base, this.messages);
+  PromptDialog(this.base, this.messages, [MonitorTheme? theme])
+    : _theme = theme ?? MonitorTheme.cached;
   final List<String> base, messages;
+  final MonitorTheme _theme;
   String? _last;
   bool _active = false;
   bool _ownsSignalWatch = false;
@@ -59,7 +72,10 @@ final class PromptDialog {
 
   static int cardWidth(int columns) => math.min(72, math.max(1, columns - 4));
 
-  List<String> notes(int columns) {
+  List<String> notes(int columns) => wrap(messages, columns);
+
+  /// [messages] as plain rows that fit the card.
+  static List<String> wrap(List<String> messages, int columns) {
     final room = math.max(2, cardWidth(columns) - 4);
     final rows = <String>[];
     for (final message in messages) {
@@ -93,7 +109,6 @@ final class PromptDialog {
   }) {
     final io = TermIo.instance;
     final columns = io.terminalColumns, lines = io.terminalLines;
-    final theme = MonitorTheme.cached;
     force = force || columns != _columns || lines != _lines;
     _columns = columns;
     _lines = lines;
@@ -111,7 +126,7 @@ final class PromptDialog {
       card: card,
       columns: columns,
       lines: lines,
-      theme: theme,
+      theme: _theme,
     ).join('\n');
     final patch = renderTerminalPatch(
       previous: _last,

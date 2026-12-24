@@ -492,6 +492,39 @@ void main() {
     });
   });
 
+  group('A transparent theme', () {
+    const String bare = '\x1b[49m';
+    for (final String term in <String>['truecolor', '']) {
+      final MonitorTheme solid = MonitorTheme.detect(
+        env: <String, String>{'COLORTERM': term, 'TERM': 'xterm-256color'},
+        isTty: true,
+      );
+      final MonitorTheme clear = solid.withTransparency(true);
+
+      test('paints no page background at ${solid.depth.name}', () {
+        expect(clear.canvas, bare);
+        expect(clear.listRow, bare);
+        expect(clear.listRowAlternate, bare);
+        expect(solid.listRow, solid.panel);
+        expect(solid.listRowAlternate, solid.alternateRow);
+      });
+
+      test('keeps cards, buttons and marks solid at ${solid.depth.name}', () {
+        expect(clear.panel, solid.panel);
+        expect(clear.alternateRow, solid.alternateRow);
+        expect(clear.selectionBar, solid.selectionBar);
+        expect(clear.hoverBar, solid.hoverBar);
+        expect(clear.primaryButton, solid.primaryButton);
+        expect(clear.withTransparency(false).canvas, solid.canvas);
+      });
+    }
+
+    test('writes no escapes where the terminal takes none', () {
+      final MonitorTheme plain = MonitorTheme.plain().withTransparency(true);
+      expect(plain.canvas + plain.listRow + plain.listRowAlternate, isEmpty);
+    });
+  });
+
   group('MonitorTheme tone encoding by depth', () {
     test('truecolor tones use 38;2 rgb escapes', () {
       final MonitorTheme theme = MonitorTheme.detect(

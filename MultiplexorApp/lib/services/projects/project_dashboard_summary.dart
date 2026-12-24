@@ -121,7 +121,7 @@ String projectCommandSummary(
     case 'limits':
       if (result?['mode'] == 'hold') return 'New builds on hold · p to resume';
       if (result?['mode'] == 'quiet') {
-        return 'Quiet mode · new builds use one worker';
+        return 'Quiet mode · one build at a time';
       }
       if (result?['auto'] == true) {
         return 'Automatic build allocation enabled';

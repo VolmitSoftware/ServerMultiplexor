@@ -27,7 +27,6 @@ List<PterodactylFleetSample> remoteCheckedBulkTargets({
   return remoteBulkTargets(
         fleet: checked.map((String id) => byId[id]!),
         action: action,
-        scope: RemoteBulkTargetScope.all,
       )
       .where(
         (PterodactylFleetSample sample) =>
@@ -38,93 +37,102 @@ List<PterodactylFleetSample> remoteCheckedBulkTargets({
 }
 
 extension _SelectionWizard on InteractiveWizard {
-  Future<void> _monitorSelectionAction(
+  /// Runs [action] on remote servers: power in the background, a reinstall or
+  /// delete here, after its typed confirmation.
+  Future<void> _remoteBulkAction(
+    PterodactylProfile? profile,
     List<String> instances,
-    InstanceBulkAction? requested,
-    MonitorSnapshot snapshot, {
-    PterodactylProfile? remoteProfile,
-  }) async {
-    // Freeze the scope before a picker or confirmation can yield to telemetry.
-    final List<String> targets = List<String>.unmodifiable(instances.toSet());
-    if (targets.isEmpty) return;
-    final InstanceBulkAction action =
-        requested ??
-        await menuSelect<InstanceBulkAction>(
-          'Actions for ${targets.length} selected servers',
-          <MenuEntry<InstanceBulkAction>>[
-            const MenuEntry<InstanceBulkAction>(
-              'Start selected',
-              value: InstanceBulkAction.start,
-              shortcut: 's',
-            ),
-            const MenuEntry<InstanceBulkAction>(
-              'Stop selected',
-              value: InstanceBulkAction.stop,
-              shortcut: 't',
-            ),
-            const MenuEntry<InstanceBulkAction>(
-              'Restart selected',
-              value: InstanceBulkAction.restart,
-              shortcut: 'r',
-            ),
-            MenuEntry<InstanceBulkAction>(
-              'Delete selected',
-              value: InstanceBulkAction.delete,
-              shortcut: 'd',
-              labelColor: Ui.theme.danger,
-            ),
-          ],
-        );
-    if (snapshot.view == MonitorView.remote) {
-      if (remoteProfile == null) {
-        throw StateError('The selected remote profile is no longer available.');
-      }
-      final RemoteBulkAction remoteAction = switch (action) {
-        InstanceBulkAction.start => RemoteBulkAction.start,
-        InstanceBulkAction.stop => RemoteBulkAction.stop,
-        InstanceBulkAction.restart => RemoteBulkAction.restart,
-        InstanceBulkAction.delete => RemoteBulkAction.delete,
-      };
-      await _runRemoteBulkAction(
-        remoteAction,
-        null,
-        checkedIdentifiers: targets,
-        checkedProfile: remoteProfile,
-      );
-      return;
-    }
-    if (action == InstanceBulkAction.delete) {
-      final message = await _localSelection(targets, action, snapshot);
-      if (message != null) Ui.report(message);
-      return;
-    }
-    final label = switch (action) {
-      InstanceBulkAction.start => MonitorCommand.start.label,
-      InstanceBulkAction.stop => MonitorCommand.stop.label,
-      InstanceBulkAction.restart => MonitorCommand.restart.label,
-      InstanceBulkAction.delete => throw StateError(
-        'Deletion requires confirmation',
+    InstanceBulkAction action,
+  ) async {
+    if (profile == null) throw StateError('Remote panel unavailable');
+    final RemoteBulkAction remote = switch (action) {
+      InstanceBulkAction.start => RemoteBulkAction.start,
+      InstanceBulkAction.stop => RemoteBulkAction.stop,
+      InstanceBulkAction.restart => RemoteBulkAction.restart,
+      InstanceBulkAction.forceStop => RemoteBulkAction.kill,
+      InstanceBulkAction.delete => RemoteBulkAction.delete,
+      InstanceBulkAction.reinstall => RemoteBulkAction.reinstall,
+      InstanceBulkAction.backup => throw StateError(
+        'Only local servers are backed up',
       ),
     };
-    _localOperations.startBatch(
-      {
-        for (final id in targets)
-          id: monitorBulkEligible(snapshot, id, action) ? label : 'CHECKING',
+    final PterodactylPowerSignal? signal = switch (remote) {
+      RemoteBulkAction.start => PterodactylPowerSignal.start,
+      RemoteBulkAction.stop => PterodactylPowerSignal.stop,
+      RemoteBulkAction.restart => PterodactylPowerSignal.restart,
+      RemoteBulkAction.kill => PterodactylPowerSignal.kill,
+      _ => null,
+    };
+    if (signal == null) {
+      return _runRemoteBulkAction(profile, remote, instances);
+    }
+    _remoteOperations.putIfAbsent(profile.id, MonitorOperations.new).startBatch(
+      <String, String>{for (final String id in instances) id: action.progress},
+      (void Function(Map<String, String>) narrow) async {
+        // The reading on screen can be a poll old; the panel has the last word.
+        final List<String> targets = <String>[
+          for (final PterodactylFleetSample sample in remoteCheckedBulkTargets(
+            fleet: await pterodactyl.captureFleet(profile.id),
+            checkedIdentifiers: instances,
+            action: remote,
+          ))
+            sample.server.identifier,
+        ];
+        narrow(<String, String>{
+          for (final String id in targets) id: action.progress,
+        });
+        final int skipped = instances.length - targets.length;
+        if (targets.isEmpty) {
+          return instanceBulkOutcome(action, 0, skipped: skipped);
+        }
+        final PterodactylBulkResult result = await pterodactyl.bulkPower(
+          profileId: profile.id,
+          serverIdentifiers: targets,
+          signal: signal,
+        );
+        final String outcome = instanceBulkOutcome(
+          action,
+          result.succeededCount,
+          skipped: skipped,
+        );
+        if (result.isSuccess) return outcome;
+        throw StateError(
+          <String>[
+            if (result.succeededCount > 0) outcome,
+            for (final PterodactylBulkItemResult item in result.items)
+              if (!item.succeeded)
+                '${_safeRemoteText(item.name)}: '
+                    '${_safeRemoteText(item.error ?? 'no answer')}',
+          ].join(' · '),
+        );
       },
-      (narrow) async => (await _localSelection(
-        targets,
-        action,
-        snapshot,
-        onEligible: (ids) => narrow({for (final id in ids) id: label}),
-      ))!,
     );
   }
 
-  Future<String?> _localSelection(
+  /// Runs [action] on local servers in the background.
+  Future<void> _localBulkAction(
+    List<String> instances,
+    InstanceBulkAction action,
+    MonitorSnapshot snapshot,
+  ) async {
+    _localOperations.startBatch(
+      <String, String>{for (final String id in instances) id: action.progress},
+      (void Function(Map<String, String>) narrow) => _localSelection(
+        instances,
+        action,
+        snapshot,
+        onEligible: (Iterable<String> ids) => narrow(<String, String>{
+          for (final String id in ids) id: action.progress,
+        }),
+      ),
+    );
+  }
+
+  Future<String> _localSelection(
     List<String> targets,
     InstanceBulkAction action,
     MonitorSnapshot snapshot, {
-    void Function(Iterable<String>)? onEligible,
+    required void Function(Iterable<String>) onEligible,
   }) async {
     final identifiers = <(ConsumerProfile, String), String>{};
     final Map<ConsumerProfile, List<String>> grouped =
@@ -151,7 +159,7 @@ extension _SelectionWizard on InteractiveWizard {
         grouped,
         action,
         sources,
-        (eligible) => onEligible?.call([
+        (eligible) => onEligible([
           for (final entry in eligible.entries)
             for (final name in entry.value) identifiers[(entry.key, name)]!,
         ]),
@@ -163,15 +171,15 @@ extension _SelectionWizard on InteractiveWizard {
     }
   }
 
-  /// One plan across every platform the selection spans: a single
-  /// confirmation for deletes, then each platform's bulk command.
-  Future<String?> _runLocalSelectionAction(
+  /// One plan across every platform the selection spans, then each platform's
+  /// bulk command.
+  Future<String> _runLocalSelectionAction(
     Map<ConsumerProfile, List<String>> grouped,
     InstanceBulkAction action,
     Map<ConsumerProfile, PassthroughService> sources,
     void Function(Map<ConsumerProfile, List<String>>) onEligible,
   ) async {
-    Future<Map<ConsumerProfile, Map<String, _InstanceRow>>> readRows() async =>
+    final Map<ConsumerProfile, Map<String, _InstanceRow>> rows =
         <ConsumerProfile, Map<String, _InstanceRow>>{
           for (final ConsumerProfile profile in grouped.keys)
             profile: <String, _InstanceRow>{
@@ -181,9 +189,6 @@ extension _SelectionWizard on InteractiveWizard {
                 row.name: row,
             },
         };
-    final rows = action == InstanceBulkAction.delete
-        ? await Ui.shielded(readRows)
-        : await readRows();
     final Map<ConsumerProfile, List<String>> eligible =
         <ConsumerProfile, List<String>>{};
     final List<String> skipped = <String>[];
@@ -215,52 +220,22 @@ extension _SelectionWizard on InteractiveWizard {
     if (count == 0) {
       return instanceBulkOutcome(action, 0, skipped: skipped.length);
     }
-    if (action == InstanceBulkAction.delete) {
-      Ui.appHeader('DELETE SELECTED', <String>[
-        for (final ConsumerProfile profile in eligible.keys)
-          '${profile.shortName} ${eligible[profile]!.length}',
-      ]);
-      for (final ConsumerProfile profile in eligible.keys) {
-        for (final String name in eligible[profile]!) {
-          Ui.keyValue(
-            name,
-            '${profile.shortName} · ${rows[profile]![name]!.state.name}',
-          );
-        }
-      }
-      for (final String line in skipped) {
-        Ui.note('skip $line');
-      }
-      if (!await Ui.confirm(
-        'Delete $count ${count == 1 ? 'server' : 'servers'} and their data?',
-        destructive: true,
-      )) {
-        return null;
-      }
-    }
     final failures = <String>[];
     for (final profile in eligible.keys) {
       final names = eligible[profile]!;
-      final args = ['instance', 'bulk', action.name, ...names];
-      if (action == InstanceBulkAction.delete) {
-        final code = await Ui.shielded(
-          () => sources[profile]!.run([
-            ...args,
-            '--confirm',
-            instanceBulkDeleteToken(names),
-          ]),
-        );
-        if (code != 0) failures.add(profile.shortName);
-      } else {
-        final result = await sources[profile]!.capture(args);
-        if (!result.success) {
-          failures.add('${profile.shortName} · ${_commandError(result)}');
-        }
+      final result = await sources[profile]!.capture(<String>[
+        'instance',
+        'bulk',
+        action.command,
+        ...names,
+        if (action == InstanceBulkAction.delete) ...<String>[
+          '--confirm',
+          instanceBulkDeleteToken(names),
+        ],
+      ]);
+      if (!result.success) {
+        failures.add('${profile.shortName} · ${_commandError(result)}');
       }
-    }
-    if (failures.isNotEmpty && action == InstanceBulkAction.delete) {
-      await Ui.pause();
-      return null;
     }
     if (failures.isNotEmpty) throw StateError(failures.join(' · '));
     return instanceBulkOutcome(action, count, skipped: skipped.length);

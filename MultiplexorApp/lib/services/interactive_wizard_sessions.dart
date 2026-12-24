@@ -1,38 +1,38 @@
 part of 'interactive_wizard.dart';
 
 extension _SessionWizard on InteractiveWizard {
-  Future<String?> _sessionProfileWizard() async {
-    final String selected =
-        await menuSelect<String>('Session profile', const <MenuEntry<String>>[
-          MenuEntry<String>(
-            'Cooperative settlement',
-            value: 'settlement.json',
-            detail: 'One hour; create a settlement and share supplies',
-          ),
-          MenuEntry<String>(
-            'Settlement construction goals',
-            value: 'settlement-goals.json',
-            detail: 'Four players build two shelters; one-hour deadline',
-          ),
-          MenuEntry<String>(
-            'Dispersed established bases',
-            value: 'dispersed-established.json',
-            detail: 'Eight hours; requires two prepared bases',
-          ),
-          MenuEntry<String>(
-            'Exploration frontier',
-            value: 'frontier.json',
-            detail: 'Four hours; requires a prepared starting base',
-          ),
-          MenuEntry<String>(
-            'Velocity settlement',
-            value: 'velocity-settlement.json',
-            detail: 'One hour; requires lobby and survival backend aliases',
-          ),
-          MenuEntry<String>('Use a custom JSON profile', value: 'custom'),
-          MenuEntry<String>('Back', value: 'back'),
-        ]);
-    if (selected == 'back') return null;
+  Future<String> _chooseSessionProfile() =>
+      menuSelect<String>('Session profile', const <MenuEntry<String>>[
+        MenuEntry<String>(
+          'Cooperative settlement',
+          value: 'settlement.json',
+          detail: 'One hour; create a settlement and share supplies',
+        ),
+        MenuEntry<String>(
+          'Settlement construction goals',
+          value: 'settlement-goals.json',
+          detail: 'Four players build two shelters; one-hour deadline',
+        ),
+        MenuEntry<String>(
+          'Dispersed established bases',
+          value: 'dispersed-established.json',
+          detail: 'Eight hours; requires two prepared bases',
+        ),
+        MenuEntry<String>(
+          'Exploration frontier',
+          value: 'frontier.json',
+          detail: 'Four hours; requires a prepared starting base',
+        ),
+        MenuEntry<String>(
+          'Velocity settlement',
+          value: 'velocity-settlement.json',
+          detail: 'One hour; requires lobby and survival backend aliases',
+        ),
+        MenuEntry<String>('Use a custom JSON profile', value: 'custom'),
+      ]);
+
+  /// Null when the bundled profile is missing; the failure was shown.
+  Future<String?> _sessionProfilePath(String selected) async {
     if (selected == 'custom') {
       return Ui.input(
         'Session profile JSON path',
@@ -198,95 +198,107 @@ extension _SessionWizard on InteractiveWizard {
               value: run['runId']! as String,
             ),
           const MenuEntry<String>('Refresh', value: 'refresh'),
-          const MenuEntry<String>('Back', value: 'back'),
         ],
       );
-      if (choice == 'back') return;
       if (choice == 'refresh') continue;
-      if (choice == 'start') {
-        final String? profile = await _sessionProfileWizard();
-        if (profile == null) continue;
-        bool prepare = false;
-        if (instance != null) {
-          final _InstanceRow? row = await _loadInstanceRow(instance);
-          if (row == null) return;
-          if (row.state == RuntimeState.stopped) {
-            prepare = await Ui.confirm(
-              'Prepare $instance for offline loopback sessions?',
-              defaultValue: true,
-            );
-          }
-        }
-        final CapturedResult validation = await Ui.shielded(
-          () => passthrough.capture(<String>[
-            'gameplay',
-            'sessions',
-            'validate',
-            profile,
-            '--$kind',
-            target,
-            if (prepare) '--prepare',
-            '--json',
-          ]),
-        );
-        if (validation.exitCode != 0) {
-          Ui.error(validation.stderr.trim());
-          await Ui.pause();
-          continue;
-        }
-        final Object? validated = jsonDecode(validation.stdout);
-        if (validated is! Map<String, Object?> ||
-            validated['profile'] is! Map<String, Object?>) {
-          Ui.error('Invalid session profile response.');
-          await Ui.pause();
-          continue;
-        }
-        final Map<String, Object?> planned =
-            validated['profile']! as Map<String, Object?>;
-        final bool replacesBlocks = _sessionProfilePreview(planned);
-        if (!await Ui.confirm(
-          'Start this profile on $target?',
-          destructive: replacesBlocks,
-        )) {
-          continue;
-        }
-        final int code = await _shellRun(<String>[
-          'gameplay',
-          'sessions',
-          'start',
-          profile,
-          '--$kind',
-          target,
-          if (prepare) '--prepare',
-          '--start',
-          '--stop-after',
-        ]);
-        if (code != 0) await Ui.pause();
-        continue;
-      }
-      final Map<String, Object?> run = runs.firstWhere(
-        (Map<String, Object?> value) => value['runId'] == choice,
+      await Ui.step<void>(
+        () => choice == 'start'
+            ? Ui.branch<String, void>(
+                _chooseSessionProfile,
+                (String selected) =>
+                    _startSession(selected, target: target, kind: kind),
+              )
+            : _sessionRunActions(
+                runs.firstWhere(
+                  (Map<String, Object?> run) => run['runId'] == choice,
+                ),
+              ),
       );
-      final String action =
-          await menuSelect<String>(choice, <MenuEntry<String>>[
-            const MenuEntry<String>('Show status', value: 'status'),
-            if (run['active'] == true || run['state'] == 'interrupted')
-              const MenuEntry<String>('Stop and save', value: 'stop'),
-            if (run['active'] != true)
-              const MenuEntry<String>('Resume saved session', value: 'resume'),
-            const MenuEntry<String>('Show report', value: 'report'),
-            const MenuEntry<String>('Back', value: 'back'),
-          ]);
-      if (action == 'back') continue;
-      final int code = await _shellRun(<String>[
+    }
+  }
+
+  Future<void> _startSession(
+    String selected, {
+    required String target,
+    required String kind,
+  }) async {
+    final String? profile = await _sessionProfilePath(selected);
+    if (profile == null) return;
+    bool prepare = false;
+    if (kind == 'instance') {
+      final _InstanceRow? row = await _loadInstanceRow(target);
+      if (row == null) return;
+      if (row.state == RuntimeState.stopped) {
+        prepare = await Ui.confirm(
+          'Prepare $target for offline loopback sessions?',
+        );
+      }
+    }
+    final CapturedResult validation = await Ui.shielded(
+      () => passthrough.capture(<String>[
         'gameplay',
         'sessions',
-        action,
-        choice,
-      ]);
-      if (code != 0 || action == 'status' || action == 'report') {
-        await Ui.pause();
-      }
+        'validate',
+        profile,
+        '--$kind',
+        target,
+        if (prepare) '--prepare',
+        '--json',
+      ]),
+    );
+    if (validation.exitCode != 0) {
+      Ui.error(validation.stderr.trim());
+      await Ui.pause();
+      return;
+    }
+    final Object? validated = jsonDecode(validation.stdout);
+    if (validated is! Map<String, Object?> ||
+        validated['profile'] is! Map<String, Object?>) {
+      Ui.error('Invalid session profile response.');
+      await Ui.pause();
+      return;
+    }
+    final Map<String, Object?> planned =
+        validated['profile']! as Map<String, Object?>;
+    final bool replacesBlocks = _sessionProfilePreview(planned);
+    if (!await Ui.confirm(
+      'Start this profile on $target?',
+      destructive: replacesBlocks,
+    )) {
+      return;
+    }
+    final int code = await _shellRun(<String>[
+      'gameplay',
+      'sessions',
+      'start',
+      profile,
+      '--$kind',
+      target,
+      if (prepare) '--prepare',
+      '--start',
+      '--stop-after',
+    ]);
+    if (code != 0) await Ui.pause();
+  }
+
+  Future<void> _sessionRunActions(Map<String, Object?> run) async {
+    final String id = run['runId']! as String;
+    final String action = await menuSelect<String>(id, <MenuEntry<String>>[
+      const MenuEntry<String>('Show status', value: 'status'),
+      if (run['active'] == true || run['state'] == 'interrupted')
+        const MenuEntry<String>('Stop and save', value: 'stop'),
+      if (run['active'] != true)
+        const MenuEntry<String>('Resume saved session', value: 'resume'),
+      const MenuEntry<String>('Show report', value: 'report'),
+    ]);
+    final int code = await _shellRun(<String>[
+      'gameplay',
+      'sessions',
+      action,
+      id,
+    ]);
+    if (code != 0 || action == 'status' || action == 'report') {
+      await Ui.pause();
     }
   }
 }

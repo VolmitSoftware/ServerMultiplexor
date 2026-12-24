@@ -15,6 +15,7 @@ import '../models/neoforge_version.dart';
 import '../models/gameplay_swarm.dart';
 import '../models/gameplay_sessions.dart';
 import '../models/server_minecraft_version.dart';
+import '../models/server_type.dart';
 import '../models/upstream_release_branches.dart';
 import '../utils/async_work_pool.dart';
 import '../utils/delete_path.dart';
@@ -27,6 +28,7 @@ import 'addons/addon_catalog.dart';
 import 'addons/addon_installer.dart';
 import 'addons/addon_resolver.dart';
 import 'content/content_store.dart';
+import '../utils/prompt/line_editor.dart';
 import '../utils/prompt/line_input.dart';
 import '../utils/prompt/menu.dart' show PromptBackNavigation;
 import '../utils/terminal/term_io.dart';
@@ -64,6 +66,7 @@ part 'native_cli_output.dart';
 part 'native_command_addons.dart';
 part 'native_command_updates.dart';
 part 'native_command_bulk.dart';
+part 'native_command_console.dart';
 part 'native_command_recovery.dart';
 part 'native_command_network.dart';
 part 'native_command_swarm.dart';
@@ -403,7 +406,7 @@ class NativeCommandService {
             2,
           );
         }
-        _instanceClone(profile, rest[0], rest[1], io: io);
+        await _instanceClone(profile, rest[0], rest[1], io: io);
         io.write(
           '[OK] Cloned instance: ${rest[0]} -> ${rest[1]} (port ${_instanceGetServerPort(profile, rest[1])})',
         );
@@ -1033,8 +1036,7 @@ class NativeCommandService {
     try {
       return readPromptLine(
         readEvent: term.readEvent,
-        redraw: (List<String> _, int _) {},
-        onInterrupt: () => throw _NativeCommandException('Cancelled', 130),
+        redraw: (LineEditor _, String? _) {},
       ).trim();
     } on PromptBackNavigation {
       throw _NativeCommandException('Cancelled', 130);
@@ -1561,6 +1563,15 @@ class NativeCommandService {
           await _runtimeStop(profile, stopTarget, io, graceful: graceful);
         }
         return 0;
+      case 'command':
+        if (rest.length < 2) {
+          throw _NativeCommandException(
+            'Usage: runtime command <instance> <command...>',
+            2,
+          );
+        }
+        await _runtimeCommand(profile, rest.first, rest.skip(1).join(' '), io);
+        return 0;
       case 'restart':
         final restartParsed = _parseRuntimeTargetArgs(
           rest,
@@ -1613,7 +1624,7 @@ class NativeCommandService {
         return _dispatchRuntimeSettings(profile, rest, io);
       default:
         throw _NativeCommandException(
-          'Usage: runtime <console|consoles|consoles-lateral|start|stop|restart|status|stats|states|metrics|list|settings> [instance|args] (start/restart support --instance/--no-console; stop supports --graceful/--force)',
+          'Usage: runtime <console|consoles|consoles-lateral|command|start|stop|restart|status|stats|states|metrics|list|settings> [instance|args] (start/restart support --instance/--no-console; stop supports --graceful/--force)',
           2,
         );
     }
@@ -2150,6 +2161,20 @@ class NativeCommandService {
         io.write(
           'Keep downloads cached: ${settings.keepDownloads ? 'on' : 'off'}',
         );
+        final ({List<File> files, int bytes}) old = _oldServerLogs();
+        if (old.files.isNotEmpty) {
+          io.write('Logs of deleted servers: ${_formatBytes(old.bytes)}');
+        }
+        return 0;
+      case 'clear-logs':
+        final ({List<File> files, int bytes}) old = _oldServerLogs();
+        for (final File file in old.files) {
+          file.deleteSyncSafe();
+        }
+        io.write(
+          '[OK] Cleared ${old.files.length} old '
+          'log${old.files.length == 1 ? '' : 's'} (${_formatBytes(old.bytes)})',
+        );
         return 0;
       case 'keep-downloads':
         final bool keep = switch (args.length == 2 ? args[1] : null) {
@@ -2168,10 +2193,37 @@ class NativeCommandService {
         return 0;
       default:
         throw _NativeCommandException(
-          'Usage: storage [show|keep-downloads <on|off>]',
+          'Usage: storage [show|keep-downloads <on|off>|clear-logs]',
           2,
         );
     }
+  }
+
+  /// What the consoles of servers that no longer exist left behind.
+  ({List<File> files, int bytes}) _oldServerLogs() {
+    final List<File> files = <File>[];
+    int bytes = 0;
+    for (final ConsumerProfile profile in ConsumerProfile.values) {
+      final Directory runtime = Directory(_runtimeDir(profile));
+      if (!runtime.existsSync()) continue;
+      final Set<String> owned = <String>{
+        for (final String name in _instanceNames(profile)) ...<String>[
+          p.basename(_runtimeLogFile(profile, name)),
+          p.basename(_runtimeRestartLogFile(profile, name)),
+          p.basename(_runtimeRestartCancelledFile(profile, name)),
+        ],
+      };
+      for (final File file in runtime.listSync().whereType<File>()) {
+        final String name = p.basename(file.path);
+        if (owned.contains(name) ||
+            !name.endsWith('.log') && !name.endsWith('.restart-cancelled')) {
+          continue;
+        }
+        files.add(file);
+        bytes += file.lengthSync();
+      }
+    }
+    return (files: files, bytes: bytes);
   }
 
   Future<void> _clearStoredDownloads(_NativeIoBuffer io) async {
@@ -2203,8 +2255,16 @@ class NativeCommandService {
     final json = parsed.flag('json');
     final checks = <_DoctorCheck>[];
 
-    void add(String level, String name, String detail) {
-      checks.add(_DoctorCheck(level: level, name: name, detail: detail));
+    /// [fixable] marks what --fix repairs when it is missing.
+    void add(String level, String name, String detail, {bool fixable = false}) {
+      checks.add(
+        _DoctorCheck(
+          level: level,
+          name: name,
+          detail: detail,
+          fixable: fixable && level != 'PASS',
+        ),
+      );
     }
 
     Future<void> requireTool(
@@ -2246,7 +2306,14 @@ class NativeCommandService {
     }
 
     if (fix) {
-      for (final profile in ConsumerProfile.values) {
+      // The last activation owns the shared active-instance link.
+      final ConsumerProfile activeConsumer = _activeConsumer;
+      for (final ConsumerProfile profile in <ConsumerProfile>[
+        ...ConsumerProfile.values.where(
+          (ConsumerProfile profile) => profile != activeConsumer,
+        ),
+        activeConsumer,
+      ]) {
         consumerService.ensureConsumerDirs(profile);
         final active = _currentInstance(profile);
         if (active != null && _instanceExists(profile, active)) {
@@ -2357,6 +2424,10 @@ class NativeCommandService {
         target != null && Directory(target).existsSync() ? 'PASS' : 'WARN',
         'root active-instance link',
         target ?? 'unresolved',
+        fixable: ConsumerProfile.values.any((ConsumerProfile profile) {
+          final String? active = _currentInstance(profile);
+          return active != null && _instanceExists(profile, active);
+        }),
       );
     }
 
@@ -2367,10 +2438,11 @@ class NativeCommandService {
           'active_consumer': activeProfile.shortName,
           'checks': checks
               .map(
-                (check) => <String, String>{
+                (check) => <String, Object>{
                   'level': check.level,
                   'name': check.name,
                   'detail': check.detail,
+                  'fixable': check.fixable,
                 },
               )
               .toList(growable: false),
@@ -7303,39 +7375,7 @@ class NativeCommandService {
             // A native host without RCON has no graceful control channel.
             throw TimeoutException('RCON is unavailable');
           }
-          // Copy mode (left by mouse-wheel scrollback) swallows typed keys,
-          // and a half-typed line would prefix the command. Not being in
-          // copy mode makes the cancel fail, which is fine.
-          await _runProcess('tmux', <String>[
-            'send-keys',
-            '-t',
-            _tmuxTarget(tmuxSession),
-            '-X',
-            'cancel',
-          ]);
-          await _runProcess('tmux', <String>[
-            'send-keys',
-            '-t',
-            _tmuxTarget(tmuxSession),
-            'C-u',
-          ]);
-          final ProcessResult typed = await _runProcess('tmux', <String>[
-            'send-keys',
-            '-t',
-            _tmuxTarget(tmuxSession),
-            '-l',
-            command,
-          ]);
-          if (typed.exitCode == 0 &&
-              (await _runProcess('tmux', <String>[
-                    'send-keys',
-                    '-t',
-                    _tmuxTarget(tmuxSession),
-                    'Enter',
-                  ])).exitCode ==
-                  0) {
-            return;
-          }
+          if (await _tmuxType(tmuxSession, command)) return;
           // The JVM saves on SIGTERM too, but only a verified pid is signalled.
           final int? serverPid = _readPid(
             _runtimeServerPidFile(profile, instance),
@@ -9485,20 +9525,13 @@ class NativeCommandService {
     return source['type']?.trim().toLowerCase() ?? 'custom';
   }
 
-  String _instancePlatformLabel(String type) {
-    return switch (type) {
-      'purpur' => 'Purpur',
-      'paper' => 'Paper',
-      'folia' => 'Folia',
-      'canvas' => 'Canvas',
-      'leaf' => 'Leaf',
-      'spigot' => 'Spigot',
-      'forge' => 'Forge',
-      'mohist' => 'Mohist',
-      'fabric' => 'Fabric',
-      'neoforge' => 'NeoForge',
-      _ => 'Custom',
-    };
+  /// Such as `Paper 26.3`, from what the server was created with.
+  String? _installedVersion(ConsumerProfile profile, String instance) {
+    final Map<String, String> source = _serverSource(profile, instance);
+    final String? version = source['velocity_version'] ?? source['mc'];
+    if (version == null || version.isEmpty) return null;
+    return '${serverTypeLabel(source['type'] ?? 'custom', unknown: '')} $version'
+        .trim();
   }
 
   String _instancePlatformPrimaryColor(String type) {
@@ -9522,7 +9555,7 @@ class NativeCommandService {
     String instance,
     String type,
   ) {
-    final platform = _instancePlatformLabel(type);
+    final platform = serverTypeLabel(type, unknown: 'Custom');
     final color = _instancePlatformPrimaryColor(type);
     final consumer = profile.shortName;
     final consumerLabel =
@@ -10118,34 +10151,90 @@ class NativeCommandService {
     }
   }
 
-  void _instanceClone(
+  /// Copies a stopped server under a new name. The copy gets its own server,
+  /// query and RCON ports and its own RCON password, and it starts unlocked.
+  Future<void> _instanceClone(
     ConsumerProfile profile,
     String source,
-    String target, {
+    String targetName, {
     _NativeIoBuffer? io,
-  }) {
+  }) async {
+    final String target = _validateSimpleName(targetName, label: 'instance');
     _ensureNetworkDetached(profile, source, action: 'clone');
     _ensureGameInstance(profile, source, 'clone');
     if (!_instanceExists(profile, source)) {
       throw _NativeCommandException('Source instance not found: $source', 2);
     }
-    if (_instanceExists(profile, target)) {
+    final Directory targetDir = Directory(_instanceDir(profile, target));
+    if (FileSystemEntity.typeSync(targetDir.path, followLinks: false) !=
+        FileSystemEntityType.notFound) {
       throw _NativeCommandException('Destination already exists: $target', 2);
     }
     _ensureSessionNameFree(profile, target);
-
-    _copyDirectory(
-      Directory(_instanceDir(profile, source)),
-      Directory(_instanceDir(profile, target)),
-    );
-    final bool isolated = _instanceIsolated(profile, target);
-    if (!isolated && _isPluginConsumer(profile)) {
-      _irisPacksLinkInstance(profile, target);
+    if (await _recoveryIsRunning(profile, source) ||
+        _runtimeRestartPending(profile, source)) {
+      throw _NativeCommandException('Stop $source before cloning it.', 2);
     }
-    _configLinkInstance(profile, target);
-    _instanceEnsureRestartScript(profile, target);
-    if (!isolated) {
-      _instanceEnsureSharedPluginOps(profile, target, io: io);
+
+    try {
+      final Directory sourceDir = Directory(_instanceDir(profile, source));
+      await _copyServer(sourceDir, targetDir);
+      _retargetInternalLinks(targetDir, from: sourceDir.path);
+      final bool isolated = _instanceIsolated(profile, target);
+      if (!isolated && _isPluginConsumer(profile)) {
+        _irisPacksLinkInstance(profile, target);
+      }
+      _configLinkInstance(profile, target);
+      _instanceUnlock(profile, target);
+      await _instanceAssignCloneIdentity(profile, source, target);
+      _instanceEnsureRestartScript(profile, target);
+      if (!isolated) {
+        _instanceEnsureSharedPluginOps(profile, target, io: io);
+      }
+    } catch (_) {
+      await deletePath(targetDir.path);
+      rethrow;
+    }
+  }
+
+  Future<void> _instanceAssignCloneIdentity(
+    ConsumerProfile profile,
+    String source,
+    String target,
+  ) async {
+    final int port = await _findAvailableServerPort(profile, target);
+    _instanceSetServerPort(profile, target, port);
+    _instanceSetProperties(profile, target, <String, String>{
+      if (_instanceGetProperty(profile, target, 'query.port') != null)
+        'query.port': '$port',
+      if (_instanceGetProperty(profile, target, 'rcon.port') != null)
+        'rcon.port': '${port + (port + 10000 <= 65535 ? 10000 : -10000)}',
+      if ((_instanceGetProperty(profile, target, 'rcon.password') ?? '')
+          .isNotEmpty)
+        'rcon.password': _newRconPassword(),
+    });
+    if (_instanceGetMotdRaw(profile, target) ==
+        _instanceStyledMotd(
+          profile,
+          source,
+          _instanceSourceType(profile, source),
+        )) {
+      _instanceApplyStyledMotd(profile, target, force: true);
+    }
+  }
+
+  /// Links with an absolute target inside [from] would make the copy read and
+  /// write the files of the server it was copied from.
+  void _retargetInternalLinks(Directory copy, {required String from}) {
+    for (final FileSystemEntity entity in copy.listSync(
+      recursive: true,
+      followLinks: false,
+    )) {
+      if (entity is! Link) continue;
+      final String target = entity.targetSync();
+      if (p.isWithin(from, target)) {
+        entity.updateSync(p.join(copy.path, p.relative(target, from: from)));
+      }
     }
   }
 
@@ -10183,6 +10272,8 @@ class NativeCommandService {
     File(_runtimeHostOwnerFile(profile, name)).deleteSyncSafe();
     File(_runtimeProxyControlFile(profile, name)).deleteSyncSafe();
     File(_runtimeRestartTokenFile(profile, name)).deleteSyncSafe();
+    File(_runtimeLogFile(profile, name)).deleteSyncSafe();
+    File(_runtimeRestartLogFile(profile, name)).deleteSyncSafe();
 
     final active = _currentInstance(profile);
     if (active == name) {
@@ -10290,7 +10381,11 @@ class NativeCommandService {
 
     try {
       _instanceCreateBlank(profile, name, isolated: wasIsolated, io: io);
-      _restoreFactoryArtifactsFromBackup(profile, name, backupPath: backupPath);
+      await _restoreFactoryArtifactsFromBackup(
+        profile,
+        name,
+        backupPath: backupPath,
+      );
       // Factory reset rewrites server.properties to defaults, which drops the
       // MOTD. _instanceCreateBlank already applied a styled MOTD, but it ran
       // before .server-source was restored, so it fell back to the 'custom'
@@ -10344,11 +10439,11 @@ class NativeCommandService {
     }
   }
 
-  void _restoreFactoryArtifactsFromBackup(
+  Future<void> _restoreFactoryArtifactsFromBackup(
     ConsumerProfile profile,
     String instance, {
     required String backupPath,
-  }) {
+  }) async {
     final backupDir = Directory(backupPath);
     if (!backupDir.existsSync()) {
       return;
@@ -10368,10 +10463,9 @@ class NativeCommandService {
 
       final destination = p.join(targetDir, base);
       if (entity is Directory) {
-        _copyDirectory(entity, Directory(destination));
+        await _copyServer(entity, Directory(destination));
       } else if (entity is File) {
-        File(destination).createSync(recursive: true);
-        entity.copySync(destination);
+        await entity.copy(destination);
       } else if (entity is Link) {
         _replaceWithSymlink(destination, entity.targetSync());
       }
@@ -10865,7 +10959,7 @@ class NativeCommandService {
           maxPlayers: _instanceIsVelocity(profile, sample.name)
               ? null
               : ping?.max,
-          version: ping?.versionName,
+          version: ping?.versionName ?? _installedVersion(profile, sample.name),
           tps: sample.tps,
           uptimeSeconds: sample.uptime?.inSeconds,
           cpuPercent: stat?.cpuPercent,
@@ -11187,6 +11281,24 @@ class NativeCommandService {
 
     return real(p.dirname(p.dirname(socket))) ==
         real(tmpdir.isEmpty ? '/tmp' : tmpdir);
+  }
+
+  /// Copies a server's folder without holding up the dashboard.
+  Future<void> _copyServer(Directory from, Directory to) async {
+    await to.create(recursive: true);
+    await for (final FileSystemEntity entity in Directory(
+      extendedLengthPath(from.path),
+    ).list(followLinks: false)) {
+      final String path = p.join(to.path, p.basename(entity.path));
+      switch (entity) {
+        case Directory():
+          await _copyServer(entity, Directory(path));
+        case File():
+          await entity.copy(path);
+        case Link():
+          _replaceWithSymlink(path, await entity.target());
+      }
+    }
   }
 
   void _copyDirectory(Directory src, Directory dst) {
@@ -11746,11 +11858,13 @@ class _DoctorCheck {
     required this.level,
     required this.name,
     required this.detail,
+    required this.fixable,
   });
 
   final String level;
   final String name;
   final String detail;
+  final bool fixable;
 }
 
 class _FlexibleArgs {

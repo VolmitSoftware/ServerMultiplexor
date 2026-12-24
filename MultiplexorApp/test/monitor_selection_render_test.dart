@@ -158,15 +158,15 @@ void main() {
     }
     expect(Ansi.strip(rendered.rows[21]), startsWith(' 2 SELECTED'));
     for (final (String id, String label) in <(String, String)>[
-      (bulkStartHitId, 'START'),
-      (bulkStopHitId, 'STOP'),
-      (bulkRestartHitId, 'RESTART'),
-      (bulkDeleteHitId, 'DELETE'),
+      (bulkStartHitId, 'START 1'),
+      (bulkStopHitId, 'STOP 1'),
+      (bulkRestartHitId, 'RESTART 1'),
+      (bulkDeleteHitId, 'DELETE 2'),
       (clearSelectionHitId, 'CLEAR'),
     ]) {
       final MonitorHitbox button = hit(rendered, id);
       final String row = Ansi.strip(rendered.rows[button.row]);
-      expect(row.substring(button.colStart, button.colEnd), '[ $label ]');
+      expect(row.substring(button.colStart, button.colEnd), '[$label]');
       expect(
         hitTest(rendered.hitboxes, row: button.row, col: button.colStart),
         id,
@@ -201,10 +201,10 @@ void main() {
       );
       expect(
         buttons(lockedUnknown).where((String id) => id.startsWith('bulk:')),
-        isEmpty,
+        <String>[bulkMoreHitId],
       );
       expect(buttons(lockedUnknown), contains(clearSelectionHitId));
-      expect(Ansi.strip(lockedUnknown.rows[21]), contains('[ DELETE ]'));
+      expect(Ansi.strip(lockedUnknown.rows[21]), contains('[DELETE]'));
     },
   );
 

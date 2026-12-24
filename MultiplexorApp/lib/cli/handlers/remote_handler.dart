@@ -288,6 +288,8 @@ Future<int> handleRemote(List<String> args) async {
     rethrow;
   } on ProcessException {
     rethrow;
+  } on PromptBackNavigation {
+    rethrow;
   } catch (error) {
     stderr.writeln('[ERROR] $error');
     return 1;

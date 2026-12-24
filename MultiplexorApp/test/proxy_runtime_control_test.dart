@@ -100,7 +100,10 @@ void main() {
     await client.flush();
     client.writeln(request.substring(10));
     await client.flush();
-    expect(await client.cast<List<int>>().transform(utf8.decoder).join(), 'ok\n');
+    expect(
+      await client.cast<List<int>>().transform(utf8.decoder).join(),
+      'ok\n',
+    );
     expect(commands, <String>['send  Alice lobby']);
   });
 }

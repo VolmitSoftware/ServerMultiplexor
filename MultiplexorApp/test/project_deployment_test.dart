@@ -1212,6 +1212,31 @@ void main() {
         ),
       );
     });
+
+    test('an untested jar is named as such in the upload', () async {
+      saveRun('one', <Map<String, Object?>>[
+        await artifact('one', 'iris', 'bukkit'),
+        <String, Object?>{
+          ...await artifact('one', 'adapt', 'bukkit'),
+          'untested': true,
+        },
+      ]);
+      await panel.configure(
+        'panel',
+        remoteServer: 'Survival',
+        platform: 'plugin',
+        minecraft: '26.3',
+      );
+      Map<String, Object?> result = await panel.deploy('one', 'panel');
+      expect(result['untested'], isTrue);
+      expect(
+        <Object?, Object?>{
+          for (Object? action in result['actions'] as List<Object?>)
+            projectObject(action)['project']: projectObject(action)['untested'],
+        },
+        <Object?, Object?>{'iris': null, 'adapt': true},
+      );
+    });
   });
 }
 

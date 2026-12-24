@@ -135,11 +135,7 @@ String _renderCell(
   final body =
       '$marker $keyLabel ${theme.paint(button.label, labelTone)}'
       '${' ' * (slack < 0 ? 0 : slack)}';
-  final bar = focused
-      ? theme.selectionBar
-      : state == ButtonState.disabled
-      ? ''
-      : theme.alternateRow;
+  final bar = focused ? theme.selectionBar : theme.alternateRow;
   if (bar.isEmpty) return body;
   return '$bar${body.replaceAll(Ansi.reset, '${Ansi.reset}$bar')}${Ansi.reset}';
 }

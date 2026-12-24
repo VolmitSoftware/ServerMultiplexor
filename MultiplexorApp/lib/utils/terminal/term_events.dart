@@ -6,6 +6,8 @@
 /// real Escape key press only once no continuation arrived).
 library;
 
+import 'dart:convert';
+
 enum TermEventKind {
   char,
   enter,
@@ -14,6 +16,13 @@ enum TermEventKind {
   tab,
   ctrlC,
   ctrlK,
+
+  /// Ctrl with the letter in [TermEvent.char], for the letters that have no
+  /// kind of their own.
+  control,
+
+  /// Pasted text in [TermEvent.char], delivered whole.
+  paste,
   arrowUp,
   arrowDown,
   arrowLeft,
@@ -40,11 +49,13 @@ class TermEvent {
     this.col = 0,
     this.button = 0,
     this.alt = false,
+    this.shift = false,
   });
 
   final TermEventKind kind;
 
-  /// Printable character for [TermEventKind.char].
+  /// Printable character for [TermEventKind.char], the letter for
+  /// [TermEventKind.control] and the text for [TermEventKind.paste].
   final String char;
 
   /// 1-based terminal row for mouse events and cursor reports.
@@ -53,30 +64,45 @@ class TermEvent {
   /// 1-based terminal column for mouse events and cursor reports.
   final int col;
 
-  /// Raw button code for mouse events (0 left, 1 middle, 2 right).
+  /// Raw button code for mouse events (0 left, 1 middle, 2 right). A
+  /// [TermEventKind.mouseMove] carries the button being dragged, 3 for none.
   final int button;
 
   /// Alt (Option, Meta) was held. Alt+Left and Alt+Right are word moves.
   final bool alt;
 
-  TermEvent _withAlt() => TermEvent(
+  /// Shift was held with a navigation key or Tab.
+  final bool shift;
+
+  TermEvent _with({bool alt = false, bool shift = false}) => TermEvent(
     kind,
     char: char,
     row: row,
     col: col,
     button: button,
-    alt: true,
+    alt: alt || this.alt,
+    shift: shift || this.shift,
   );
 
   @override
   String toString() =>
       'TermEvent(${kind.name}'
       '${alt ? ', alt' : ''}'
+      '${shift ? ', shift' : ''}'
       '${char.isEmpty ? '' : ', char=$char'}'
       '${row == 0 && col == 0 ? '' : ', row=$row, col=$col'})';
 }
 
-enum _ParseState { ground, escape, escapeEscape, csi, ss3, utf8, x10Mouse }
+enum _ParseState {
+  ground,
+  escape,
+  escapeEscape,
+  csi,
+  ss3,
+  utf8,
+  x10Mouse,
+  paste,
+}
 
 class TermEventParser {
   _ParseState _state = _ParseState.ground;
@@ -84,6 +110,11 @@ class TermEventParser {
   final List<int> _utf8Bytes = <int>[];
   final List<int> _x10Bytes = <int>[];
   int _utf8Expected = 0;
+
+  final List<int> _pasteBytes = <int>[];
+  int _pasteSilence = 0;
+  static const List<int> _pasteEnd = <int>[27, 91, 50, 48, 49, 126];
+  static const int _pasteLimit = 256 * 1024;
 
   /// An ESC prefix marked the sequence in progress as an Alt chord.
   bool _alt = false;
@@ -108,13 +139,18 @@ class TermEventParser {
         return _inUtf8(byte);
       case _ParseState.x10Mouse:
         return _inX10(byte);
+      case _ParseState.paste:
+        return _inPaste(byte);
     }
   }
 
   /// Resolves a pending partial sequence after a read timeout.
   TermEvent? timeout() {
     final _ParseState state = _state;
+    // A large paste can pause between chunks; give up on one that never ends.
+    if (state == _ParseState.paste && ++_pasteSilence < 20) return null;
     _state = _ParseState.ground;
+    if (state == _ParseState.paste) return _pasted();
     _csiBytes.clear();
     _utf8Bytes.clear();
     _x10Bytes.clear();
@@ -146,6 +182,14 @@ class TermEventParser {
     if (byte == 0x0b) return const [TermEvent(TermEventKind.ctrlK)];
     if (byte == 0x03) {
       return const <TermEvent>[TermEvent(TermEventKind.ctrlC)];
+    }
+    if (byte > 0 && byte < 0x1B) {
+      return <TermEvent>[
+        TermEvent(
+          TermEventKind.control,
+          char: String.fromCharCode(byte + 0x60),
+        ),
+      ];
     }
     if (byte >= 0x20 && byte < 0x7F) {
       return <TermEvent>[
@@ -226,7 +270,36 @@ class TermEventParser {
   TermEvent _finish(TermEvent event) {
     final bool alt = _alt;
     _alt = false;
-    return alt ? event._withAlt() : event;
+    return alt ? event._with(alt: true) : event;
+  }
+
+  List<TermEvent> _inPaste(int byte) {
+    _pasteSilence = 0;
+    // Over the limit only the end marker still matters.
+    if (_pasteBytes.length >= _pasteLimit) {
+      _pasteBytes.removeAt(_pasteBytes.length - _pasteEnd.length);
+    }
+    _pasteBytes.add(byte);
+    final int start = _pasteBytes.length - _pasteEnd.length;
+    if (byte != _pasteEnd.last || start < 0) return const <TermEvent>[];
+    for (int index = 0; index < _pasteEnd.length; index++) {
+      if (_pasteBytes[start + index] != _pasteEnd[index]) {
+        return const <TermEvent>[];
+      }
+    }
+    _pasteBytes.length = start;
+    _state = _ParseState.ground;
+    return <TermEvent>[_pasted()];
+  }
+
+  TermEvent _pasted() {
+    final String text = utf8
+        .decode(_pasteBytes, allowMalformed: true)
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n');
+    _pasteBytes.clear();
+    _pasteSilence = 0;
+    return TermEvent(TermEventKind.paste, char: text);
   }
 
   List<TermEvent> _inCsi(int byte) {
@@ -242,6 +315,11 @@ class TermEventParser {
       _state = _ParseState.ground;
       final String params = String.fromCharCodes(_csiBytes);
       _csiBytes.clear();
+      if (byte == 0x7E && params == '200') {
+        _alt = false;
+        _state = _ParseState.paste;
+        return const <TermEvent>[];
+      }
       return <TermEvent>[_finish(_csiEvent(params, byte))];
     }
     _csiBytes.add(byte);
@@ -328,18 +406,20 @@ class TermEventParser {
       return const TermEvent(TermEventKind.unknown);
     }
 
-    final TermEvent key = _csiKey(params, terminator);
-    return _hasAltModifier(params) ? key._withAlt() : key;
+    final int modifiers = _modifiers(params);
+    return _csiKey(params, terminator)._with(
+      // Alt and Meta.
+      alt: modifiers & 0x0A != 0,
+      shift: modifiers & 0x01 != 0,
+    );
   }
 
-  /// xterm reports modifiers as a second parameter, `1 + bits` with Alt as
-  /// bit 2 and Meta as bit 8: `ESC [1;3D` is Alt+Left.
-  bool _hasAltModifier(String params) {
-    if (!params.contains(';')) {
-      return false;
-    }
+  /// xterm reports modifiers as a second parameter, `1 + bits` with Shift as
+  /// bit 1, Alt as bit 2 and Meta as bit 8: `ESC [1;3D` is Alt+Left.
+  int _modifiers(String params) {
+    if (!params.contains(';')) return 0;
     final List<int> values = _intParams(params);
-    return values.length >= 2 && values[1] > 1 && ((values[1] - 1) & 0x0A) != 0;
+    return values.length < 2 || values[1] < 1 ? 0 : values[1] - 1;
   }
 
   TermEvent _csiKey(String params, String terminator) {
@@ -356,6 +436,8 @@ class TermEventParser {
         return const TermEvent(TermEventKind.home);
       case 'F':
         return const TermEvent(TermEventKind.end);
+      case 'Z':
+        return const TermEvent(TermEventKind.tab, shift: true);
       case '~':
         final List<int> values = _intParams(params);
         final int code = values.isEmpty ? -1 : values.first;
@@ -435,10 +517,12 @@ class TermEventParser {
       return _wheel(code, row, col);
     }
     if ((code & 32) != 0) {
-      // Any-motion tracking (?1003): plain motion or a drag (button held).
-      // The screen distinguishes drag from hover via its own tracked
-      // pressed state, not from this packet, so both map to mouseMove.
-      return TermEvent(TermEventKind.mouseMove, row: row, col: col);
+      return TermEvent(
+        TermEventKind.mouseMove,
+        row: row,
+        col: col,
+        button: code & 0x03,
+      );
     }
     return TermEvent(
       pressed ? TermEventKind.mouseDown : TermEventKind.mouseUp,

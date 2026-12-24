@@ -1,3 +1,4 @@
+import 'package:multiplexor/services/app_header.dart';
 import 'package:multiplexor/services/monitor/metric_sample.dart';
 import 'package:multiplexor/services/monitor/monitor_detail_model.dart';
 import 'package:multiplexor/services/monitor/monitor_frame_util.dart';
@@ -9,6 +10,8 @@ import 'package:multiplexor/services/runtime_state.dart';
 import 'package:multiplexor/utils/terminal/ansi.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:test/test.dart';
+
+import 'support/console_controls.dart';
 
 /// Fixed clock for every frame under test. UTC, as builders require.
 final DateTime now = DateTime.utc(2026, 7, 30, 14, 5);
@@ -433,10 +436,10 @@ void main() {
         expect(rows[11], contains('running · 15m'));
         expect(rows[20], startsWith('└'));
 
-        expect(rows[21], contains('[ STOP ]'));
-        expect(rows[21], contains('[ DETAIL ]'));
-        expect(rows[22], contains('[ + NEW ]'));
-        expect(rows[22], contains('[ CONSOLES ]'));
+        expect(rows[21], contains('[STOP]'));
+        expect(rows[21], contains('[DETAIL]'));
+        expect(rows[22], contains('[+ NEW]'));
+        expect(rows[22], contains('[CONSOLES]'));
         expect(rows[23], contains('q quit'));
       },
     );
@@ -727,19 +730,19 @@ void main() {
       final List<String> stopped = stripAll(
         frameOf(snapshot: mixedFleet(), selectedIndex: 1).rows,
       );
-      expect(stopped[21], isNot(contains('[ START ]')));
-      expect(stopped[21], contains('[ DETAIL ]'));
-      expect(stopped[21], contains('[ MORE ]'));
-      expect(stopped[21], isNot(contains('[ STOP ]')));
-      expect(stopped[21], isNot(contains('[ RESTART ]')));
+      expect(stopped[21], isNot(contains('[START]')));
+      expect(stopped[21], contains('[DETAIL]'));
+      expect(stopped[21], contains('[MORE]'));
+      expect(stopped[21], isNot(contains('[STOP]')));
+      expect(stopped[21], isNot(contains('[RESTART]')));
 
       final List<String> running = stripAll(
         frameOf(snapshot: mixedFleet(), selectedIndex: 0).rows,
       );
-      expect(running[21], contains('[ STOP ]'));
-      expect(running[21], contains('[ RESTART ]'));
-      expect(running[21], contains('[ CONSOLE ]'));
-      expect(running[21], isNot(contains('[ START ]')));
+      expect(running[21], contains('[STOP]'));
+      expect(running[21], contains('[RESTART]'));
+      expect(running[21], contains('[CONSOLE]'));
+      expect(running[21], isNot(contains('[START]')));
     });
 
     test('shows every remote address and disables blocked operations', () {
@@ -776,9 +779,9 @@ void main() {
         contains('ADVERTISED play.example.test:25565 · alt.example.test:25566'),
       );
       expect(text, contains('BIND 0.0.0.0:25565 · [::]:25566'));
-      expect(text, contains('[ STOP ]'));
-      expect(text, contains('[ RESTART ]'));
-      expect(text, contains('[ CONSOLE ]'));
+      expect(text, contains('[STOP]'));
+      expect(text, contains('[RESTART]'));
+      expect(text, contains('[CONSOLE]'));
       expect(hits, isNot(contains('act:stop')));
       expect(hits, isNot(contains('act:restart')));
       expect(hits, isNot(contains('act:console')));
@@ -803,8 +806,8 @@ void main() {
           .toSet();
 
       expect(text, contains('REMOTE NOT CONNECTED'));
-      expect(text, contains('[ CONNECTION ]'));
-      expect(text, isNot(contains('[ + NEW ]')));
+      expect(text, contains('[CONNECTION]'));
+      expect(text, isNot(contains('[+ NEW]')));
       expect(hits, contains('ws:connect'));
       expect(hits, isNot(contains('ws:new')));
     });
@@ -835,7 +838,7 @@ void main() {
           );
 
       expect(rows[prompt + 1], contains('key rejected'));
-      expect(rows[connect.row], contains('[ CONNECTION ]'));
+      expect(rows[connect.row], contains('[CONNECTION]'));
       expect(connect.row, prompt + 2);
     });
 
@@ -853,24 +856,20 @@ void main() {
       final String text = stripAll(frame.rows).join('\n');
 
       expect(text, contains('NO SERVERS'));
-      expect(text, contains('[ + NEW ]'));
-      expect(text, contains('[ CONNECTION ]'));
+      expect(text, contains('[+ NEW]'));
+      expect(text, contains('[CONNECTION]'));
     });
 
-    test('paints only the hovered chip with the accent tone', () {
+    test('fills only the hovered chip', () {
       final List<String> rows = frameOf(
         theme: color,
         hoveredId: 'act:stop',
       ).rows;
-      expect(rows[21], contains('${color.bold}${color.accent}[ STOP ]'));
-      expect(
-        rows[21],
-        isNot(contains('${color.bold}${color.accent}[ RESTART ]')),
-      );
-      expect(
-        rows[22],
-        isNot(contains('${color.bold}${color.accent}[ + NEW ]')),
-      );
+      final String hot = '${color.bold}${color.textStrong}';
+      expect(rows[21], contains(color.selectionBar));
+      expect(rows[21], contains('${hot}STOP'));
+      expect(rows[21], isNot(contains('${hot}RESTART')));
+      expect(rows[22], isNot(contains(color.selectionBar)));
     });
 
     test('flashes the pressed chip instead of its hover tone', () {
@@ -879,7 +878,7 @@ void main() {
         hoveredId: 'ws:new',
         pressedId: 'ws:new',
       ).rows;
-      expect(rows[22], contains('${color.bold}${color.textStrong}[ + NEW ]'));
+      expect(rows[22], contains('${color.bold}${color.primaryButton} + NEW '));
     });
 
     test('renders the empty workspace with a prompt and a new-server chip', () {
@@ -893,7 +892,7 @@ void main() {
       expect(serverHits(frame.hitboxes), isEmpty);
       expect(
         joined,
-        isNot(contains('[ DETAIL ]')),
+        isNot(contains('[DETAIL]')),
         reason: 'no selection means no selection bar',
       );
 
@@ -901,13 +900,13 @@ void main() {
         (String row) => row.contains('NO SERVERS'),
       );
       final int chipRow = rows.indexWhere(
-        (String row) => row.contains('[ + NEW ]'),
+        (String row) => row.contains('[+ NEW]'),
       );
       expect(chipRow, promptRow + 1);
-      final int at = rows[chipRow].indexOf('[ + NEW ]');
+      final int at = rows[chipRow].indexOf('[+ NEW]');
       expect(buttonAt(frame.hitboxes, row: chipRow, col: at), 'ws:new');
       expect(rows.last, contains('q quit'));
-      expect(rows[rows.length - 2], contains('[ CONSOLES ]'));
+      expect(rows[rows.length - 2], contains('[CONSOLES]'));
     });
 
     test('drops whole footer hints instead of clipping them at 80 columns', () {
@@ -1084,7 +1083,7 @@ void main() {
       updateLabel: 'u CHECK FOR UPDATE',
     );
 
-    /// Asserts the `[ LABEL ]` chip on [row] is covered by a button hitbox
+    /// Asserts the `[LABEL]` chip on [row] is covered by a button hitbox
     /// carrying [id] over exactly its own columns.
     void expectChip(
       List<String> rows,
@@ -1093,9 +1092,9 @@ void main() {
       String id,
       String label,
     ) {
-      final int at = rows[row].indexOf('[ $label ]');
+      final int at = rows[row].indexOf('[$label]');
       expect(at, greaterThanOrEqualTo(0), reason: 'no $label chip on row $row');
-      final int last = at + label.length + 3;
+      final int last = at + label.length + 1;
       expect(
         buttonAt(hits, row: row, col: at),
         id,
@@ -1169,22 +1168,22 @@ void main() {
         (local, 'REMOTE'),
         (remote, 'LOCAL'),
       ]) {
+        final String other = label == 'LOCAL'
+            ? AppTab.local.hitId
+            : AppTab.remote.hitId;
         final MonitorHitbox hit = frame.hitboxes.singleWhere(
-          (MonitorHitbox item) => item.id == viewSwitchHitId,
+          (MonitorHitbox item) => item.id == other,
         );
         final String row = Ansi.strip(frame.rows[hit.row]);
         expect(row.substring(hit.colStart, hit.colEnd), label);
-        expect(
-          hitTest(frame.hitboxes, row: hit.row, col: hit.colStart),
-          viewSwitchHitId,
-        );
+        expect(hitTest(frame.hitboxes, row: hit.row, col: hit.colStart), other);
         expect(
           hitTest(frame.hitboxes, row: hit.row, col: hit.colEnd - 1),
-          viewSwitchHitId,
+          other,
         );
         expect(
           hitTest(frame.hitboxes, row: hit.row, col: hit.colEnd),
-          isNot(viewSwitchHitId),
+          isNot(other),
         );
       }
     });
@@ -1201,7 +1200,7 @@ void main() {
         ),
       );
       final MonitorHitbox hit = frame.hitboxes.singleWhere(
-        (MonitorHitbox item) => item.id == viewSwitchHitId,
+        (MonitorHitbox item) => item.id == AppTab.local.hitId,
       );
 
       expect(
@@ -1224,10 +1223,13 @@ void main() {
           );
           final String row = Ansi.strip(frame.rows.first);
           final MonitorHitbox workspace = frame.hitboxes.singleWhere(
-            (MonitorHitbox hit) => hit.id == workspaceHeaderHitId,
+            (MonitorHitbox hit) => hit.id == workspaceMenuHitId,
           );
           final MonitorHitbox switchView = frame.hitboxes.singleWhere(
-            (MonitorHitbox hit) => hit.id == viewSwitchHitId,
+            (MonitorHitbox hit) =>
+                hit.id ==
+                (view == MonitorView.local ? AppTab.remote : AppTab.local)
+                    .hitId,
           );
           expect(row.length, columns);
           expect(
@@ -1243,26 +1245,23 @@ void main() {
           for (int col = workspace.colStart; col < workspace.colEnd; col++) {
             expect(
               hitTest(frame.hitboxes, row: 0, col: col),
-              workspaceHeaderHitId,
+              workspaceMenuHitId,
             );
           }
           expect(
             hitTest(frame.hitboxes, row: 0, col: workspace.colEnd),
-            isNot(workspaceHeaderHitId),
+            isNot(workspaceMenuHitId),
           );
         }
       }
     });
 
-    test('workspace and instance modals shield both header actions', () {
+    test('the instance card shields both header actions', () {
       final MonitorFrame base = frameOf();
-      for (final MonitorModalState modal in <MonitorModalState>[
-        const WorkspaceModal(),
-        const InstanceModal('alpha'),
-      ]) {
+      {
         final MonitorFrame overlay = overlayModal(
           base: base,
-          modal: modal,
+          modal: const InstanceModal('alpha'),
           latest: null,
           locked: false,
           isolated: false,
@@ -1271,8 +1270,8 @@ void main() {
           lines: 24,
         );
         for (final String id in <String>[
-          workspaceHeaderHitId,
-          viewSwitchHitId,
+          workspaceMenuHitId,
+          AppTab.remote.hitId,
         ]) {
           final MonitorHitbox original = base.hitboxes.singleWhere(
             (MonitorHitbox hit) => hit.id == id,
@@ -1310,10 +1309,10 @@ void main() {
           ).rows.first;
 
       final String normal = header();
-      final String hovered = header(hoveredId: viewSwitchHitId);
+      final String hovered = header(hoveredId: AppTab.remote.hitId);
       final String pressed = header(
-        hoveredId: viewSwitchHitId,
-        pressedId: viewSwitchHitId,
+        hoveredId: AppTab.remote.hitId,
+        pressedId: AppTab.remote.hitId,
       );
       expect(Ansi.strip(hovered), Ansi.strip(normal));
       expect(Ansi.strip(pressed), Ansi.strip(normal));
@@ -1341,8 +1340,8 @@ void main() {
             pressedId: pressedId,
           ).rows.first;
       final String normal = header();
-      final String hovered = header(hoveredId: workspaceHeaderHitId);
-      final String pressed = header(pressedId: workspaceHeaderHitId);
+      final String hovered = header(hoveredId: workspaceMenuHitId);
+      final String pressed = header(pressedId: workspaceMenuHitId);
       expect(Ansi.strip(hovered), Ansi.strip(normal));
       expect(Ansi.strip(pressed), Ansi.strip(normal));
       expect(hovered, contains('${color.bold}${color.accent}W WORKSPACES'));
@@ -1523,8 +1522,31 @@ void main() {
       final Set<String> drawn = <String>{
         for (final MonitorFrame frame in <MonitorFrame>[
           // A running selection draws STOP/RESTART/CONSOLE, a stopped one
-          // keeps MORE, and an empty workspace draws the `+ NEW` prompt —
-          // between them every chip the dashboard has.
+          // keeps MORE, an empty workspace draws the `+ NEW` prompt and the
+          // full layout adds Start and the checked servers' More: between
+          // them every chip the dashboard has.
+          for (final (int focus, Set<String> checked) in <(int, Set<String>)>[
+            (1, <String>{}),
+            (0, <String>{'alpha', 'gamma'}),
+          ])
+            buildMonitorFrame(
+              snapshot: MonitorSnapshot(
+                instances: mixedFleet().instances,
+                history: mixedFleet().history,
+                consumerName: 'Local',
+                groupedLocal: true,
+              ),
+              selectedIndex: focus,
+              checkedInstances: checked,
+              interactive: true,
+              frame: 0,
+              columns: 132,
+              lines: 40,
+              theme: MonitorTheme.plain(),
+              range: range,
+              now: now,
+              clockNow: now,
+            ),
           frameOf(snapshot: twoServers(), columns: 132, lines: 40),
           frameOf(snapshot: mixedFleet(), selectedIndex: 1),
           frameOf(
@@ -1659,14 +1681,15 @@ void main() {
       return buildDetailFrame(
         instance: 'alpha',
         history: history ?? runHistory('alpha'),
-        logLines:
-            logLines ??
-            List<String>.generate(
-              40,
-              (int index) =>
-                  '[14:0${index % 10}:11] [Server thread/INFO]: '
-                  'tick $index completed',
-            ),
+        controls: consoleControls(
+          logLines ??
+              List<String>.generate(
+                40,
+                (int index) =>
+                    '[14:0${index % 10}:11] [Server thread/INFO]: '
+                    'tick $index completed',
+              ),
+        ),
         frame: 1,
         columns: columns,
         lines: lines,
@@ -1686,10 +1709,10 @@ void main() {
       expect(joined, matches(RegExp(r'┌─ MEM \d+(\.\d)?G ')));
       expect(joined, matches(RegExp(r'┌─ PLAYERS \d+ ')));
       expect(joined, contains('┌─ NETWORK PPS · RX/TX '));
-      expect(joined, contains('┌─ LOG '));
-      expect(joined, contains('latest.log'));
-      expect(joined, contains('[esc] back'));
-      expect(joined, contains('DETAIL · 15m'));
+      expect(joined, contains('[Console]'));
+      expect(joined, contains('tick 39 completed'));
+      expect(joined, contains('Esc Back'));
+      expect(joined, contains('15m'));
       expect(joined, contains('alpha'));
       final String networkTop = stripAll(
         rows,
@@ -1707,7 +1730,7 @@ void main() {
       final List<String> stripped = stripAll(rows);
       final String joined = stripped.join('\n');
       expect(joined, contains('┌─ TPS '));
-      expect(joined, contains('┌─ LOG '));
+      expect(joined, contains('tick 39 completed'));
       for (final String row in stripped) {
         expect(
           row.split('┌').length - 1,
@@ -1727,19 +1750,11 @@ void main() {
       expect(narrow, contains('NETWORK PPS'));
     });
 
-    test('renders the log-empty row when there are no log lines', () {
+    test('says so when a console has no output', () {
       final String joined = stripAll(
         detail(logLines: const <String>[]),
       ).join('\n');
-      expect(joined, contains('log empty'));
-      expect(joined, contains('latest.log'));
-    });
-
-    test('badges the log panel "no log" when the sample has no log path', () {
-      final String joined = stripAll(
-        detail(history: stoppedHistory('alpha')),
-      ).join('\n');
-      expect(joined, contains('no log'));
+      expect(joined, contains('No output yet'));
     });
 
     test('renders n/a rather than zeros when the latest sample is bare', () {
@@ -1782,6 +1797,114 @@ void main() {
       final List<String> rows = detail(theme: color);
       expectExactFrame(rows, 132, 40);
       expect(rows.any((String row) => row.contains('\x1B')), isTrue);
+    });
+
+    group('buttons', () {
+      MonitorFrame frame({
+        int columns = 132,
+        List<MetricSample>? history,
+        MonitorTheme? theme,
+        String? pending,
+        bool blocked = false,
+        bool focused = false,
+        String? hovered,
+      }) => buildDetailFrame(
+        instance: 'alpha',
+        history: history ?? runHistory('alpha'),
+        controls: consoleControls(const <String>['tick'], focused: focused),
+        frame: 1,
+        columns: columns,
+        lines: 30,
+        theme: theme ?? MonitorTheme.plain(),
+        range: range,
+        now: now,
+        pending: pending,
+        blocked: blocked,
+        hoveredId: hovered,
+      );
+
+      Map<String, String> targets(MonitorFrame frame, int row) =>
+          <String, String>{
+            for (final MonitorHitbox box in frame.hitboxes)
+              if (box.row == row)
+                box.id: Ansi.strip(
+                  frame.rows[row],
+                ).substring(box.colStart, box.colEnd).trim(),
+          };
+
+      test('sit in the header, each target on its own label', () {
+        expect(targets(frame(), 0), <String, String>{
+          'act:restart': '[R Restart]',
+          'act:stop': '[S Stop]',
+          'range': '[r 15m ▾]',
+          'menu:server': '[m Actions ▾]',
+          'view:back': '[Esc Back]',
+        });
+        expect(targets(frame(theme: color), 0), <String, String>{
+          'act:restart': 'R Restart',
+          'act:stop': 'S Stop',
+          'range': 'r 15m ▾',
+          'menu:server': 'm Actions ▾',
+          'view:back': 'Esc Back',
+        });
+      });
+
+      test('offer Start to a stopped server', () {
+        final Map<String, String> found = targets(
+          frame(history: stoppedHistory('alpha')),
+          0,
+        );
+        expect(found['act:start'], '[s Start]');
+        expect(found.keys, isNot(contains('act:stop')));
+        expect(found.keys, isNot(contains('act:restart')));
+      });
+
+      test('are off while the server is busy or blocked', () {
+        for (final MonitorFrame shown in <MonitorFrame>[
+          frame(pending: 'stopping'),
+          frame(blocked: true),
+        ]) {
+          expect(shown.rows.first, contains('Stop'));
+          expect(targets(shown, 0).keys, <String>[
+            'range',
+            'menu:server',
+            'view:back',
+          ]);
+        }
+      });
+
+      test('give up the power buttons first on a narrow screen', () {
+        final MonitorFrame narrow = frame(columns: 44);
+        expect(narrow.rows.first, contains('alpha'));
+        expect(
+          targets(narrow, 0).keys,
+          containsAll(<String>['menu:server', 'view:back']),
+        );
+        expect(targets(narrow, 0).keys, isNot(contains('act:restart')));
+        expectExactFrame(narrow.rows, 44, 30);
+      });
+
+      test('the key hints take a click', () {
+        expect(
+          targets(frame(), 29),
+          containsPair('key:arrowRight', '→ Console'),
+        );
+        expect(
+          targets(frame(), 29),
+          containsPair('app:commands', 'Ctrl+K Commands'),
+        );
+        expect(
+          targets(frame(focused: true), 29),
+          containsPair('console:find', 'Ctrl+F Find'),
+        );
+      });
+
+      test('light up under the pointer without moving', () {
+        final MonitorFrame plain = frame(theme: color);
+        final MonitorFrame lit = frame(theme: color, hovered: 'act:stop');
+        expect(lit.rows.first, isNot(plain.rows.first));
+        expect(Ansi.strip(lit.rows.first), Ansi.strip(plain.rows.first));
+      });
     });
   });
 }

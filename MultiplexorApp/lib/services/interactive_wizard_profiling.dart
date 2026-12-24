@@ -13,27 +13,27 @@ extension _RemoteProfiling on InteractiveWizard {
         'Restore startup settings',
         'Open live tunnel',
         'Configure node SSH host',
-        'Back',
       ]);
-      if (selected == 7) return;
-      final List<String>? arguments = switch (selected) {
-        0 => <String>['check', identifier],
-        1 => await _remoteProfileStartArguments(profile, identifier),
-        2 => <String>['status', identifier],
-        3 => <String>[
-          'fetch',
-          identifier,
-          if (await Ui.confirm(
-            'Open the downloaded snapshot in JProfiler?',
-            defaultValue: false,
-          ))
-            '--open',
-        ],
-        4 => <String>['recover', identifier],
-        5 => <String>['live', identifier],
-        6 => await _remoteProfileHostArguments(identifier),
-        _ => null,
-      };
+      final List<String>? arguments = await Ui.step<List<String>?>(
+        () async => switch (selected) {
+          0 => <String>['check', identifier],
+          1 => await _remoteProfileStartArguments(profile, identifier),
+          2 => <String>['status', identifier],
+          3 => <String>[
+            'fetch',
+            identifier,
+            if (await Ui.confirm(
+              'Open the downloaded snapshot in JProfiler?',
+              defaultValue: false,
+            ))
+              '--open',
+          ],
+          4 => <String>['recover', identifier],
+          5 => <String>['live', identifier],
+          6 => await _remoteProfileHostArguments(identifier),
+          _ => null,
+        },
+      );
       if (arguments == null) continue;
       final int code = await handleRemoteProfile(<String>[
         ...arguments,
@@ -100,7 +100,7 @@ extension _RemoteProfiling on InteractiveWizard {
         ? '120s'
         : await Ui.input(
             'Recording duration',
-            defaultValue: '120s',
+            initialValue: '120s',
             validator: (String value) {
               try {
                 RemoteProfileCommand.parseDuration(value);
@@ -160,7 +160,7 @@ extension _RemoteProfiling on InteractiveWizard {
     );
     final String port = await Ui.input(
       'SSH port',
-      defaultValue: '22',
+      initialValue: '22',
       validator: (String value) {
         final int? port = int.tryParse(value);
         return port != null && port > 0 && port <= 65535;

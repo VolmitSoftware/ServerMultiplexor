@@ -5,6 +5,7 @@ import 'package:test/test.dart';
 /// Win32 MOUSE_EVENT_RECORD button and flag bits.
 const int _left = 0x0001;
 const int _back = 0x0008;
+const int _moved = 0x0001;
 const int _wheeled = 0x0004;
 const int _hWheeled = 0x0008;
 
@@ -66,6 +67,21 @@ void main() {
       final WindowsMouseTranslator mouse = WindowsMouseTranslator();
       expect(mouse.translate(col: 3, row: 3, buttons: _back, flags: 0), isNull);
       expect(mouse.translate(col: 3, row: 3, buttons: 0, flags: 0), isNull);
+    });
+
+    test('reports plain motion only while hover is on', () {
+      final WindowsMouseTranslator mouse = WindowsMouseTranslator();
+      expect(
+        mouse.translate(col: 3, row: 5, buttons: 0, flags: _moved),
+        isNull,
+      );
+      mouse.hover = true;
+      final TermEvent event = _parse(
+        mouse.translate(col: 3, row: 5, buttons: 0, flags: _moved),
+      ).single;
+      expect(event.kind, TermEventKind.mouseMove);
+      expect(event.button, 3);
+      expect((event.col, event.row), (3, 5));
     });
   });
 }

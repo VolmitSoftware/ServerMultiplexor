@@ -41,22 +41,47 @@ void main() {
       );
     });
 
-    test('maps tab to the Local and Remote view switch', () {
-      expect(
-        monitorActionForEvent(const TermEvent(TermEventKind.tab)),
-        MonitorAction.switchView,
-      );
+    test('Tab steps through the views and the digits name one', () {
+      MonitorAction tab({bool shift = false}) =>
+          monitorActionForEvent(TermEvent(TermEventKind.tab, shift: shift));
+      expect(tab(), MonitorAction.nextTab);
+      expect(tab(shift: true), MonitorAction.previousTab);
+      expect(monitorActionForEvent(typed('1')), MonitorAction.localTab);
+      expect(monitorActionForEvent(typed('2')), MonitorAction.remoteTab);
+      expect(monitorActionForEvent(typed('3')), MonitorAction.projects);
+      expect(monitorActionForEvent(typed('p')), MonitorAction.projects);
+      expect(monitorActionForEvent(typed('m')), MonitorAction.menu);
     });
 
     test('maps the uppercase quick actions to their instance commands', () {
       expect(monitorActionForEvent(typed('S')), MonitorAction.stop);
       expect(monitorActionForEvent(typed('X')), MonitorAction.kill);
-      expect(monitorActionForEvent(typed('O')), MonitorAction.console);
+      expect(monitorActionForEvent(typed('R')), MonitorAction.restart);
+      expect(monitorActionForEvent(typed('O')), MonitorAction.attach);
     });
 
-    test('Shift+R repaints while plain r still cycles the chart range', () {
-      expect(monitorActionForEvent(typed('R')), MonitorAction.repaint);
-      expect(monitorActionForEvent(typed('r')), MonitorAction.cycleRange);
+    test('Ctrl+L repaints, Ctrl+F finds and Ctrl+O zooms the console', () {
+      TermEvent control(String char) =>
+          TermEvent(TermEventKind.control, char: char);
+      expect(monitorActionForEvent(control('l')), MonitorAction.repaint);
+      expect(monitorActionForEvent(control('f')), MonitorAction.find);
+      expect(monitorActionForEvent(control('o')), MonitorAction.zoom);
+      expect(monitorActionForEvent(control('x')), MonitorAction.none);
+    });
+
+    test('arrows, Home, End and page keys move without a letter', () {
+      MonitorAction of(TermEventKind kind, {bool shift = false}) =>
+          monitorActionForEvent(TermEvent(kind, shift: shift));
+      expect(of(TermEventKind.arrowUp, shift: true), MonitorAction.extendUp);
+      expect(
+        of(TermEventKind.arrowDown, shift: true),
+        MonitorAction.extendDown,
+      );
+      expect(of(TermEventKind.arrowRight), MonitorAction.focusConsole);
+      expect(of(TermEventKind.home), MonitorAction.first);
+      expect(of(TermEventKind.end), MonitorAction.last);
+      expect(of(TermEventKind.pageUp), MonitorAction.pageUp);
+      expect(of(TermEventKind.pageDown), MonitorAction.pageDown);
     });
 
     test('opens all consoles with either case of G', () {
@@ -71,7 +96,7 @@ void main() {
       expect(monitorActionForEvent(typed('+')), MonitorAction.newInstance);
       expect(monitorActionForEvent(typed('p')), MonitorAction.projects);
       expect(monitorActionForEvent(typed('!')), MonitorAction.attention);
-      expect(monitorActionForEvent(typed('b')), MonitorAction.buildMenu);
+      expect(monitorActionForEvent(typed('b')), MonitorAction.bulkMenu);
       expect(monitorActionForEvent(typed('c')), MonitorAction.switchConsumer);
       expect(monitorActionForEvent(typed('r')), MonitorAction.cycleRange);
       expect(monitorActionForEvent(typed('q')), MonitorAction.quit);
@@ -85,12 +110,13 @@ void main() {
           MonitorAction.toggleSelection,
         );
         expect(monitorActionForEvent(typed('a')), MonitorAction.selectAll);
+        expect(monitorActionForEvent(typed('v')), MonitorAction.checkNext);
         expect(
-          monitorActionForEvent(typed('v')),
-          MonitorAction.toggleSelection,
+          monitorActionForEvent(typed('i')),
+          MonitorAction.invertSelection,
         );
         expect(monitorActionForEvent(typed('x')), MonitorAction.clearSelection);
-        expect(monitorActionForEvent(typed('b')), MonitorAction.buildMenu);
+        expect(monitorActionForEvent(typed('b')), MonitorAction.bulkMenu);
         expect(monitorActionForEvent(typed('A')), MonitorAction.none);
         expect(monitorActionForEvent(typed('X')), MonitorAction.kill);
       },
@@ -104,7 +130,7 @@ void main() {
       expect(monitorActionForEvent(typed(' ')), MonitorAction.toggleSelection);
       expect(
         monitorActionForEvent(typed('v'), groupedLocal: true),
-        MonitorAction.toggleSelection,
+        MonitorAction.checkNext,
       );
     });
 
@@ -141,14 +167,14 @@ void main() {
       expect(monitorActionForEvent(typed('C')), MonitorAction.none);
       expect(monitorActionForEvent(typed('Q')), MonitorAction.none);
       expect(monitorActionForEvent(typed('W')), MonitorAction.none);
-      expect(monitorActionForEvent(typed('s')), MonitorAction.none);
+      expect(monitorActionForEvent(typed('s')), MonitorAction.start);
       expect(monitorActionForEvent(typed('x')), MonitorAction.clearSelection);
-      expect(monitorActionForEvent(typed('o')), MonitorAction.none);
+      expect(monitorActionForEvent(typed('o')), MonitorAction.sort);
     });
 
     test('maps unbound characters to none', () {
-      expect(monitorActionForEvent(typed('z')), MonitorAction.none);
-      expect(monitorActionForEvent(typed('1')), MonitorAction.none);
+      expect(monitorActionForEvent(typed('y')), MonitorAction.none);
+      expect(monitorActionForEvent(typed('4')), MonitorAction.none);
       expect(monitorActionForEvent(typed('')), MonitorAction.none);
     });
 
@@ -168,6 +194,12 @@ void main() {
         TermEventKind.char,
         TermEventKind.backspace,
         TermEventKind.delete,
+        TermEventKind.arrowRight,
+        TermEventKind.home,
+        TermEventKind.end,
+        TermEventKind.pageUp,
+        TermEventKind.pageDown,
+        TermEventKind.ctrlK,
       };
       final Iterable<TermEventKind> unbound = TermEventKind.values.where(
         (TermEventKind kind) => !bound.contains(kind),
@@ -206,23 +238,6 @@ void main() {
         range = nextRange(range);
       }
       expect(range, const Duration(minutes: 15));
-    });
-  });
-
-  group('monitorBackTarget', () {
-    test('unwinds exactly one visible layer per Escape press', () {
-      expect(
-        monitorBackTarget(modalOpen: true, detailOpen: true),
-        MonitorBackTarget.modal,
-      );
-      expect(
-        monitorBackTarget(modalOpen: false, detailOpen: true),
-        MonitorBackTarget.detail,
-      );
-      expect(
-        monitorBackTarget(modalOpen: false, detailOpen: false),
-        MonitorBackTarget.dashboard,
-      );
     });
   });
 

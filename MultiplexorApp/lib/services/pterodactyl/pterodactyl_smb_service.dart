@@ -680,19 +680,17 @@ final class PterodactylSmbService {
     final List<PterodactylSshHostKeyCandidate> candidates =
         <PterodactylSshHostKeyCandidate>[];
     for (final PterodactylSmbMountTarget endpoint in endpoints.values) {
-      final PterodactylSmbCommandResult scanned = await _runner.run(
-        'ssh-keyscan',
-        <String>[
-          '-T',
-          '5',
-          '-p',
-          '${endpoint.port}',
-          '-t',
-          'ed25519,ecdsa,rsa',
-          '--',
-          endpoint.host,
-        ],
-      );
+      final PterodactylSmbCommandResult scanned = await _runner
+          .run('ssh-keyscan', <String>[
+            '-T',
+            '5',
+            '-p',
+            '${endpoint.port}',
+            '-t',
+            'ed25519,ecdsa,rsa',
+            '--',
+            endpoint.host,
+          ]);
       final List<String> lines = scanned.stdout
           .split('\n')
           .map((String line) => line.trim())

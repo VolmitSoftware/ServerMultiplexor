@@ -128,8 +128,9 @@ class LocalMonitorFeed implements MonitorMetricsSource {
     }
   }
 
-  /// Highest of three recent readings on the slowest running server. One
-  /// bad tick or a repeated sample must never slow down the build queue.
+  /// Highest of three recent readings on the slowest server with players. One
+  /// bad tick, a repeated sample or a busy server nobody is on must never slow
+  /// down the build queue.
   ({DateTime time, double? tps})? get buildHealth {
     final captured = _samplers.values
         .map((s) => s.lastSuccessfulSweep)
@@ -141,7 +142,8 @@ class LocalMonitorFeed implements MonitorMetricsSource {
       if (sampler.lastSuccessfulSweep != time) continue;
       for (final name in sampler.instances) {
         final samples = sampler.history(name).reversed.take(3).toList();
-        if (samples.map((s) => s.ts).toSet().length != 3 ||
+        if ((samples.firstOrNull?.players ?? 0) == 0 ||
+            samples.map((s) => s.ts).toSet().length != 3 ||
             samples.first.ts != time ||
             time.difference(samples.last.ts) > const Duration(seconds: 10) ||
             samples.any(

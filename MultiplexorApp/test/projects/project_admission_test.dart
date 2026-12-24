@@ -5,420 +5,777 @@ import 'package:multiplexor/services/projects/project_build_limits.dart';
 import 'package:multiplexor/services/projects/project_host.dart';
 import 'package:test/test.dart';
 
-void main() {
-  final limits = ProjectBuildLimits(
-    auto: true,
-    jobs: 8,
-    memoryMiB: 8192,
-    workers: 8,
-  );
-  test('workers, forks and heap grow beyond legacy target hints', () async {
-    final host = ProjectBuildLimits(
-      auto: true,
-      jobs: 18,
-      workers: 18,
-      memoryMiB: 131072,
-    );
-    final admission = ProjectAdmission(
-      () => host,
-      probe: (_) async =>
-          const ProjectHostSample(18, 131072, 73728, false, 10, {}),
-    );
-    final allocation = await admission.run(
-      run: 'one',
-      key: 'compile',
-      ceiling: host,
-      memory: 2048,
-      workers: 2,
-      auto: true,
-      build: (a) async => a,
-    );
-    expect(allocation.workers, 18);
-    expect(allocation.memoryMiB, greaterThan(2048));
-    expect(allocation.daemonHeapMiB, greaterThan(2048));
-    expect(allocation.testForks, greaterThan(1));
-    final args = allocation.gradleArguments('.', const [
-      '-Dorg.gradle.jvmargs=-Xmx2g -XX:ActiveProcessorCount=2 -Dfile.encoding=UTF-8',
-    ]);
-    expect(args, contains('--max-workers=18'));
-    final jvm = args.singleWhere(
-      (arg) => arg.startsWith('-Dorg.gradle.jvmargs='),
-    );
-    expect(jvm, contains('-XX:ActiveProcessorCount=18'));
-    expect(jvm, isNot(contains('-Xmx2g')));
-    expect(jvm, contains('-Dfile.encoding=UTF-8'));
-    expect(args, isNot(contains('--no-parallel')));
-  });
+ProjectBuildLimits automatic(
+  int cores, {
+  ProjectMode mode = ProjectMode.auto,
+}) => ProjectBuildLimits(
+  auto: true,
+  mode: mode,
+  jobs: cores,
+  workers: cores,
+  memoryMiB: 131072,
+);
 
-  test('automatic memory grants stay within live headroom', () async {
-    final admission = ProjectAdmission(
-      () => limits,
-      probe: (_) async =>
-          const ProjectHostSample(8, 16384, 6144, false, 10, {}),
-    );
-    final a = await admission.run(
-      run: 'one',
-      key: 'compile',
-      ceiling: limits,
-      memory: 2048,
-      workers: 2,
-      auto: true,
-      build: (a) async => a,
-    );
-    expect(a.memoryMiB, 4096);
-  });
-
-  test(
-    'single-worker compilers can use spare memory in a wide queue',
-    () async {
-      final policy = ProjectBuildLimits(
-        auto: true,
-        jobs: 2,
-        workers: 2,
-        memoryMiB: 16384,
-      );
-      final admission = ProjectAdmission(
-        () => policy,
-        probe: (_) async =>
-            const ProjectHostSample(2, 16384, 10240, false, 0, {}),
-      );
-      final grants = await Future.wait([
-        for (final key in ['a', 'b'])
-          admission.run(
-            run: 'run',
-            key: key,
-            ceiling: policy,
-            memory: 2048,
-            workers: 2,
-            auto: true,
-            build: (a) async => a,
-          ),
-      ]);
-      for (final a in grants) {
-        expect(a.workers, 1);
-        expect(a.daemonHeapMiB, 2048);
-      }
-    },
-  );
-
-  test('managed Gradle builds share workers within and across JVMs', () async {
-    for (final cores in [4, 16, 36]) {
-      final host = ProjectBuildLimits(
-        auto: true,
-        jobs: cores,
-        memoryMiB: 262144,
-        workers: cores,
-      );
-      final admission = ProjectAdmission(
-        () => host,
-        probe: (_) async =>
-            ProjectHostSample(cores, 262144, 220000, false, 0, {}),
-      );
-      final stop = Completer<void>();
-      final started = <int>[];
-      final jobs = [
-        for (var i = 0; i < cores; i++)
-          admission.run<void>(
-            run: 'r',
-            key: 't$i',
-            ceiling: host,
-            memory: 2048,
-            workers: 1,
-            auto: true,
-            elastic: true,
-            build: (a) async {
-              started.add(a.workers);
-              await stop.future;
-            },
-          ),
-      ];
-      await Future<void>.delayed(Duration.zero);
-      expect(started.length * started.length, cores);
-      expect(started.reduce((a, b) => a + b), cores);
-      stop.complete();
-      await Future.wait(jobs);
-    }
-  });
-
-  test('worker shares grow as the queue narrows', () async {
-    final admission = ProjectAdmission(
-      () => limits,
-      probe: (_) async =>
-          const ProjectHostSample(8, 16384, 14000, false, 50, {}),
-    );
-    final stop = Completer<void>();
-    final started = <int>[];
-    Future<void> build(String run) => admission.run(
-      run: run,
-      key: run,
-      ceiling: limits,
-      memory: 512,
-      workers: 1,
-      auto: true,
-      build: (allocation) async {
-        started.add(allocation.workers);
-        await stop.future;
-      },
-    );
-    final jobs = [
-      build('first'),
-      build('second'),
-      build('third'),
-      build('fourth'),
-    ];
-    await Future<void>.delayed(Duration.zero);
-    expect(started, [2, 2, 2, 2]);
-    stop.complete();
-    await Future.wait(jobs);
-    await build('last');
-    expect(started.last, 8);
-  });
-
-  test(
-    'pressure pauses admissions and clears while the queue is idle',
-    () async {
-      bool pressure = true;
-      final admission = ProjectAdmission(
-        () => limits,
-        probe: (_) async => ProjectHostSample(8, 16384, 14000, pressure, 0, {}),
-      );
-      bool launched = false;
-      final build = admission.run(
-        run: 'one',
-        key: 'task',
-        ceiling: limits,
-        workers: 1,
-        memory: 1024,
-        auto: true,
-        build: (a) async {
-          launched = true;
+/// A queue on a simulated machine whose clock only moves with [advance].
+class Machine {
+  Machine({this.cores = 18, ProjectBuildLimits? limits, double? serverTps})
+    : policy = limits ?? automatic(cores) {
+    tps = serverTps;
+    admission = ProjectAdmission(
+      () => policy,
+      probe: (Set<int> roots) async => ProjectHostSample(
+        cores,
+        131072,
+        available,
+        pressure,
+        100 * (busy + other) / cores,
+        <int, int>{for (final int pid in roots) pid: resident[pid] ?? 0},
+        buildCores: busy,
+        treeCores: <int, double>{
+          for (final int pid in roots) pid: used[pid] ?? 0,
         },
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(launched, isFalse);
-      expect(admission.snapshot['waiting'], {'memory pressure': 1});
-      pressure = false;
-      await build.timeout(const Duration(seconds: 5));
-      expect(launched, isTrue);
-    },
-  );
-
-  test(
-    'the host free-memory sample already excludes resident build memory',
-    () async {
-      final small = ProjectBuildLimits(jobs: 2, memoryMiB: 4096, workers: 2);
-      final admission = ProjectAdmission(
-        () => small,
-        probe: (roots) async => ProjectHostSample(
-          2,
-          4096,
-          roots.isEmpty ? 3072 : 1800,
-          false,
-          50,
-          {if (roots.contains(20)) 20: 1024},
-        ),
-      );
-      final stop = Completer<void>();
-      final first = admission.run(
-        run: 'one',
-        key: 'a',
-        ceiling: small,
-        workers: 1,
-        memory: 1200,
-        auto: false,
-        build: (a) async {
-          a.pid = 20;
-          await stop.future;
-        },
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 1100));
-      // 1800 MiB free - 512 MiB host reserve - 176 MiB future growth = 1112.
-      await admission
-          .run(
-            run: 'two',
-            key: 'b',
-            ceiling: small,
-            workers: 1,
-            memory: 1000,
-            auto: false,
-            build: (a) async {},
-          )
-          .timeout(const Duration(seconds: 2));
-      stop.complete();
-      await first;
-    },
-  );
-
-  test(
-    'cancelled waiters and a target larger than idle capacity settle',
-    () async {
-      final admission = ProjectAdmission(
-        () => limits,
-        probe: (_) async => const ProjectHostSample(8, 4096, 1000, true, 0, {}),
-      );
-      bool cancel = false;
-      final waiting = admission.run(
-        run: 'one',
-        key: 'a',
-        ceiling: limits,
-        workers: 1,
-        memory: 512,
-        auto: true,
-        cancelled: () => cancel,
-        build: (a) async {},
-      );
-      await Future<void>.delayed(Duration.zero);
-      cancel = true;
-      admission.wake();
-      await expectLater(waiting, throwsStateError);
-      await expectLater(
-        admission.run(
-          run: 'two',
-          key: 'b',
-          ceiling: limits,
-          workers: 1,
-          memory: 4096,
-          auto: true,
-          build: (a) async {},
-        ),
-        throwsStateError,
-      );
-    },
-  );
-
-  test(
-    'a later automatic run borrows idle cores before the first finishes',
-    () async {
-      final admission = ProjectAdmission(
-        () => limits,
-        probe: (_) async => const ProjectHostSample(
-          4,
-          16384,
-          14000,
-          false,
-          0,
-          {},
-          buildCores: 0,
-        ),
-      );
-      final started = Completer<void>();
-      final release = Completer<void>();
-      Future<void> submit(String id) => admission.run<void>(
-        run: id,
-        key: 'alpha/$id',
-        ceiling: limits,
-        auto: true,
-        elastic: true,
-        workers: 1,
-        memory: 512,
-        build: (allocation) async {
-          if (id == 'plugin') {
-            started.complete();
-            await release.future;
-          } else {
-            expect(admission.snapshot['running'], 2);
-            expect(allocation.workers, greaterThan(0));
-          }
-        },
-      );
-      final first = submit('plugin');
-      try {
-        await started.future;
-        expect(
-          admission.snapshot['workersUsed'],
-          admission.snapshot['workers'],
-        );
-        await submit('api').timeout(const Duration(seconds: 15));
-      } finally {
-        release.complete();
-        await first;
-      }
-    },
-  );
-
-  test('a busy host lends unused workers within one automatic run', () async {
-    final host = ProjectBuildLimits(
-      auto: true,
-      jobs: 16,
-      workers: 16,
-      memoryMiB: 65536,
+        load: load,
+        thermal: thermal,
+      ),
+      serverTps: () => tps,
+      elapsed: () => now,
     );
-    final admission = ProjectAdmission(
-      () => host,
-      probe: (_) async => const ProjectHostSample(
-        16,
-        65536,
-        60000,
-        false,
-        75,
-        {},
-        buildCores: 1,
+  }
+
+  final int cores;
+  ProjectBuildLimits policy;
+  late final ProjectAdmission admission;
+  Duration now = Duration.zero;
+  double busy = 0;
+  double other = 0;
+  double? load = 1;
+  double? tps;
+  bool pressure = false;
+  int thermal = 0;
+  int available = 110000;
+  final Map<int, int> resident = <int, int>{};
+  final Map<int, double> used = <int, double>{};
+  final Map<String, ProjectAllocation> open = <String, ProjectAllocation>{};
+  final Map<String, Completer<void>> _stops = <String, Completer<void>>{};
+  final Set<String> paused = <String>{};
+  final Map<String, String> waits = <String, String>{};
+  final List<Future<void>> _jobs = <Future<void>>[];
+
+  Map<String, int> get grants => <String, int>{
+    for (final MapEntry<String, ProjectAllocation> entry in open.entries)
+      entry.key: entry.value.workers,
+  };
+  int get granted => grants.values.fold(0, (int sum, int next) => sum + next);
+
+  void submit(
+    String key, {
+    String run = 'run',
+    int? cores,
+    int? memoryMiB,
+    int heapScale = 1,
+    int priority = 0,
+    ProjectBuildLimits? ceiling,
+    bool pausable = true,
+  }) {
+    _jobs.add(
+      admission.run<void>(
+        run: run,
+        key: key,
+        ceiling: ceiling ?? policy,
+        cores: cores,
+        memoryMiB: memoryMiB,
+        heapScale: heapScale,
+        priority: Duration(seconds: priority),
+        onWait: (String reason) => waits[key] = reason,
+        onPause: pausable
+            ? (bool value) => value ? paused.add(key) : paused.remove(key)
+            : null,
+        build: (ProjectAllocation allocation) async {
+          open[key] = allocation;
+          waits.remove(key);
+          await (_stops[key] = Completer<void>()).future;
+          open.remove(key);
+          paused.remove(key);
+        },
       ),
     );
-    final started = Completer<void>();
-    final release = Completer<void>();
-    Future<int> submit(String key) => admission.run<int>(
-      run: 'batch',
-      key: key,
-      ceiling: host,
-      auto: true,
-      elastic: true,
-      workers: 1,
-      memory: 512,
-      build: (grant) async {
-        if (key == 'first') {
-          started.complete();
-          await release.future;
+  }
+
+  Future<void> settle() async {
+    admission.wake();
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+
+  /// Moves the clock in the two-second steps of the real queue.
+  Future<void> advance(int seconds) async {
+    for (int passed = 0; passed < seconds; passed += 2) {
+      now += const Duration(seconds: 2);
+      await settle();
+    }
+  }
+
+  Future<void> finish(String key) async {
+    _stops[key]!.complete();
+    await settle();
+  }
+
+  Future<void> close() async {
+    while (open.isNotEmpty) {
+      for (final String key in open.keys.toList()) {
+        await finish(key);
+      }
+      busy = 0;
+      other = 0;
+      load = 0;
+      pressure = false;
+      thermal = 0;
+      now += const Duration(minutes: 1);
+      await settle();
+    }
+    await Future.wait(_jobs);
+  }
+}
+
+void main() {
+  group('how many builds open', () {
+    test('a long queue never reserves more than the free cores', () async {
+      for (final (int cores, int builds) in <(int, int)>[
+        (4, 1),
+        (8, 2),
+        (18, 3),
+        (36, 5),
+      ]) {
+        final Machine machine = Machine(cores: cores);
+        for (int index = 0; index < 30; index++) {
+          machine.submit('t$index');
         }
-        return grant.workers;
+        await machine.settle();
+        expect(machine.open, hasLength(builds), reason: '$cores cores');
+        expect(machine.granted, cores - 1, reason: '$cores cores');
+        expect(
+          machine.waits['t29'],
+          'waiting for cores',
+          reason: '$cores cores',
+        );
+        // A saturated machine stays at this number however long it runs.
+        machine
+          ..busy = cores - 1
+          ..load = cores.toDouble();
+        await machine.advance(120);
+        expect(machine.open, hasLength(builds), reason: '$cores cores');
+        await machine.close();
+      }
+    });
+
+    test('a finished build makes room for the next one', () async {
+      final Machine machine = Machine();
+      for (int index = 0; index < 5; index++) {
+        machine.submit('t$index');
+      }
+      await machine.settle();
+      machine.busy = 17;
+      expect(machine.open.keys, <String>['t0', 't1', 't2']);
+      await machine.finish('t1');
+      expect(machine.open.keys, <String>['t0', 't2', 't3']);
+      await machine.close();
+    });
+
+    test('a single build gets every free core', () async {
+      final Machine machine = Machine()..submit('only');
+      await machine.settle();
+      expect(machine.grants, <String, int>{'only': 17});
+      await machine.close();
+    });
+
+    test('measured builds only reserve what they use', () async {
+      final Machine machine = Machine();
+      machine
+        ..submit('wide', cores: 9)
+        ..submit('narrow', cores: 2)
+        ..submit('small', cores: 2)
+        ..submit('medium', cores: 4)
+        ..submit('later', cores: 3);
+      await machine.settle();
+      expect(machine.grants, <String, int>{
+        'wide': 9,
+        'narrow': 2,
+        'small': 2,
+        'medium': 4,
+      });
+      await machine.close();
+    });
+
+    test('a wide build waits for its cores instead of starting thin', () async {
+      final Machine machine = Machine()
+        ..submit('first', cores: 9)
+        ..submit('second', cores: 6)
+        ..submit('third', cores: 6);
+      await machine.settle();
+      expect(machine.open.keys, <String>['first', 'second']);
+      machine.busy = 17;
+      await machine.finish('second');
+      expect(machine.grants['third'], 7);
+      await machine.close();
+    });
+
+    test('other programs lower the budget but never the width', () async {
+      final Machine machine = Machine()..other = 12;
+      machine
+        ..submit('first')
+        ..submit('second');
+      await machine.settle();
+      expect(machine.grants, <String, int>{'first': 5});
+      expect(machine.waits['second'], 'waiting for other programs');
+      machine
+        ..busy = 5
+        ..other = 0;
+      await machine.advance(12);
+      expect(machine.grants['second'], greaterThanOrEqualTo(5));
+      await machine.close();
+    });
+
+    test(
+      'a lone build shares its cores once it is shown to leave them',
+      () async {
+        final Machine machine = Machine()..submit('first');
+        await machine.settle();
+        machine.open['first']!.pid = 7;
+        machine
+          ..used[7] = 2
+          ..busy = 2;
+        await machine.advance(10);
+        machine.submit('second', run: 'other');
+        await machine.settle();
+        expect(machine.open.keys, <String>['first']);
+        await machine.advance(24);
+        expect(machine.open.keys, <String>['first', 'second']);
+        expect(machine.grants['second'], greaterThanOrEqualTo(5));
+        await machine.close();
       },
     );
-    final first = submit('first');
-    try {
-      await started.future;
-      expect(admission.snapshot['workersUsed'], 16);
-      final workers = await submit('next').timeout(const Duration(seconds: 15));
-      // Four cores idle, one reserved for interactive work.
-      expect(workers, 3);
-      expect(admission.snapshot['taskSlots'], 4);
-    } finally {
-      release.complete();
-      await first;
-    }
   });
 
-  test('a saved worker ceiling stays hard while the host is idle', () async {
-    final ceiling = ProjectBuildLimits(workers: 1, jobs: 8, memoryMiB: 4096);
-    final admission = ProjectAdmission(
-      () => ceiling,
-      probe: (_) async => const ProjectHostSample(8, 8192, 8000, false, 0, {}),
-    );
-    final stop = Completer<void>();
-    final first = admission.run(
-      run: 'one',
-      key: 'a',
-      ceiling: ceiling,
-      workers: 1,
-      memory: 512,
-      auto: false,
-      build: (a) => stop.future,
-    );
-    final started = Completer<void>();
-    final other = admission.run(
-      run: 'two',
-      key: 'b',
-      ceiling: ceiling,
-      workers: 1,
-      memory: 512,
-      auto: false,
-      build: (a) async {
-        started.complete();
+  group('builds that arrive together', () {
+    test('a known build leaves the rest of the cores to others', () async {
+      final Machine machine = Machine()..submit('first', cores: 4);
+      await machine.settle();
+      expect(machine.grants, <String, int>{'first': 17});
+      machine.submit('second', cores: 5);
+      await machine.settle();
+      expect(machine.grants, <String, int>{'first': 17, 'second': 5});
+      await machine.close();
+    });
+
+    test('nothing starts until all of them are known', () async {
+      final Machine machine = Machine();
+      final List<Completer<bool>> checks = <Completer<bool>>[
+        Completer<bool>(),
+        Completer<bool>(),
+      ];
+      for (int index = 0; index < 2; index++) {
+        unawaited(
+          machine.admission.check(() => checks[index].future).then((
+            bool reused,
+          ) {
+            if (!reused) machine.submit('t$index');
+          }),
+        );
+      }
+      checks[0].complete(false);
+      await machine.settle();
+      expect(machine.open, isEmpty);
+      checks[1].complete(false);
+      await machine.settle();
+      expect(machine.grants, <String, int>{'t0': 8, 't1': 9});
+      await machine.close();
+    });
+
+    test('a slow check holds nobody back for long', () async {
+      final Machine machine = Machine();
+      final Completer<bool> check = Completer<bool>();
+      unawaited(machine.admission.check(() => check.future));
+      machine.submit('ready');
+      await machine.settle();
+      expect(machine.open, isEmpty);
+      await machine.advance(6);
+      expect(machine.open, hasLength(1));
+      check.complete(true);
+      await machine.close();
+    });
+  });
+
+  group('spare cores', () {
+    test('idle cores admit one more build at a time', () async {
+      final Machine machine = Machine();
+      for (int index = 0; index < 10; index++) {
+        machine.submit('t$index');
+      }
+      await machine.settle();
+      for (final MapEntry<String, ProjectAllocation> entry
+          in machine.open.entries) {
+        entry.value.pid = int.parse(entry.key.substring(1)) + 1;
+        machine.used[entry.value.pid!] = 5;
+      }
+      machine.busy = 4;
+      await machine.advance(20);
+      expect(machine.open, hasLength(3), reason: 'the last start settles');
+      await machine.advance(14);
+      expect(machine.open, hasLength(4));
+      await machine.advance(20);
+      expect(machine.open, hasLength(4), reason: 'one at a time');
+      await machine.advance(400);
+      expect(
+        machine.granted,
+        lessThanOrEqualTo(26),
+        reason: 'idle cores never add more than half the budget',
+      );
+      await machine.close();
+    });
+
+    test(
+      'a long run queue counts as busy even when the CPU looks idle',
+      () async {
+        final Machine machine = Machine()
+          ..busy = 4
+          ..load = 60;
+        for (int index = 0; index < 10; index++) {
+          machine.submit('t$index');
+        }
+        await machine.advance(300);
+        expect(machine.open, hasLength(3));
+        await machine.close();
       },
     );
-    await Future<void>.delayed(Duration.zero);
-    expect(started.isCompleted, isFalse);
-    expect(admission.snapshot['waiting'], {'explicit ceiling': 1});
-    stop.complete();
-    await Future.wait([first, other]);
+  });
+
+  group('a crowded machine', () {
+    Future<Machine> full() async {
+      final Machine machine = Machine();
+      for (int index = 0; index < 5; index++) {
+        machine.submit('t$index', cores: 5);
+      }
+      await machine.settle();
+      machine
+        ..busy = 16
+        ..load = 17;
+      await machine.advance(12);
+      expect(machine.open.keys, <String>['t0', 't1', 't2']);
+      expect(machine.paused, isEmpty);
+      return machine;
+    }
+
+    test('pauses the newest builds one by one and keeps the oldest', () async {
+      final Machine machine = await full();
+      machine
+        ..busy = 6
+        ..other = 12
+        ..load = 40;
+      await machine.advance(14);
+      expect(machine.paused, <String>{'t2'});
+      expect(machine.admission.snapshot['paused'], <String>['t2']);
+      await machine.advance(12);
+      expect(machine.paused, <String>{'t2', 't1'});
+      await machine.advance(60);
+      expect(machine.paused, <String>{'t2', 't1'});
+      expect(machine.open, hasLength(3), reason: 'nothing new opens');
+      machine
+        ..busy = 5
+        ..other = 0
+        ..load = 8;
+      await machine.advance(14);
+      expect(machine.paused, <String>{'t2'}, reason: 'the older one resumes');
+      await machine.advance(12);
+      expect(machine.paused, isEmpty);
+      await machine.close();
+    });
+
+    test('what cannot pause is never counted as paused', () async {
+      final Machine machine = Machine();
+      for (final String key in <String>['a', 'b', 'c']) {
+        machine.submit(key, cores: 2, pausable: key == 'a');
+      }
+      await machine.settle();
+      expect(machine.open, hasLength(3));
+      machine
+        ..busy = 1
+        ..other = 17
+        ..load = 40;
+      await machine.advance(60);
+      expect(machine.admission.snapshot['paused'], isEmpty);
+      expect(machine.admission.snapshot['reason'], isNull);
+      await machine.close();
+    });
+
+    test('a paused build continues when it is the oldest one left', () async {
+      final Machine machine = await full();
+      machine
+        ..busy = 6
+        ..other = 12
+        ..load = 40;
+      await machine.advance(30);
+      expect(machine.paused, <String>{'t2', 't1'});
+      await machine.finish('t0');
+      expect(machine.paused, <String>{'t2'});
+      await machine.close();
+    });
+
+    test('full use by its own builds is not a reason to pause', () async {
+      final Machine machine = await full();
+      machine
+        ..busy = 18
+        ..load = 40;
+      await machine.advance(60);
+      expect(machine.paused, isEmpty);
+      await machine.close();
+    });
+
+    test(
+      'slow servers pause builds, but not for longer than a minute',
+      () async {
+        final Machine machine = await full();
+        machine.tps = 12;
+        await machine.advance(30);
+        expect(machine.paused, <String>{'t2', 't1'});
+        expect(machine.admission.snapshot['reason'], 'low server TPS');
+        await machine.advance(80);
+        expect(
+          machine.paused,
+          isEmpty,
+          reason: 'the builds were not what slowed the servers',
+        );
+        machine.tps = 20;
+        await machine.advance(4);
+        machine.tps = 12;
+        await machine.advance(12);
+        expect(machine.paused, isNotEmpty, reason: 'recovery arms it again');
+        await machine.close();
+      },
+    );
+
+    test('memory pressure and heat pause builds and stop new ones', () async {
+      for (final bool heat in <bool>[true, false]) {
+        final Machine machine = await full();
+        machine
+          ..thermal = heat ? 2 : 0
+          ..pressure = !heat;
+        await machine.advance(30);
+        expect(machine.paused, <String>{'t2', 't1'});
+        await machine.finish('t0');
+        await machine.finish('t1');
+        await machine.advance(4);
+        expect(machine.open.keys, <String>['t2']);
+        await machine.close();
+      }
+    });
+  });
+
+  group('modes and manual limits', () {
+    test('quiet mode works on one build with one core', () async {
+      final Machine machine = Machine();
+      for (int index = 0; index < 5; index++) {
+        machine.submit('t$index');
+      }
+      await machine.settle();
+      machine.policy = automatic(18, mode: ProjectMode.quiet);
+      await machine.settle();
+      expect(machine.paused, <String>{'t2', 't1'});
+      await machine.finish('t0');
+      await machine.finish('t1');
+      expect(machine.open.keys, <String>['t2']);
+      expect(machine.paused, isEmpty);
+      await machine.finish('t2');
+      expect(machine.grants, <String, int>{'t3': 1});
+      await machine.close();
+    });
+
+    test('hold starts nothing and lets open builds finish', () async {
+      final Machine machine = Machine();
+      for (int index = 0; index < 5; index++) {
+        machine.submit('t$index');
+      }
+      await machine.settle();
+      machine.policy = automatic(18, mode: ProjectMode.hold);
+      await machine.finish('t0');
+      await machine.advance(40);
+      expect(machine.open.keys, <String>['t1', 't2']);
+      expect(machine.paused, isEmpty);
+      expect(machine.waits['t3'], 'new builds on hold');
+      machine.policy = automatic(18);
+      await machine.close();
+    });
+
+    test('a manual worker limit holds while the machine is idle', () async {
+      final ProjectBuildLimits limits = ProjectBuildLimits(
+        jobs: 8,
+        workers: 4,
+        memoryMiB: 65536,
+      );
+      final Machine machine = Machine(limits: limits);
+      for (int index = 0; index < 4; index++) {
+        machine.submit('t$index', cores: 4);
+      }
+      await machine.advance(120);
+      expect(machine.grants, <String, int>{'t0': 4});
+      expect(machine.waits['t1'], 'manual limit');
+      await machine.close();
+    });
+
+    test('a limit on one run leaves the others alone', () async {
+      final Machine machine = Machine();
+      final ProjectBuildLimits one = ProjectBuildLimits(
+        jobs: 1,
+        workers: 18,
+        memoryMiB: 131072,
+      );
+      machine
+        ..submit('a', run: 'limited', ceiling: one)
+        ..submit('b', run: 'limited', ceiling: one)
+        ..submit('c', run: 'free');
+      await machine.settle();
+      expect(machine.open.keys, <String>['a', 'c']);
+      expect(machine.waits['b'], 'manual limit');
+      await machine.close();
+    });
+
+    test('a manual memory limit bounds every heap together', () async {
+      final ProjectBuildLimits limits = ProjectBuildLimits(
+        jobs: 4,
+        workers: 8,
+        memoryMiB: 8192,
+      );
+      final Machine machine = Machine(limits: limits)
+        ..submit('a', cores: 4, memoryMiB: 3000)
+        ..submit('b', cores: 4, memoryMiB: 3000);
+      await machine.settle();
+      expect(machine.open, hasLength(2));
+      expect(
+        machine.open.values.fold(
+          0,
+          (int sum, ProjectAllocation next) => sum + next.heapMiB,
+        ),
+        lessThanOrEqualTo(8192),
+      );
+      await machine.close();
+    });
+  });
+
+  group('order', () {
+    test('runs take turns, the longest path in a run goes first', () async {
+      final Machine machine = Machine(cores: 6);
+      machine
+        ..submit('a-short', run: 'a', priority: 1, cores: 5)
+        ..submit('a-long', run: 'a', priority: 9, cores: 5)
+        ..submit('b', run: 'b', cores: 5);
+      await machine.settle();
+      machine.busy = 6;
+      expect(machine.open.keys, <String>['a-long']);
+      await machine.finish('a-long');
+      expect(machine.open.keys, <String>['b']);
+      await machine.finish('b');
+      expect(machine.open.keys, <String>['a-short']);
+      await machine.close();
+    });
+
+    test('one workspace never runs twice', () async {
+      final Machine machine = Machine()
+        ..submit('same', run: 'a')
+        ..submit('same', run: 'b');
+      await machine.settle();
+      expect(machine.open, hasLength(1));
+      expect(machine.admission.snapshot['waiting'], <String, int>{
+        'workspace in use': 1,
+      });
+      await machine.close();
+    });
+
+    test('a cancelled build leaves the queue', () async {
+      final Machine machine = Machine()..pressure = true;
+      bool cancelled = false;
+      final Future<void> waiting = machine.admission.run<void>(
+        run: 'run',
+        key: 'a',
+        ceiling: machine.policy,
+        cancelled: () => cancelled,
+        build: (ProjectAllocation _) async {},
+      );
+      await machine.settle();
+      cancelled = true;
+      machine.admission.wake();
+      await expectLater(waiting, throwsStateError);
+    });
+  });
+
+  group('memory', () {
+    test('builds wait until their usual memory is free', () async {
+      final Machine machine = Machine()
+        ..available = 12000
+        ..submit('a', cores: 4, memoryMiB: 6000)
+        ..submit('b', cores: 4, memoryMiB: 6000);
+      await machine.settle();
+      expect(machine.open.keys, <String>['a']);
+      expect(machine.waits['b'], 'waiting for memory');
+      machine.available = 24000;
+      await machine.advance(2);
+      expect(machine.open.keys, <String>['a', 'b']);
+      await machine.close();
+    });
+
+    test('memory in use is not reserved twice', () async {
+      final Machine machine = Machine()
+        ..available = 14000
+        ..submit('a', cores: 4, memoryMiB: 6000)
+        ..submit('b', cores: 4, memoryMiB: 6000);
+      await machine.settle();
+      expect(machine.open.keys, <String>['a']);
+      machine.open['a']!.pid = 5;
+      machine
+        ..resident[5] = 6000
+        ..available = 8100;
+      await machine.advance(2);
+      expect(machine.open.keys, <String>['a', 'b']);
+      await machine.close();
+    });
+
+    test('a build bigger than the machine still gets its turn', () async {
+      final Machine machine = Machine()
+        ..submit('huge', memoryMiB: 500000)
+        ..submit('next');
+      await machine.settle();
+      expect(machine.open.keys, <String>['huge']);
+      await machine.close();
+    });
+
+    test('small builds start beside one that waits for memory', () async {
+      final Machine machine = Machine()..available = 32768 + 2048;
+      machine.submit('active', cores: 2, memoryMiB: 16384);
+      await machine.settle();
+      machine.open['active']!.pid = 1;
+      machine.used[1] = 1;
+      machine.submit('large', run: 'active', cores: 2, memoryMiB: 24576);
+      await machine.advance(40);
+      expect(machine.open.keys, <String>['active']);
+      machine.submit('small', cores: 2, memoryMiB: 4096);
+      await machine.settle();
+      expect(machine.open.keys, <String>['active', 'small']);
+      machine.submit('medium', cores: 2, memoryMiB: 8192);
+      await machine.settle();
+      expect(machine.open.keys, <String>['active', 'small']);
+      expect(machine.waits['medium'], 'waiting for memory');
+      await machine.finish('active');
+      expect(machine.open.keys, <String>['small', 'large']);
+      await machine.finish('large');
+      expect(machine.open.keys, <String>['small', 'medium']);
+      await machine.close();
+    });
+  });
+
+  group('what a build is given', () {
+    test('heaps come from the machine, not from the project', () {
+      final ProjectAllocation allocation = ProjectAllocation(5, 40000);
+      expect(allocation.daemonHeapMiB, 6144);
+      expect(allocation.testForks, 5);
+      expect(allocation.forkHeapMiB, 4096);
+      final ProjectAllocation small = ProjectAllocation(4, 4096);
+      expect(small.heapMiB, lessThanOrEqualTo(4096));
+      expect(small.testForks, 2);
+    });
+
+    test('running out of memory doubles the heaps until nothing is left', () {
+      final ProjectAllocation allocation = ProjectAllocation(5, 40000);
+      expect(allocation.grow(), isTrue);
+      expect(allocation.daemonHeapMiB, 12288);
+      expect(allocation.testForks, 2);
+      expect(allocation.forkHeapMiB, 8192);
+      expect(allocation.toJson()['heapScale'], 2);
+      final ProjectAllocation tight = ProjectAllocation(1, 1536);
+      expect(tight.grow(), isFalse);
+      expect(tight.toJson()['heapScale'], 1);
+    });
+
+    test('Gradle settings of a project keep only what is no resource', () {
+      final List<String>
+      arguments = ProjectAllocation(4, 40000).gradleArguments(
+        projectJvm:
+            '-Xmx12g -Xms1g -Xss4m -XX:MaxMetaspaceSize=1g '
+            '-XX:ActiveProcessorCount=32 -XX:+UseParallelGC '
+            '--add-opens java.base/java.lang=ALL-UNNAMED -Dfile.encoding=UTF-8',
+      );
+      expect(arguments, contains('--max-workers=4'));
+      expect(arguments, contains('--parallel'));
+      final String jvm = arguments.singleWhere(
+        (String argument) => argument.startsWith('-Dorg.gradle.jvmargs='),
+      );
+      expect(
+        jvm,
+        startsWith(
+          '-Dorg.gradle.jvmargs=--add-opens java.base/java.lang=ALL-UNNAMED '
+          '-Dfile.encoding=UTF-8 ',
+        ),
+      );
+      expect(jvm, contains('-Xmx6144m'));
+      expect(jvm, contains('-XX:ActiveProcessorCount=4'));
+      for (final String setting in <String>[
+        '-Xmx12g',
+        '-Xms1g',
+        '-Xss4m',
+        '=1g',
+        '=32',
+        'UseParallelGC',
+      ]) {
+        expect(jvm, isNot(contains(setting)));
+      }
+      // Nested Gradle builds read the property instead of the system property.
+      expect(
+        arguments,
+        contains(jvm.replaceFirst('-Dorg.gradle', '-Porg.gradle')),
+      );
+      expect(
+        ProjectAllocation(1, 4096).gradleArguments(),
+        contains('--no-parallel'),
+      );
+    });
+
+    test('a target cannot pass resource arguments', () {
+      expect(
+        projectTargetArguments(<String>[
+          '-PmultiplexorSandbox=true',
+          '--max-workers=32',
+          '--max-workers',
+          '32',
+          '--parallel',
+          '--no-parallel',
+          '--priority=low',
+          '-Dorg.gradle.jvmargs=-Xmx12g',
+          '-Porg.gradle.jvmargs=-Xmx12g',
+          '-Dorg.gradle.workers.max=32',
+          '-Dorg.gradle.parallel=false',
+          '-Pkotlin.compiler.execution.strategy=daemon',
+          '-Pkotlin.daemon.jvmargs=-Xmx4g',
+          '-Pname=value',
+        ]),
+        <String>['-PmultiplexorSandbox=true', '-Pname=value'],
+      );
+    });
+
+    test('a build remembers the cores and memory it used', () async {
+      final Machine machine = Machine()..submit('a');
+      await machine.settle();
+      final ProjectAllocation allocation = machine.open['a']!..pid = 3;
+      for (final (double cores, int memory) in <(double, int)>[
+        (1, 900),
+        (2, 1500),
+        (3, 3000),
+        (4, 2500),
+        (9, 2000),
+      ]) {
+        machine
+          ..used[3] = cores
+          ..resident[3] = memory;
+        await machine.advance(2);
+      }
+      expect(allocation.peakMemoryMiB, 3000);
+      expect(allocation.typicalCores, 4);
+      await machine.close();
+    });
   });
 }

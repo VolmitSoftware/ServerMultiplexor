@@ -92,9 +92,9 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
     'plan [project] [--all] [--target <id,...>] [--all-targets] [--json]',
     'plan <project> (--working-tree|--branch <name>|--worktree <path|branch>) [--target <id,...>] [--json]',
     'plan --targets <project:target,...> [--json]',
-    'build [project] [--all] [--target <id,...>] [--all-targets] [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
-    'build <project> (--working-tree|--branch <name>|--worktree <path|branch>) [--target <id,...>] [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
-    'build --targets <project:target,...> [--changed] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
+    'build [project] [--all] [--target <id,...>] [--all-targets] [--changed|--rebuild] [--skip-tests] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
+    'build <project> (--working-tree|--branch <name>|--worktree <path|branch>) [--target <id,...>] [--changed|--rebuild] [--skip-tests] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
+    'build --targets <project:target,...> [--changed|--rebuild] [--skip-tests] [--packaging <local|compact>] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--wait] [--json]',
     'limits [--mode <auto|quiet|hold>] [--auto] [--jobs <count>] [--memory <total-MiB>] [--workers <total-count>] [--cache-size <GiB>] [--json]',
     'status [run] [--json]',
     'logs <run> [--target <id>] [--follow]',
@@ -110,7 +110,7 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
   ]),
   CommandHelpGroup('instance', <String>[
     'list',
-    'bulk <start|stop|restart|delete> <name>... [--concurrency <1-8>] [--confirm <token>]',
+    'bulk <start|stop|restart|force-stop|backup|delete> <name>... [--concurrency <1-8>] [--confirm <token>]',
     'current',
     'create <name> [--isolated]',
     'clone <source> <target>',
@@ -158,6 +158,7 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
     'console [instance] [--instance <name>]',
     'consoles',
     'consoles-lateral',
+    'command <instance> <command...>',
     'stop [instance] [--graceful|--force]',
     'restart [instance] [--no-console]',
     'status [instance]',
@@ -185,7 +186,11 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
     'test-latest [--spigot-mc <version>]',
     'prune [all|type]',
   ]),
-  CommandHelpGroup('storage', <String>['show', 'keep-downloads <on|off>']),
+  CommandHelpGroup('storage', <String>[
+    'show',
+    'keep-downloads <on|off>',
+    'clear-logs',
+  ]),
   CommandHelpGroup('plugins', <String>[
     'show-source',
     'sync [instance|--all] [--clean]',
@@ -404,9 +409,19 @@ void writeCommandHelp(
     write(
       'Retry preserves the saved packaging mode unless --packaging overrides it.',
     );
-    write('Independent targets from queued runs share available workers and memory.');
-    write('Use limits --mode quiet for one worker or --mode hold to stop new launches. Resume with --mode auto.');
-    write('Use limits --auto to clear saved job, memory and worker ceilings and share available resources.');
+    write(
+      'An unchanged target reuses its last build when its build files name only exact dependency versions. --changed reuses it regardless; --rebuild always runs Gradle.',
+    );
+    write(
+      '--skip-tests leaves out Gradle Test tasks and marks the result untested. Retry keeps it.',
+    );
+    write(
+      'Multiplexor sizes each build from what it needed before and pauses the newest ones while the machine is crowded. Projects cannot set workers or memory.',
+    );
+    write(
+      'Use limits --mode quiet for one build at a time or --mode hold to stop new launches. Resume with --mode auto.',
+    );
+    write('Use limits --auto to clear saved job, memory and worker ceilings.');
     write(
       'Each project builds from its source: the working tree, another Git worktree, or the committed tree of a branch. plan and build with --working-tree, --branch or --worktree pick one for that run only.',
     );
@@ -440,15 +455,27 @@ void writeCommandHelp(
     write('');
   }
   if (group.command == 'updates') {
-    write('Preview checks Multiplexor, managed content for this consumer, and the named or active instance.');
-    write('Apply one component using its review ID. Offline preview uses local addon sources and cached server jars.');
-    write('Server and addon changes require a stopped instance. In its console, enter list, wait until nobody is online, then enter stop and wait for shutdown.');
-    write('Discard a review after applying its components to free its staged artifacts.');
+    write(
+      'Preview checks Multiplexor, managed content for this consumer, and the named or active instance.',
+    );
+    write(
+      'Apply one component using its review ID. Offline preview uses local addon sources and cached server jars.',
+    );
+    write(
+      'Server and addon changes require a stopped instance. In its console, enter list, wait until nobody is online, then enter stop and wait for shutdown.',
+    );
+    write(
+      'Discard a review after applying its components to free its staged artifacts.',
+    );
     write('');
   }
   if (group.command == 'addons') {
-    write('Add a local JAR with addons add <id> --provider file --source <path> --servers paper.');
-    write('Use addons set to install a catalog entry and updates preview to review managed updates.');
+    write(
+      'Add a local JAR with addons add <id> --provider file --source <path> --servers paper.',
+    );
+    write(
+      'Use addons set to install a catalog entry and updates preview to review managed updates.',
+    );
     write('');
   }
   if (group.command == 'instance') {

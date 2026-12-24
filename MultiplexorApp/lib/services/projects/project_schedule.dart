@@ -1,84 +1,35 @@
-import 'project_build_limits.dart';
+import 'dart:math';
+
+import 'project_allocation.dart';
 import 'project_model.dart';
 
 const int projectEstimateSamples = 5;
 
-class ProjectScheduleEntry {
-  const ProjectScheduleEntry({
-    required this.key,
-    required this.memoryMiB,
-    required this.workers,
-    required this.duration,
-    this.priority = Duration.zero,
-  });
+/// What a target needed in its latest builds. Empty for a new target.
+class ProjectNeeds {
+  const ProjectNeeds({this.cores, this.memoryMiB, this.heapScale = 1});
 
-  final String key;
-  final int memoryMiB;
-  final int workers;
-  final Duration duration;
-  final Duration priority;
+  /// Cores that let it work as fast as it did.
+  final int? cores;
+
+  /// Memory of the whole process tree, with room to grow.
+  final int? memoryMiB;
+  final int heapScale;
 }
 
-List<String> projectScheduleStarts({
-  required ProjectBuildLimits budget,
-  required List<ProjectScheduleEntry> running,
-  required List<ProjectScheduleEntry> ready,
-}) {
-  _Capacity free = _Capacity(
-    budget.jobs,
-    budget.memoryMiB,
-    budget.workers,
-  ).minusAll(running);
-  List<ProjectScheduleEntry> active = <ProjectScheduleEntry>[...running];
-  List<int> order = List<int>.generate(ready.length, (int index) => index)
-    ..sort((int a, int b) {
-      int priority = _byPriority(ready[a], ready[b]);
-      return priority != 0 ? priority : a.compareTo(b);
-    });
-  List<ProjectScheduleEntry> ordered = <ProjectScheduleEntry>[
-    for (int index in order) ready[index],
-  ];
-  List<String> starts = <String>[];
-  Duration? shadow;
-  _Capacity? extra;
-  for (ProjectScheduleEntry entry in ordered) {
-    bool fits = free.fits(entry);
-    if (shadow == null) {
-      if (fits) {
-        starts.add(entry.key);
-        free = free.minus(entry);
-        active.add(entry);
-        continue;
-      }
-      (Duration, _Capacity) reservation = _reserve(entry, free, active);
-      shadow = reservation.$1;
-      extra = reservation.$2.minus(entry);
-      continue;
-    }
-    if (!fits) continue;
-    if (entry.duration <= shadow) {
-      starts.add(entry.key);
-      free = free.minus(entry);
-      active.add(entry);
-    } else if (extra!.fits(entry)) {
-      starts.add(entry.key);
-      free = free.minus(entry);
-      extra = extra.minus(entry);
-      active.add(entry);
-    }
-  }
-  return starts;
-}
-
+/// Typical build times. Builds that skipped their tests only predict each
+/// other, so [untested] picks which kind to look at.
 Map<String, Duration> projectDurationEstimates(
   List<Map<String, Object?>> runs,
-  Iterable<String> keys,
-) {
+  Iterable<String> keys, {
+  bool untested = false,
+}) {
   Map<String, List<Duration>> samples = <String, List<Duration>>{};
   for (Map<String, Object?> run in runs) {
     for (Object? item in run['jobs'] as List<Object?>? ?? <Object?>[]) {
       if (item is! Map<String, Object?> ||
           item['status'] != 'succeeded' ||
+          (item['untested'] == true) != untested ||
           item['reusedFrom'] != null ||
           item['startedAt'] is! String ||
           item['finishedAt'] is! String) {
@@ -109,6 +60,60 @@ Map<String, Duration> projectDurationEstimates(
   };
 }
 
+/// Learns what each target needs from its latest builds, newest first in
+/// [runs].
+Map<String, ProjectNeeds> projectNeeds(
+  List<Map<String, Object?>> runs, {
+  bool untested = false,
+}) {
+  Map<String, List<Map<String, Object?>>> builds =
+      <String, List<Map<String, Object?>>>{};
+  for (Map<String, Object?> run in runs) {
+    for (Object? item in run['jobs'] as List<Object?>? ?? <Object?>[]) {
+      if (item is! Map<String, Object?> ||
+          !<String>{'succeeded', 'failed'}.contains(item['status']) ||
+          item['peakMemoryMiB'] is! int ||
+          (item['untested'] == true) != untested) {
+        continue;
+      }
+      List<Map<String, Object?>> samples = builds.putIfAbsent(
+        item['key'] as String,
+        () => <Map<String, Object?>>[],
+      );
+      if (samples.length < projectEstimateSamples) samples.add(item);
+    }
+  }
+  return <String, ProjectNeeds>{
+    for (MapEntry<String, List<Map<String, Object?>>> entry in builds.entries)
+      entry.key: _needs(entry.value),
+  };
+}
+
+ProjectNeeds _needs(List<Map<String, Object?>> samples) {
+  int peak = 0;
+  double cores = 0;
+  for (Map<String, Object?> sample in samples) {
+    peak = max(peak, sample['peakMemoryMiB'] as int);
+    if (sample['typicalCores'] case num used) {
+      cores = max(cores, used.toDouble());
+    }
+  }
+  Map<String, Object?> latest = samples.first;
+  Object? allocation = latest['allocation'];
+  bool exhausted = latest['heapExhausted'] == true;
+  int scale =
+      allocation is Map<String, Object?> &&
+          (exhausted ||
+              latest['peakMemoryMiB'] as int > ProjectAllocation.smallMiB)
+      ? allocation['heapScale'] as int? ?? 1
+      : 1;
+  return ProjectNeeds(
+    cores: cores == 0 ? null : projectCoresFor(cores),
+    memoryMiB: peak + max(peak ~/ 4, 1024),
+    heapScale: exhausted ? scale * 2 : scale,
+  );
+}
+
 Map<String, Duration> projectCriticalPaths(
   ProjectPlan plan,
   Map<String, Duration> estimates,
@@ -132,55 +137,4 @@ Map<String, Duration> projectCriticalPaths(
     paths[key] = (estimates[key] ?? Duration.zero) + longest;
   }
   return paths;
-}
-
-int _byPriority(ProjectScheduleEntry a, ProjectScheduleEntry b) {
-  int priority = b.priority.compareTo(a.priority);
-  if (priority != 0) return priority;
-  return (b.memoryMiB * b.workers).compareTo(a.memoryMiB * a.workers);
-}
-
-(Duration, _Capacity) _reserve(
-  ProjectScheduleEntry entry,
-  _Capacity free,
-  List<ProjectScheduleEntry> active,
-) {
-  List<ProjectScheduleEntry> finishing = <ProjectScheduleEntry>[...active]
-    ..sort(
-      (ProjectScheduleEntry a, ProjectScheduleEntry b) =>
-          a.duration.compareTo(b.duration),
-    );
-  _Capacity available = free;
-  for (ProjectScheduleEntry item in finishing) {
-    available = available.plus(item);
-    if (available.fits(entry)) {
-      return (item.duration, available);
-    }
-  }
-  return (
-    finishing.isEmpty ? Duration.zero : finishing.last.duration,
-    available,
-  );
-}
-
-class _Capacity {
-  const _Capacity(this.jobs, this.memoryMiB, this.workers);
-
-  final int jobs;
-  final int memoryMiB;
-  final int workers;
-
-  bool fits(ProjectScheduleEntry entry) =>
-      jobs >= 1 && memoryMiB >= entry.memoryMiB && workers >= entry.workers;
-
-  _Capacity minus(ProjectScheduleEntry entry) =>
-      _Capacity(jobs - 1, memoryMiB - entry.memoryMiB, workers - entry.workers);
-
-  _Capacity plus(ProjectScheduleEntry entry) =>
-      _Capacity(jobs + 1, memoryMiB + entry.memoryMiB, workers + entry.workers);
-
-  _Capacity minusAll(List<ProjectScheduleEntry> entries) => entries.fold(
-    this,
-    (_Capacity capacity, ProjectScheduleEntry entry) => capacity.minus(entry),
-  );
 }

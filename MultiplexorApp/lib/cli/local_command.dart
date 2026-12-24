@@ -29,7 +29,7 @@ class LocalCommand {
         ? (explicitAction ? input[2] : (sub == 'sessions' ? 'list' : 'show'))
         : null;
     final String keyPath = '$command $sub${action == null ? '' : ' $action'}';
-    if (_internal.contains('$command $sub')) {
+    if (_verbatim.contains('$command $sub')) {
       return LocalCommand._(List<String>.unmodifiable(input));
     }
     final CommandHelpGroup? group = commandHelpGroups
@@ -182,7 +182,10 @@ const Map<String, String> _defaults = <String, String>{
   'storage': 'show',
 };
 
-const Set<String> _internal = <String>{
+/// Commands whose arguments are passed on as typed: Multiplexor's own
+/// workers, and text meant for a server.
+const Set<String> _verbatim = <String>{
+  'runtime command',
   'gameplay sessions-host',
   'runtime host',
   'runtime restart-worker',
@@ -241,6 +244,8 @@ const Set<String> _booleanOptions = <String>{
   'dropins',
   'remove',
   'changed',
+  'rebuild',
+  'skip-tests',
   'restart',
   'working-tree',
 };

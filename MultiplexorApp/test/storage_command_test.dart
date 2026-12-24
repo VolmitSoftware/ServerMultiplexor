@@ -70,6 +70,45 @@ void main() {
     );
   });
 
+  test('clearing old logs keeps those of servers that still exist', () async {
+    final String plugin = ConsumerService(
+      context,
+    ).rootFor(ConsumerProfile.plugin);
+    Directory(
+      p.join(plugin, 'instances', 'lobby.old'),
+    ).createSync(recursive: true);
+    File state(String name) => File(p.join(plugin, 'state', 'runtime', name))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('0123456789');
+    final List<File> kept = <File>[
+      state('lobby.old.log'),
+      state('lobby.old.restart.log'),
+      state('gone.server.pid'),
+      state('notes.txt'),
+    ];
+    final List<File> old = <File>[
+      state('lobby.log'),
+      state('gone.log'),
+      state('gone.restart.log'),
+      state('gone.restart-cancelled'),
+    ];
+
+    expect(
+      (await run(<String>['storage'])).stdout,
+      contains('Logs of deleted servers: 40 B'),
+    );
+    final CapturedResult result = await run(<String>['storage', 'clear-logs']);
+
+    expect(result.exitCode, 0);
+    expect(result.stdout, contains('Cleared 4 old logs (40 B)'));
+    expect(kept.every((File file) => file.existsSync()), isTrue);
+    expect(old.any((File file) => file.existsSync()), isFalse);
+    expect(
+      (await run(<String>['storage'])).stdout,
+      isNot(contains('deleted servers')),
+    );
+  });
+
   test('an unknown keep-downloads value is rejected', () async {
     CapturedResult result = await run(<String>[
       'storage',

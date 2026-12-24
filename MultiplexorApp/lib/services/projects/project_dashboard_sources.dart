@@ -117,7 +117,7 @@ List<ProjectSourceChoice> projectSourceChoicesOf(
 ];
 
 /// The picker rows for [choices]; each selectable row's value is its index
-/// in [choices], and Back is -1.
+/// in [choices]. None has a shortcut, so typing filters the branches.
 List<MenuEntry<int>> projectSourceEntries(List<ProjectSourceChoice> choices) {
   List<MenuEntry<int>> entries = <MenuEntry<int>>[];
   String? section;
@@ -148,7 +148,6 @@ List<MenuEntry<int>> projectSourceEntries(List<ProjectSourceChoice> choices) {
       ),
     );
   }
-  entries.add(const MenuEntry<int>('Back', value: -1, shortcut: 'q'));
   return entries;
 }
 
@@ -223,6 +222,5 @@ Future<List<String>?> projectSourcePrompt(
         .clamp(0, entries.length - 1),
     footer: warning == null ? null : projectText(warning),
   );
-  if (chosen < 0) return null;
   return projectSourceCommand(project, choices[chosen].source);
 }

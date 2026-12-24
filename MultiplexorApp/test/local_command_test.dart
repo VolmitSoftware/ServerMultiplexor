@@ -221,4 +221,18 @@ void main() {
       expect(() => parse(malformed), throwsFormatException);
     });
   }
+
+  test('a console command keeps its own dashes and spacing', () {
+    expect(
+      LocalCommand.parse(<String>[
+        'runtime',
+        'command',
+        'lobby',
+        'say',
+        '--hello',
+        '-1',
+      ]).arguments,
+      <String>['runtime', 'command', 'lobby', 'say', '--hello', '-1'],
+    );
+  });
 }

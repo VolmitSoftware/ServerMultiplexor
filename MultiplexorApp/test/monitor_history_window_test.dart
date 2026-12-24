@@ -8,6 +8,8 @@ import 'package:multiplexor/utils/terminal/ansi.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:test/test.dart';
 
+import 'support/console_controls.dart';
+
 final DateTime _now = DateTime.utc(2026, 11, 11, 17);
 
 /// [count] samples two seconds apart ending at [_now]. Every 400th stretch
@@ -141,7 +143,7 @@ void main() {
           List<String> frame(List<MetricSample> history) => buildDetailFrame(
             instance: 'plugin/a',
             history: history,
-            logLines: const <String>['log line'],
+            controls: consoleControls(const <String>['log line']),
             frame: -1,
             columns: 160,
             lines: 50,
@@ -166,7 +168,7 @@ void main() {
     final String text = buildDetailFrame(
       instance: 'plugin/a',
       history: history,
-      logLines: const <String>[],
+      controls: consoleControls(const <String>[]),
       frame: -1,
       columns: 160,
       lines: 50,
