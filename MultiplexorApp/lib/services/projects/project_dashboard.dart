@@ -13,6 +13,9 @@ import '../../utils/terminal/button.dart';
 import '../../utils/terminal/theme.dart';
 import '../../utils/user_prompt.dart' show PromptBackNavigation;
 import '../app_header.dart';
+import '../machines/machine.dart';
+import '../machines/machine_store.dart';
+import '../manager_context.dart';
 import '../space_menu.dart';
 import '../monitor/log_tail.dart';
 import 'project_build_service.dart';
@@ -59,6 +62,12 @@ class ProjectDashboard {
          saveState: service.store.saveDashboardState,
          command: service.command,
          remote: PterodactylProjectRemote(service.store.workspace),
+         machines: MachineStore(
+           ManagerContext(
+             rootDir: service.store.workspace,
+             verbose: false,
+           ).metadataDir,
+         ).list,
        );
 
   ProjectDashboard.withCallbacks({
@@ -77,6 +86,7 @@ class ProjectDashboard {
     void Function(Map<String, Object?>)? saveState,
     ProjectDashboardPrompt? prompt,
     ProjectRemote? remote,
+    List<Machine> Function()? machines,
     ProjectTerminal? terminal,
     MonitorTheme? theme,
     Future<List<String>> Function(String, int)? logReader,
@@ -101,6 +111,7 @@ class ProjectDashboard {
            ProjectDashboardPrompts(
              command,
              remote: remote,
+             machines: machines ?? (() => const <Machine>[]),
              terminal: terminal,
            ).request,
        _terminal = terminal ?? const DartProjectTerminal(),

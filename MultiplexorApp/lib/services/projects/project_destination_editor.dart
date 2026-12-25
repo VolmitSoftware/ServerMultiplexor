@@ -10,6 +10,7 @@ import '../../utils/terminal/panel.dart';
 import '../../utils/terminal/term_events.dart';
 import '../../utils/terminal/term_io.dart';
 import '../../utils/terminal/theme.dart';
+import '../machines/machine.dart';
 import 'project_dashboard_model.dart';
 import 'project_remote.dart';
 import 'project_terminal.dart';
@@ -32,6 +33,7 @@ enum _DestinationField {
   location,
   name,
   kind,
+  machine,
   address,
   platform,
   minecraft,
@@ -64,6 +66,7 @@ class ProjectDestinationEditor {
     String? activeConnection,
     String? connectionsError,
     ProjectServerPicker? pickServer,
+    List<Machine> machines = const <Machine>[],
   }) : _destinations = destinations
            .map(Map<String, Object?>.from)
            .toList(growable: false),
@@ -77,7 +80,8 @@ class ProjectDestinationEditor {
        _connections = connections,
        _activeConnection = activeConnection,
        _connectionsError = connectionsError,
-       _pickServer = pickServer {
+       _pickServer = pickServer,
+       _machines = machines {
     _load(newDestination || destinations.isEmpty ? -1 : 0);
     _notice = connectionsError ?? '';
   }
@@ -103,10 +107,14 @@ class ProjectDestinationEditor {
   /// Why saved Remote connections could not be read, shown in their place.
   final String? _connectionsError;
   final ProjectServerPicker? _pickServer;
+  final List<Machine> _machines;
   final Map<int, List<ButtonSpan>> _hits = <int, List<ButtonSpan>>{};
   int _selected = -1;
   String _name = '';
   String _kind = 'directory';
+
+  /// ID of the machine that gets the jars, empty for this computer.
+  String _machine = '';
   String _path = '';
   String _instance = '';
   String _platform = 'any';
@@ -137,6 +145,7 @@ class ProjectDestinationEditor {
   List<String> get _values => <String>[
     _name,
     _kind,
+    _machine,
     _path,
     _instance,
     _platform,
@@ -149,6 +158,10 @@ class ProjectDestinationEditor {
   ];
 
   bool get _remote => _kind == 'remote';
+
+  bool get _choosesMachine =>
+      (_kind == 'instance' || _kind == 'dropins') &&
+      (_machines.isNotEmpty || _machine.isNotEmpty);
 
   bool get _dirty {
     List<String> values = _values;
@@ -171,6 +184,7 @@ class ProjectDestinationEditor {
   List<_DestinationField> get _formFields => <_DestinationField>[
     _DestinationField.name,
     _DestinationField.kind,
+    if (_choosesMachine) _DestinationField.machine,
     _DestinationField.address,
     _DestinationField.platform,
     _DestinationField.minecraft,
@@ -242,6 +256,7 @@ class ProjectDestinationEditor {
     Map<String, Object?>? saved = index < 0 ? null : _destinations[index];
     _name = projectText(saved?['name']);
     _kind = projectText(saved?['kind'] ?? 'directory');
+    _machine = projectText(saved?['machine']);
     _path = _kind == 'directory' ? projectText(saved?['path']) : '';
     _instance = projectText(saved?['instance']);
     _platform = projectText(saved?['platform'] ?? 'any');
@@ -320,6 +335,13 @@ class ProjectDestinationEditor {
         if (_remote && _connections.isEmpty) {
           _notice = _noConnection;
         }
+      case _DestinationField.machine:
+        final List<String> ids = <String>[
+          '',
+          for (final Machine item in _machines) item.id,
+        ];
+        _machine =
+            ids[(math.max(0, ids.indexOf(_machine)) + step) % ids.length];
       case _DestinationField.platform:
         List<String> platforms = _platforms;
         _platform =
@@ -442,6 +464,10 @@ class ProjectDestinationEditor {
           if (_kind == 'directory') ...<String>['--path', _path.trim()],
           if (_kind == 'instance') ...<String>['--instance', _instance.trim()],
           if (_kind == 'dropins') '--dropins',
+          if (_choosesMachine && _machine.isNotEmpty) ...<String>[
+            '--machine',
+            _machine,
+          ],
           if (_remote) ...<String>[
             '--server',
             _server,
@@ -543,6 +569,7 @@ class ProjectDestinationEditor {
       if (<_DestinationField>{
         _DestinationField.location,
         _DestinationField.kind,
+        _DestinationField.machine,
         _DestinationField.platform,
         _DestinationField.folder,
         _DestinationField.restart,
@@ -732,6 +759,7 @@ class ProjectDestinationEditor {
     String label = switch (field) {
       _DestinationField.name => 'Name',
       _DestinationField.kind => 'Kind',
+      _DestinationField.machine => 'Machine',
       _DestinationField.address => switch (_kind) {
         'instance' => 'Instance',
         'dropins' => 'Dropins',
@@ -776,6 +804,8 @@ class ProjectDestinationEditor {
               : _value(field).isEmpty
               ? '(required)'
               : _value(field),
+        _DestinationField.machine =>
+          '< ${_machine.isEmpty ? thisMachineName : Machine.nameOf(_machines, _machine)} >',
         _DestinationField.platform => '< $_platform >',
         _DestinationField.minecraft =>
           _minecraft.isNotEmpty

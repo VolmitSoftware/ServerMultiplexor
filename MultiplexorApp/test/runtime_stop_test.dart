@@ -12,6 +12,7 @@ void main() {
     expect(localRuntimeStopTimeout, const Duration(seconds: 60));
     expect(localRuntimeGracefulStopTimeout, const Duration(minutes: 10));
     expect(localRuntimeStopNotice, const Duration(seconds: 5));
+    expect(runtimeStopRequestInterval, const Duration(seconds: 5));
   });
 
   test('clean shutdown returns without forcing', () async {
@@ -44,6 +45,41 @@ void main() {
     expect(forceCount, 1);
     expect(elapsed.elapsedMilliseconds, greaterThanOrEqualTo(30));
   });
+
+  test('a server that drops the first request is asked again', () async {
+    int requests = 0;
+    final bool graceful = await stopRuntime(
+      requestStop: () async => requests++,
+      isStopped: () async => requests >= 2,
+      forceStop: () async => fail('the second request was enough'),
+      timeout: const Duration(seconds: 5),
+      requestInterval: const Duration(milliseconds: 20),
+      pollInterval: const Duration(milliseconds: 5),
+    );
+
+    expect(graceful, isTrue);
+    expect(requests, 2);
+  });
+
+  test(
+    'a repeated request that finds the console closed keeps waiting',
+    () async {
+      int requests = 0;
+      int checks = 0;
+      final bool graceful = await stopRuntime(
+        requestStop: () async {
+          if (++requests > 1) throw TimeoutException('console closed');
+        },
+        isStopped: () async => requests >= 2 && ++checks >= 3,
+        forceStop: () async => fail('the server was still saving'),
+        timeout: const Duration(seconds: 5),
+        requestInterval: const Duration(milliseconds: 5),
+        pollInterval: const Duration(milliseconds: 5),
+      );
+
+      expect(graceful, isTrue);
+    },
+  );
 
   test('stalled graceful request cannot prevent force stop', () async {
     bool forced = false;

@@ -13,13 +13,12 @@ import '../../services/app_context.dart';
 import '../../services/interactive_wizard.dart';
 import '../../models/consumer_profile.dart';
 import '../../services/passthrough_service.dart';
-import '../../services/monitor/local_monitor_feed.dart';
-import '../../services/monitor/monitor_network_tree.dart';
+import '../../services/monitor/fleet_feed.dart';
 import '../../services/monitor/monitor_frame_util.dart';
 import '../../services/monitor/monitor_hitbox.dart';
 import '../../services/monitor/monitor_keymap.dart';
 import '../../services/monitor/monitor_model.dart';
-import '../../utils/process_runner.dart';
+import '../../services/monitor/workspace_feed.dart';
 import '../../utils/terminal/theme.dart';
 import '../../utils/user_prompt.dart';
 
@@ -51,6 +50,7 @@ Future<int> handleRuntimeWatch(
   final InteractiveWizard wizard = InteractiveWizard(
     consumerService: consumerService,
     passthrough: passthroughService,
+    links: machineLinks,
     pterodactyl: pterodactylService,
     pterodactylSmb: pterodactylSmbService,
     transfer: pterodactylTransferService,
@@ -69,29 +69,15 @@ Future<int> _printSnapshot() async {
           profile: PassthroughService(appContext, consumerService)
             ..setConsumerOverride(profile),
       };
+  final FleetFeed feed = FleetFeed(
+    local: WorkspaceFeed(sources),
+    links: machineLinks,
+  );
   late final MonitorSnapshot snapshot;
   try {
-    final LocalMonitorFeed feed = LocalMonitorFeed(
-      captureMetrics: (ConsumerProfile profile) =>
-          _captureMetrics(sources[profile]!),
-      capturePrimary: (ConsumerProfile profile) =>
-          sources[profile]!.captureStdoutLine(<String>['instance', 'current']),
-    );
     await feed.sweep();
-    final CapturedResult networks = await sources[ConsumerProfile.plugin]!
-        .capture(<String>['network', 'list', '--json']);
-    final List<WizardNetwork> groups = networks.success
-        ? WizardNetwork.parseList(networks.stdout)
-        : const <WizardNetwork>[];
-    snapshot = feed.snapshot(
-      networks: <MonitorNetworkGroup>[
-        for (final WizardNetwork group in groups) group.monitorGroup,
-      ],
-      advertisedEndpoints: <String, String>{
-        for (final WizardNetwork group in groups) group.proxy: group.address,
-      },
-      networkTopologyStale: !networks.success,
-    );
+    await Future.wait(<Future<void>>[feed.local.loadNetworks(), feed.settle()]);
+    snapshot = feed.snapshot();
     if (snapshot.captureError case final String error) {
       stderr.writeln('[ERROR] $error');
       return 1;
@@ -151,19 +137,4 @@ MonitorTheme _snapshotTheme() {
     isTty: stdout.hasTerminal,
   );
   return glyphs.isAscii ? MonitorTheme.plainAscii() : MonitorTheme.plain();
-}
-
-Future<String> _captureMetrics(PassthroughService source) async {
-  final CapturedResult result = await source.capture(<String>[
-    'runtime',
-    'metrics',
-  ]);
-  if (!result.success) {
-    throw StateError(
-      result.stderr.trim().isEmpty
-          ? 'Local metrics capture failed (exit ${result.exitCode})'
-          : result.stderr.trim(),
-    );
-  }
-  return result.stdout;
 }

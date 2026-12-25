@@ -109,6 +109,45 @@ void main() {
     );
   });
 
+  test('a jar can be replaced after its folder was read', () async {
+    final File latest = jar('paper/paper-26.3-230.jar');
+    Link(p.join(builds, 'paper', 'latest.jar')).createSync(latest.path);
+    final File dropin = File(
+      p.join(p.dirname(builds), 'dropins', 'plugins', 'example.jar'),
+    )..createSync(recursive: true);
+    final File plugin = jar('example-1.0.jar');
+    dropin.deleteSync();
+    Link(dropin.path).createSync(plugin.path);
+
+    for (final String command in <String>[
+      'build list-all paper',
+      'build cache-info paper',
+      'server create lobby --type paper --mc 26.3',
+      'plugins sync lobby',
+      'plugins sync lobby --clean',
+    ]) {
+      final CapturedResult result = await run(command.split(' '));
+      expect(result.exitCode, 0, reason: '$command: ${result.stderr}');
+    }
+
+    for (final File replaced in <File>[latest, plugin]) {
+      jar('new.jar').renameSync(replaced.path);
+      expect(replaced.readAsStringSync(), 'new.jar');
+    }
+    expect(
+      File(
+        p.join(
+          p.dirname(builds),
+          'instances',
+          'lobby',
+          'plugins',
+          'example.jar',
+        ),
+      ).readAsStringSync(),
+      'example-1.0.jar',
+    );
+  });
+
   test('an unknown keep-downloads value is rejected', () async {
     CapturedResult result = await run(<String>[
       'storage',

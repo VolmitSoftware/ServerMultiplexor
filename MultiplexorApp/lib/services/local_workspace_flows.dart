@@ -1,11 +1,12 @@
 import 'dart:convert';
 
+import '../models/build_version_catalog.dart';
 import '../models/consumer_profile.dart';
 import '../utils/input_rules.dart';
 import '../utils/process_runner.dart';
 import '../utils/user_prompt.dart';
-import 'passthrough_service.dart';
 import 'quiet_command.dart';
+import 'server_commands.dart';
 
 typedef _Check = ({bool passed, bool fixable, String text});
 typedef _Content = ({String id, String title, String detail});
@@ -14,7 +15,7 @@ typedef _Content = ({String id, String title, String detail});
 final class LocalWorkspaceFlows {
   const LocalWorkspaceFlows(this.commands);
 
-  final PassthroughService commands;
+  final ServerCommands commands;
 
   Future<void> diagnostics() async {
     List<_Check>? checks = await _doctor(fix: false);
@@ -140,12 +141,9 @@ final class LocalWorkspaceFlows {
       'current',
     ]);
     if (active == null) return '';
-    return commands
-            .installedServerSoftware(commands.effectiveConsumer, active)
-            ?.version
-            .split(' ')
-            .first ??
-        '';
+    final InstalledServerSoftware? software = await commands
+        .installedServerSoftware(commands.effectiveConsumer, active);
+    return software?.version.split(' ').first ?? '';
   }
 
   Future<void> _searchContent() async {

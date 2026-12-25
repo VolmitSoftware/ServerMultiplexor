@@ -108,6 +108,26 @@ void main() {
     },
   );
 
+  test('only work that can end early is stopped', () async {
+    final MonitorOperations operations = MonitorOperations();
+    final Completer<String> copy = Completer<String>();
+    operations
+      ..startBatch(
+        <String, String>{'a': 'COPYING'},
+        (_) => copy.future,
+        stop: () => copy.complete('Stopped'),
+      )
+      ..start(<String, String>{'b': 'STARTING'}, () async => 'Started');
+    expect(operations.canStop('a'), isTrue);
+    expect(operations.canStop('b'), isFalse);
+    operations
+      ..stop('b')
+      ..stop('a');
+    await operations.settle();
+    expect(operations.canStop('a'), isFalse);
+    expect(operations.pending, isEmpty);
+  });
+
   test('failed work unlocks the row and reports one safe line', () async {
     final operations = MonitorOperations();
     operations.start({

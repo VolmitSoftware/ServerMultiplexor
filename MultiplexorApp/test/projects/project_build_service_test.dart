@@ -7,6 +7,8 @@ import 'package:multiplexor/services/projects/project_store.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
+import '../support/delete_folder.dart';
+
 // The worker these requests start is the bare Dart VM, which exits at once.
 void main() {
   late Directory fixture;
@@ -50,11 +52,9 @@ void main() {
     });
   });
 
-  tearDown(() {
-    if (store.workDirectory.existsSync()) {
-      store.workDirectory.deleteSync(recursive: true);
-    }
-    fixture.deleteSync(recursive: true);
+  tearDown(() async {
+    await deleteFolder(store.workDirectory);
+    await deleteFolder(fixture);
   });
 
   Map<String, Object?> request(String id) => projectReadJson(store.runFile(id));

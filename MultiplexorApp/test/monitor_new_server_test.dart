@@ -26,7 +26,7 @@ void main() {
   void open({
     Future<BuildVersionCatalog> Function(String)? load,
     ServerDownloads? downloads,
-    InstalledServerSoftware? Function(String)? installedVersion,
+    Future<InstalledServerSoftware?> Function(String)? installedVersion,
   }) {
     dialog = NewServerDialog(
       platforms: [
@@ -216,7 +216,7 @@ void main() {
     'opens on the selected platform and distinguishes the installed build from cache',
     () async {
       open(
-        installedVersion: (id) {
+        installedVersion: (id) async {
           expect(id, 'forge/demo');
           return (type: 'mohist', name: 'demo', version: '1.20.2 #170');
         },
@@ -245,6 +245,24 @@ void main() {
         expect(text(), contains('Up to date'));
         expect(text(), contains('#174  #173'));
       }
+    },
+  );
+
+  test(
+    'a late answer about the server leaves the picked platform alone',
+    () async {
+      final Completer<InstalledServerSoftware?> answer =
+          Completer<InstalledServerSoftware?>();
+      open(installedVersion: (_) => answer.future);
+      dialog.showSoftware('forge/demo');
+      await flush();
+      draw();
+      key(TermEventKind.arrowDown);
+      key(TermEventKind.arrowDown);
+      expect(dialog.type, 'server2');
+      answer.complete((type: 'mohist', name: 'demo', version: '1.20.2 #170'));
+      await flush();
+      expect(dialog.type, 'server2');
     },
   );
 

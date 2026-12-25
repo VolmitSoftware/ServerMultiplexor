@@ -1,6 +1,8 @@
 import '../models/consumer_profile.dart';
 import 'consumer_service.dart';
 import 'environment_service.dart';
+import 'machines/machine_links.dart';
+import 'machines/machine_store.dart';
 import 'manager_context.dart';
 import 'passthrough_service.dart';
 import 'profiling/remote_profiler_host_store.dart';
@@ -18,6 +20,7 @@ late final ManagerContext appContext;
 late final ConsumerService consumerService;
 late final EnvironmentService environmentService;
 late final PassthroughService passthroughService;
+late final MachineLinks machineLinks;
 late final PterodactylService pterodactylService;
 late final PterodactylHistoryService pterodactylHistoryService;
 late final PterodactylSmbService pterodactylSmbService;
@@ -57,6 +60,7 @@ void initializeAppContext({
   );
   environmentService.bootstrap();
   passthroughService = PassthroughService(appContext, consumerService);
+  machineLinks = MachineLinks(MachineStore(appContext.metadataDir));
   pterodactylService = PterodactylService(
     profileStore: PterodactylProfileStore(appContext.metadataDir),
     credentialStore: PterodactylCredentialStore(appContext.metadataDir),

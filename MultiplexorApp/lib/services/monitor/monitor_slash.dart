@@ -130,13 +130,21 @@ List<String> slashTargets(
   return snapshot.instances.where(targets.contains).toList();
 }
 
+/// What a command calls [id]: its name, after the machine when it is on an
+/// added one. A plain name never reaches a server there by accident.
+String slashName(MonitorSnapshot snapshot, String id) =>
+    switch (snapshot.addedMachineFor(id)) {
+      null => snapshot.nameFor(id),
+      final MonitorMachine machine => '${machine.id}:${snapshot.nameFor(id)}',
+    };
+
 Iterable<String> _slashWord(
   String word,
   MonitorSnapshot snapshot,
   Set<String> checked,
 ) {
   RuntimeState? state(String id) => snapshot.latestFor(id)?.state;
-  String name(String id) => snapshot.displayNameFor(id).toLowerCase();
+  String name(String id) => slashName(snapshot, id).toLowerCase();
   final Iterable<String> exact = snapshot.instances.where(
     (String id) => name(id) == word || id.toLowerCase() == word,
   );
@@ -161,6 +169,11 @@ Iterable<String> _slashWord(
     );
     if (platform.isNotEmpty) return platform;
   }
+  final Iterable<String> machine = snapshot.instances.where((String id) {
+    final MonitorMachine? machine = snapshot.machineFor(id);
+    return machine?.id == word || machine?.name.toLowerCase() == word;
+  });
+  if (machine.isNotEmpty) return machine;
   if (!word.contains('*')) return const <String>[];
   final RegExp pattern = RegExp(
     '^${word.split('*').map(RegExp.escape).join('.*')}\$',
@@ -234,8 +247,10 @@ List<SlashSuggestion> slashSuggestions(
                   .map((String id) => snapshot.consumerFor(id).shortName)
                   .toSet())
             platform: '${_slashWord(platform, snapshot, checked).length}',
+        for (final MonitorMachine machine in snapshot.machines.skip(1))
+          machine.id: '${_slashWord(machine.id, snapshot, checked).length}',
         for (final String id in snapshot.instances)
-          snapshot.displayNameFor(id): snapshot.latestFor(id)?.state.name ?? '',
+          slashName(snapshot, id): snapshot.latestFor(id)?.state.name ?? '',
       };
       return <SlashSuggestion>[
         for (final String choice in _ranked(

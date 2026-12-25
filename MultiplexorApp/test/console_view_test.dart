@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:multiplexor/services/monitor/console_log.dart';
+import 'package:multiplexor/services/monitor/log_source.dart';
 import 'package:multiplexor/services/monitor/console_text.dart';
 import 'package:multiplexor/services/monitor/console_view.dart';
 import 'package:multiplexor/utils/terminal/ansi.dart';
@@ -164,7 +165,7 @@ void main() {
         <String>['NEEDLE\n', for (int i = 0; i < 900; i++) 'l$i\n'].join(),
       );
     final ConsoleView view = ConsoleView(
-      console: ConsoleLog(file.path, tailBytes: 200, chunkBytes: 700),
+      console: ConsoleLog(FileLog(file.path), tailBytes: 200, chunkBytes: 700),
     );
     await view.console.poll();
     show(view);
@@ -186,7 +187,7 @@ void main() {
     final File file = File('${directory.path}/log')
       ..writeAsStringSync(numbers(0, 2000).join('\n'));
     final ConsoleView view = ConsoleView(
-      console: ConsoleLog(file.path, tailBytes: 900, chunkBytes: 900),
+      console: ConsoleLog(FileLog(file.path), tailBytes: 900, chunkBytes: 900),
     );
     await view.console.poll();
     final ConsolePage page = show(view);
@@ -210,7 +211,9 @@ void main() {
     addTearDown(() => directory.deleteSync(recursive: true));
     final File file = File('${directory.path}/log')
       ..writeAsStringSync('${numbers(0, 50).join('\n')}\n');
-    final ConsoleView view = ConsoleView(console: ConsoleLog(file.path));
+    final ConsoleView view = ConsoleView(
+      console: ConsoleLog(FileLog(file.path)),
+    );
     await view.console.poll();
     show(view);
     view.scroll(20);

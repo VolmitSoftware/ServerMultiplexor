@@ -1,3 +1,4 @@
+import 'package:multiplexor/utils/prompt/prompt_layer.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:multiplexor/utils/user_prompt.dart';
 import 'package:test/test.dart';
@@ -57,6 +58,42 @@ void main() {
         Keys.enter,
       ]);
       expect(await terminal.run(name), 'lobby');
+    });
+  });
+
+  group('a flow for another machine', () {
+    Future<String> card(Future<Object?> Function() flow) async {
+      final ScriptedTerminal probe = ScriptedTerminal(<String>[Keys.escape]);
+      await expectLater(
+        probe.run(() => PromptLayer.at('Ohio box', flow)),
+        throwsA(isA<PromptBackNavigation>()),
+      );
+      return probe.dialogs.last;
+    }
+
+    test('names it on every dialog', () async {
+      for (final Future<Object?> Function() flow
+          in <Future<Object?> Function()>[
+            () => Ui.input('Network name'),
+            () => Ui.input('A long question ' * 8),
+            () => Ui.confirm('Create this network?'),
+            () => Ui.choose('Pick', <String>['a', 'b']),
+            () => Ui.checklist('Server types', <String>['Paper', 'Purpur']),
+          ]) {
+        expect(await card(flow), contains('Ohio box'));
+      }
+    });
+
+    test('names it in the result unless that does already', () async {
+      Future<String> report(String message) =>
+          PromptLayer.at('Ohio box', () async {
+            Ui.report(message);
+            return FlowNotice.take()!.message;
+          });
+      expect(await report('Added EssentialsX'), 'Ohio box · Added EssentialsX');
+      expect(await report('Created a on Ohio box'), 'Created a on Ohio box');
+      Ui.report('Added EssentialsX');
+      expect(FlowNotice.take()!.message, 'Added EssentialsX');
     });
   });
 

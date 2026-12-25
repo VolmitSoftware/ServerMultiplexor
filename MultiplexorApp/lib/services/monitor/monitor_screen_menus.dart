@@ -68,8 +68,30 @@ extension _MonitorMenus on MonitorScreen {
       case serverMenuHitId:
         _openServerMenu(_actionTarget());
       default:
-        return false;
+        return _openMachineMenu(id);
     }
+    return true;
+  }
+
+  bool _openMachineMenu(String id, {TermEvent? at}) {
+    if (!id.startsWith(machineHitPrefix) || machineAction == null) return false;
+    MonitorMachine? machine() => _fleet.machines
+        .where(
+          (MonitorMachine item) =>
+              item.id == id.substring(machineHitPrefix.length),
+        )
+        .firstOrNull;
+    final MonitorMachine? opened = machine();
+    if (opened == null || opened.id == localMachine) return false;
+    _dropMenu(
+      monitorPlainText(opened.name),
+      () => switch (machine()) {
+        null => const <PopupItem>[],
+        final MonitorMachine current => machineMenuItems(current),
+      },
+      from: id,
+      at: at,
+    );
     return true;
   }
 
@@ -89,6 +111,9 @@ extension _MonitorMenus on MonitorScreen {
       software: !remote && newServerDialog != null,
       consoles: !remote && attachConsoles != null,
       update: update != null,
+      machines: remote || machineAction == null
+          ? null
+          : _fleet.machines.skip(1).toList(),
     );
   }
 
@@ -138,7 +163,7 @@ extension _MonitorMenus on MonitorScreen {
   }
 
   /// The menu of [instance], or of every checked server when it is one of
-  /// several.
+  /// several. Only its own menu can stop a copy.
   void _openServerMenu(String? instance, {TermEvent? at}) {
     if (instance == null) return;
     final String from = _detailMode
@@ -146,7 +171,8 @@ extension _MonitorMenus on MonitorScreen {
         : '$serverHitPrefix$instance';
     if (!_detailMode &&
         _selection.checked.length > 1 &&
-        _selection.checked.contains(instance)) {
+        _selection.checked.contains(instance) &&
+        !operations.canStop(instance)) {
       return _openBulkMenu(from: from, at: at);
     }
     _dropMenu(
@@ -167,6 +193,9 @@ extension _MonitorMenus on MonitorScreen {
       isolated: flags.isolated,
       blocked: _snapshot.operationBlockReasonFor(instance) != null,
       busy: _pending(instance),
+      elsewhere: _snapshot.addedMachineFor(instance) != null,
+      machines: _snapshot.machines.isNotEmpty,
+      stoppable: operations.canStop(instance),
       checked: _detailMode ? null : _selection.checked.contains(instance),
     );
   }
@@ -193,7 +222,7 @@ extension _MonitorMenus on MonitorScreen {
       _openSortMenu(at: event);
     } else if (id.startsWith('console:') || id == consoleMenuHitId) {
       _openConsoleMenu(at: event);
-    } else {
+    } else if (!_openMachineMenu(id, at: event)) {
       _openMenu(id);
     }
   }
@@ -260,14 +289,22 @@ extension _MonitorMenus on MonitorScreen {
     if (workspaceModalActionForId(id) case final WorkspaceModalAction action) {
       return _runWorkspaceAction(action);
     }
+    if (machineActionForId(id) case (
+      final MachineAction action,
+      final String machine,
+    )) {
+      return _runMachineAction(action, machine);
+    }
     switch (id) {
       case checkHitId when target != null:
         _selection.toggle(target, _snapshot);
         _checksChanged();
+      case stopCopyHitId when target != null:
+        operations.stop(target);
       case copyNamesHitId:
         _copy(<String>[
           for (final String id in target == null ? _targets : <String>[target])
-            _snapshot.displayNameFor(id),
+            _snapshot.nameFor(id),
         ]);
       default:
         return _activateBase(id);

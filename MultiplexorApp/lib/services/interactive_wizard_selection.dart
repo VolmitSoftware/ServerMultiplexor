@@ -134,96 +134,97 @@ extension _SelectionWizard on InteractiveWizard {
     MonitorSnapshot snapshot, {
     required void Function(Iterable<String>) onEligible,
   }) async {
-    final identifiers = <(ConsumerProfile, String), String>{};
-    final Map<ConsumerProfile, List<String>> grouped =
-        <ConsumerProfile, List<String>>{};
+    final Map<_Workspace, List<String>> grouped = <_Workspace, List<String>>{};
     for (final String identifier in targets) {
       if (!snapshot.instances.contains(identifier)) {
         throw StateError('A selected server is no longer available.');
       }
-      final (ConsumerProfile, String)? target = localMonitorTarget(identifier);
-      final ConsumerProfile profile =
-          target?.$1 ?? snapshot.consumerFor(identifier);
-      identifiers[(profile, target?.$2 ?? identifier)] = identifier;
+      final ServerId server =
+          ServerId.tryParse(identifier) ??
+          ServerId(snapshot.consumerFor(identifier), identifier);
       grouped
-          .putIfAbsent(profile, () => <String>[])
-          .add(target?.$2 ?? identifier);
+          .putIfAbsent((
+            machine: server.machine,
+            profile: server.profile,
+          ), () => <String>[])
+          .add(server.name);
     }
-    final Map<ConsumerProfile, PassthroughService> sources =
-        <ConsumerProfile, PassthroughService>{
-          for (final ConsumerProfile profile in grouped.keys)
-            profile: _commandsForConsumer(profile),
+    final Map<_Workspace, ServerCommands> sources =
+        <_Workspace, ServerCommands>{
+          for (final _Workspace place in grouped.keys)
+            place: _commandsFor(place.profile, machine: place.machine),
         };
     try {
       return await _runLocalSelectionAction(
         grouped,
         action,
         sources,
-        (eligible) => onEligible([
-          for (final entry in eligible.entries)
-            for (final name in entry.value) identifiers[(entry.key, name)]!,
-        ]),
+        onEligible,
       );
     } finally {
-      for (final PassthroughService source in sources.values) {
+      for (final ServerCommands source in sources.values) {
         source.disposeRcon();
       }
+      await Future.wait(<Future<void>>[
+        for (final String machine
+            in grouped.keys
+                .map((_Workspace place) => place.machine)
+                .nonNulls
+                .toSet())
+          ?_fleet?.refresh(machine),
+      ]);
     }
   }
 
-  /// One plan across every platform the selection spans, then each platform's
-  /// bulk command.
+  /// Plans every platform of every machine before anything changes, then runs
+  /// each one's bulk command. A machine that cannot be reached fails alone.
   Future<String> _runLocalSelectionAction(
-    Map<ConsumerProfile, List<String>> grouped,
+    Map<_Workspace, List<String>> grouped,
     InstanceBulkAction action,
-    Map<ConsumerProfile, PassthroughService> sources,
-    void Function(Map<ConsumerProfile, List<String>>) onEligible,
+    Map<_Workspace, ServerCommands> sources,
+    void Function(Iterable<String> ids) onEligible,
   ) async {
-    final Map<ConsumerProfile, Map<String, _InstanceRow>> rows =
-        <ConsumerProfile, Map<String, _InstanceRow>>{
-          for (final ConsumerProfile profile in grouped.keys)
-            profile: <String, _InstanceRow>{
-              for (final _InstanceRow row in await _loadInstanceRows(
-                source: sources[profile],
-              ))
-                row.name: row,
-            },
-        };
-    final Map<ConsumerProfile, List<String>> eligible =
-        <ConsumerProfile, List<String>>{};
-    final List<String> skipped = <String>[];
-    for (final ConsumerProfile profile in grouped.keys) {
-      for (final String name in grouped[profile]!) {
-        final _InstanceRow? row = rows[profile]![name];
+    final Map<_Workspace, List<String>> eligible = <_Workspace, List<String>>{};
+    final List<String> failures = <String>[];
+    int skipped = 0;
+    for (final MapEntry<_Workspace, List<String>> group in grouped.entries) {
+      final CapturedResult states = await sources[group.key]!.capture(
+        const <String>['runtime', 'states'],
+      );
+      if (!states.success) {
+        if (group.key.machine == null) throw StateError(_commandError(states));
+        failures.add('${_nameOf(group.key)} · ${_commandError(states)}');
+        continue;
+      }
+      final Map<String, _InstanceRow> rows = <String, _InstanceRow>{
+        for (final _InstanceRow row in _parseInstanceRows(states.stdout))
+          row.name: row,
+      };
+      for (final String name in group.value) {
+        final _InstanceRow? row = rows[name];
         if (row == null) {
           throw StateError(
-            '${profile.shortName}/$name is no longer available. Refresh and select again.',
+            '${ServerId(group.key.profile, name, machine: group.key.machine)} '
+            'is no longer available. Refresh and select again.',
           );
         }
-        final String? reason = instanceBulkSkipReason(
-          action,
-          row.state,
-          locked: row.locked,
-        );
-        if (reason == null) {
-          eligible.putIfAbsent(profile, () => <String>[]).add(name);
+        if (instanceBulkSkipReason(action, row.state, locked: row.locked) ==
+            null) {
+          eligible.putIfAbsent(group.key, () => <String>[]).add(name);
         } else {
-          skipped.add('${profile.shortName}/$name: $reason');
+          skipped++;
         }
       }
     }
-    onEligible(eligible);
-    final int count = eligible.values.fold(
-      0,
-      (int total, List<String> names) => total + names.length,
-    );
-    if (count == 0) {
-      return instanceBulkOutcome(action, 0, skipped: skipped.length);
-    }
-    final failures = <String>[];
-    for (final profile in eligible.keys) {
-      final names = eligible[profile]!;
-      final result = await sources[profile]!.capture(<String>[
+    onEligible(<String>[
+      for (final MapEntry<_Workspace, List<String>> group in eligible.entries)
+        for (final String name in group.value)
+          '${ServerId(group.key.profile, name, machine: group.key.machine)}',
+    ]);
+    int done = 0;
+    Future<void> run(_Workspace place) async {
+      final List<String> names = eligible[place]!;
+      final CapturedResult result = await sources[place]!.capture(<String>[
         'instance',
         'bulk',
         action.command,
@@ -233,11 +234,32 @@ extension _SelectionWizard on InteractiveWizard {
           instanceBulkDeleteToken(names),
         ],
       ]);
-      if (!result.success) {
-        failures.add('${profile.shortName} · ${_commandError(result)}');
+      if (result.success) {
+        done += names.length;
+      } else {
+        failures.add('${_nameOf(place)} · ${_commandError(result)}');
       }
     }
+
+    await Future.wait(<Future<void>>[
+      for (final String? machine
+          in eligible.keys.map((_Workspace place) => place.machine).toSet())
+        () async {
+          for (final _Workspace place in eligible.keys.toList()) {
+            if (place.machine == machine) await run(place);
+          }
+        }(),
+    ]);
     if (failures.isNotEmpty) throw StateError(failures.join(' · '));
-    return instanceBulkOutcome(action, count, skipped: skipped.length);
+    return instanceBulkOutcome(action, done, skipped: skipped);
   }
+
+  String _nameOf(_Workspace place) => <String>[
+    if (place.machine case final String machine)
+      links.store.require(machine).name,
+    place.profile.shortName,
+  ].join(' ');
 }
+
+/// The servers of one platform on one machine, null for this computer.
+typedef _Workspace = ({String? machine, ConsumerProfile profile});

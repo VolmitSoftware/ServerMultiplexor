@@ -376,7 +376,7 @@ final class _StackedDashboard {
   late final int _longestName = snapshot.instances.fold(
     0,
     (int longest, String id) =>
-        math.max(longest, Ansi.visibleLength(snapshot.displayNameFor(id)) + 7),
+        math.max(longest, Ansi.visibleLength(snapshot.nameFor(id)) + 7),
   );
   late final int _longestVersion = snapshot.instances
       .fold(
@@ -393,30 +393,121 @@ final class _StackedDashboard {
   late final markerWidth = theme.depth == ColorDepth.none ? 2 : 0;
   late final checks = columns >= 70 || checked.isNotEmpty;
 
+  /// The rows of the list: the servers by their place in it, each machine's
+  /// after its heading.
+  late final List<(MonitorMachine?, int)> entries = <(MonitorMachine?, int)>[
+    if (snapshot.machines.isEmpty)
+      for (int i = 0; i < snapshot.instances.length; i++) (null, i)
+    else
+      for (final MonitorMachine machine in snapshot.machines)
+        ...() {
+          final List<(MonitorMachine?, int)> servers = <(MonitorMachine?, int)>[
+            for (final (int i, String id) in snapshot.instances.indexed)
+              if (snapshot.machineFor(id) == machine) (null, i),
+          ];
+          return <(MonitorMachine?, int)>[
+            if (servers.isNotEmpty || !controls.filtered) (machine, -1),
+            ...servers,
+          ];
+        }(),
+  ];
+
   int _servers(int top) {
     final names = snapshot.instances;
     final view = controls.list;
-    if (names.isEmpty && !controls.filtered) return top;
+    if (entries.isEmpty && !controls.filtered) return top;
     int slots = console != null && lines < 30 ? lines ~/ 4 : lines ~/ 3;
     final free = foot + 1 - top;
     // An idle server leaves its panel empty, and a console wants the room.
     if (idle && !focused) slots = math.max(slots, free - 9);
     if (focused) slots = math.min(slots, math.max(3, lines ~/ 6));
     slots = slots.clamp(1, math.max(1, free - 6));
-    final focus = selected == null ? 0 : names.indexOf(selected!);
-    final int start = names.isEmpty
+    final int focus = selected == null
         ? 0
-        : (view?.top ?? 0).clamp(math.max(0, focus - slots + 1), focus);
+        : entries.indexWhere(
+            ((MonitorMachine?, int) entry) =>
+                entry.$2 == names.indexOf(selected!),
+          );
+    // The first server of a machine brings its heading along.
+    final bool leads = slots > 1 && focus > 0 && entries[focus - 1].$1 != null;
+    final int start = entries.isEmpty
+        ? 0
+        : (view?.top ?? 0).clamp(
+            math.max(0, focus - slots + 1),
+            leads ? focus - 1 : focus,
+          );
     view?.top = start;
-    _heading(top, start, slots);
+    final List<(MonitorMachine?, int)> shown = entries
+        .skip(start)
+        .take(slots)
+        .toList();
+    _heading(
+      top,
+      shown
+          .map(((MonitorMachine?, int) entry) => entry.$2)
+          .where((i) => i >= 0),
+      machine: switch (shown.firstOrNull) {
+        (null, final int index) => snapshot.machineFor(names[index])?.name,
+        _ => null,
+      },
+    );
     int y = top + 1;
-    for (int i = start; i < names.length && i < start + slots; i++) {
-      _server(names[i], y++, i);
+    for (final (MonitorMachine? machine, int index) in shown) {
+      if (machine == null) {
+        _server(names[index], y++, index);
+      } else {
+        _machine(machine, y++);
+      }
     }
     return y;
   }
 
-  void _heading(int y, int start, int slots) {
+  /// A machine's heading: its name, then its servers or what keeps it away
+  /// in the columns from State on.
+  void _machine(MonitorMachine machine, int y) {
+    final String id = '$machineHitPrefix${machine.id}';
+    final bool added = machine.id != localMachine;
+    final int lead =
+        nameWidth +
+        fields
+            .takeWhile(((String, int) field) => field.$1 != 'State')
+            .fold<int>(0, (int sum, (String, int) field) => sum + field.$2);
+    final String? problem = machine.problem;
+    final String status = machine.online
+        ? '${machine.running}/${machine.servers} up'
+        : machine.status;
+    body[y] =
+        fit(
+          paint(
+            monitorPlainText(machine.name),
+            added && hot(id) ? theme.accent : strong,
+          ),
+          lead,
+        ) +
+        paint(
+          fit(status, math.min(width - lead, _stateWidth)),
+          machine.online || machine.status == 'connecting'
+              ? theme.muted
+              : theme.warn,
+        ) +
+        (problem == null
+            ? ''
+            : paint(
+                fit(
+                  monitorPlainText(problem),
+                  math.max(0, width - lead - _stateWidth),
+                ),
+                machine.online ? theme.warn : theme.muted,
+              ));
+    backgrounds[y] = theme.canvas;
+    if (added) hit(id, y, inset, width);
+  }
+
+  int get _stateWidth =>
+      fields.firstWhere(((String, int) field) => field.$1 == 'State').$2;
+
+  /// The column titles. [machine] is the one whose heading scrolled away.
+  void _heading(int y, Iterable<int> shown, {String? machine}) {
     final names = snapshot.instances;
     final view = controls.list;
     int x = inset + markerWidth;
@@ -455,7 +546,7 @@ final class _StackedDashboard {
       );
     }
 
-    final name = remote ? panelName : 'Server';
+    final name = remote ? panelName : monitorPlainText(machine ?? 'Server');
     String heading = lead + title(MonitorSort.name, name);
     if (view != null) {
       hit('$sortHitPrefix${MonitorSort.name.name}', y, x, name.length + 2);
@@ -468,12 +559,13 @@ final class _StackedDashboard {
       final at = Ansi.visibleLength(heading);
       heading = fit(heading + chip, nameWidth);
       hit(filterHitId, y, inset + at + 2, math.max(0, nameWidth - at - 2));
-    } else if (names.length > slots) {
-      heading = pair(
-        heading,
-        paint(' ${start + 1}-${start + slots}/${names.length} ', theme.muted),
-        nameWidth,
-      );
+    } else if (shown.isNotEmpty && shown.length < names.length) {
+      final String range =
+          ' ${shown.first + 1}-${shown.last + 1}/${names.length} ';
+      if (machine == null ||
+          Ansi.visibleLength(heading) + range.length <= nameWidth) {
+        heading = pair(heading, paint(range, theme.muted), nameWidth);
+      }
     }
     int columnX = inset + nameWidth;
     body[y] =
@@ -499,7 +591,7 @@ final class _StackedDashboard {
 
   // Names often share a project prefix and differ only in version or purpose.
   String _serverName(String instance, int room) {
-    final name = snapshot.displayNameFor(instance);
+    final name = snapshot.nameFor(instance);
     final length = Ansi.visibleLength(name);
     if (length <= room) return Ansi.padVisible(name, room);
     final tail = (room - 1) ~/ 2;
@@ -513,7 +605,8 @@ final class _StackedDashboard {
     final check = '$serverCheckHitPrefix$instance';
     final primary = '$primaryHitPrefix$instance';
     final focus = instance == selected;
-    final sample = snapshot.latestFor(instance);
+    final bool reachable = snapshot.reachable(instance);
+    final sample = snapshot.lastKnownFor(instance);
     final prefix =
         (markerWidth == 0
             ? ''
@@ -538,7 +631,8 @@ final class _StackedDashboard {
     );
     final isPrimary = snapshot.isPrimary(instance);
     final diamond = isPrimary ? glyphs.latest : (glyphs.isAscii ? '-' : '◇');
-    final live = sample != null && sample.state != RuntimeState.stopped;
+    final live =
+        reachable && sample != null && sample.state != RuntimeState.stopped;
     final row = _tableLine('$prefix$label', (field) {
       switch (field) {
         case 'Type':
@@ -547,6 +641,13 @@ final class _StackedDashboard {
           final pending = snapshot.pending[instance];
           if (pending != null) {
             return paint(pending, '${theme.bold}${theme.warn}');
+          }
+          if (!reachable) {
+            final String status = snapshot.machineFor(instance)!.status;
+            return paint(
+              status == MonitorMachine.offlineStatus ? status : glyphs.dash,
+              theme.faint,
+            );
           }
           if (sample?.state == RuntimeState.stopped) {
             return paint(glyphs.bulletOff, theme.muted);
@@ -691,7 +792,7 @@ final class _StackedDashboard {
           line.startsWith('BLOCKED') ? theme.warn : theme.muted,
         );
       }
-      if (sample == null && row < bottom - 1) {
+      if (sample == null && snapshot.reachable(id) && row < bottom - 1) {
         body[row++] = paint(
           'Waiting for the first reading${glyphs.ellipsis}',
           theme.muted,
@@ -917,7 +1018,7 @@ final class _StackedDashboard {
       control(actStopHitId, 'S', 'Stop', enabled: free && live),
       control(actRestartHitId, 'R', 'Restart', enabled: free && live),
       control(actConsoleHitId, 'O', 'Console', enabled: free && live),
-      if (busy)
+      if (busy && !controls.stoppable)
         control(actDetailHitId, 'd', 'Details')
       else
         control(actMoreHitId, glyphs.isAscii ? 'Enter' : '↵', 'Actions'),

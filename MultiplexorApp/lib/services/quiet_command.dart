@@ -1,9 +1,9 @@
 import '../utils/process_runner.dart';
 import '../utils/user_prompt.dart';
-import 'passthrough_service.dart';
+import 'server_commands.dart';
 
 /// Runs commands from a flow without writing to the terminal under it.
-extension QuietCommand on PassthroughService {
+extension QuietCommand on ServerCommands {
   /// Runs [args] behind a small working dialog. Success leaves [done] for the
   /// menu or dashboard the flow returns to; a failure shows its error and
   /// waits for a key. Returns whether the command succeeded.

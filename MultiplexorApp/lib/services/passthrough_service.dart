@@ -5,8 +5,10 @@ import '../utils/process_runner.dart';
 import 'consumer_service.dart';
 import 'manager_context.dart';
 import 'native_command_service.dart';
+import 'server_commands.dart';
 
-class PassthroughService {
+/// The commands of the workspace on this computer.
+class PassthroughService implements ServerCommands {
   PassthroughService(
     this.context,
     this.consumerService, {
@@ -25,44 +27,65 @@ class PassthroughService {
 
   bool get hasLegacyBackend => context.hasLegacyBackend;
 
+  @override
   ConsumerProfile get effectiveConsumer =>
       _consumerOverride ??
       context.requestedConsumer ??
       consumerService.readActive();
 
+  @override
   void setConsumerOverride(ConsumerProfile? profile) {
     _consumerOverride = profile;
     _native.setConsumerOverride(profile);
   }
 
-  /// Closes pooled RCON connections held for live dashboard metrics.
+  @override
   void disposeRcon() {
     _native.disposeRcon();
   }
 
+  @override
   Future<int> run(List<String> args) async {
     final native = await _native.execute(args, stream: true);
     return native.exitCode;
   }
 
+  @override
   Future<CapturedResult> capture(List<String> args) async {
     return _native.execute(args, stream: false);
   }
 
-  InstalledServerSoftware? installedServerSoftware(
+  @override
+  Future<InstalledServerSoftware?> installedServerSoftware(
     ConsumerProfile profile,
     String instance,
-  ) => _native.installedServerSoftware(profile, instance);
+  ) async => _native.installedServerSoftware(profile, instance);
 
+  @override
   Future<BuildVersionCatalog> serverVersions(String type) =>
       _native.serverVersions(type);
 
-  List<BackupSummary> listBackups(String instance) =>
+  @override
+  Future<String?> serverType(String instance) async =>
+      _native.serverType(effectiveConsumer, instance);
+
+  @override
+  Future<DropinFolder> dropins() async => _native.dropins();
+
+  @override
+  Future<List<BackupSummary>> listBackups(String instance) async =>
       _native.listBackups(instance);
-  Map<int, List<String>> configuredInstancePorts() =>
+
+  @override
+  Future<Map<int, List<String>>> configuredInstancePorts() async =>
       _native.configuredInstancePorts();
+
+  @override
   Future<int> availableInstancePort(String instance) =>
       _native.availableInstancePort(instance);
+
+  @override
+  Future<String> place(String localPath) async => localPath;
 
   Future<CapturedResult> createIsolatedTransferInstance(
     String name, {
@@ -79,23 +102,4 @@ class PassthroughService {
     name,
     creationToken: creationToken,
   );
-
-  Future<String?> captureStdoutLine(List<String> args) async {
-    final result = await capture(args);
-    if (!result.success) {
-      return null;
-    }
-
-    final lines = result.stdout
-        .split('\n')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList(growable: false);
-
-    if (lines.isEmpty) {
-      return null;
-    }
-
-    return lines.last;
-  }
 }

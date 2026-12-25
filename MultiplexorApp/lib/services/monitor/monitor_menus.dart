@@ -37,6 +37,9 @@ List<PopupItem> serverMenuItems({
   required bool blocked,
   required bool busy,
   required bool? checked,
+  bool elsewhere = false,
+  bool machines = false,
+  bool stoppable = false,
 }) {
   final RuntimeState? state = latest?.state;
   PopupItem row(ButtonSpec button) => PopupItem(
@@ -63,8 +66,14 @@ List<PopupItem> serverMenuItems({
     locked: locked,
     isolated: isolated,
     blocked: blocked,
+    elsewhere: elsewhere,
+    machines: machines,
   );
   return <PopupItem>[
+    if (stoppable) ...<PopupItem>[
+      const PopupItem(id: stopCopyHitId, label: 'Stop copying'),
+      const PopupItem.separator(),
+    ],
     for (final ButtonSpec button in sections.first.buttons)
       if (checked != null || button.id != actDetailHitId) row(button),
     const PopupItem.separator(),
@@ -247,13 +256,42 @@ List<PopupItem> viewMenuItems({
   const PopupItem(id: shortcutsHitId, label: 'Shortcuts', key: '?'),
 ];
 
+/// What can be done about an added machine.
+List<PopupItem> machineMenuItems(MonitorMachine machine) => <PopupItem>[
+  if (!machine.online)
+    PopupItem(
+      id: machineActionHitId(MachineAction.connect, machine.id),
+      label: 'Connect now',
+    ),
+  PopupItem(
+    id: machineActionHitId(MachineAction.check, machine.id),
+    label: 'Check',
+  ),
+  PopupItem(
+    id: machineActionHitId(MachineAction.update, machine.id),
+    label: 'Update Multiplexor',
+  ),
+  PopupItem(
+    id: machineActionHitId(MachineAction.rename, machine.id),
+    label: 'Rename',
+  ),
+  const PopupItem.separator(),
+  PopupItem(
+    id: machineActionHitId(MachineAction.remove, machine.id),
+    label: 'Remove',
+    danger: true,
+  ),
+];
+
 /// Everything that acts on the workspace rather than on one server.
+/// [machines] are the added ones, null where none can be added.
 List<PopupItem> workspaceMenuItems({
   required bool remote,
   required bool networks,
   required bool software,
   required bool consoles,
   required bool update,
+  List<MonitorMachine>? machines,
 }) {
   PopupItem row(ButtonSpec button) => PopupItem(
     id: button.id,
@@ -282,6 +320,20 @@ List<PopupItem> workspaceMenuItems({
       ],
       if (update && section == sections[remote ? 0 : sections.length - 2])
         const PopupItem(id: updateHitId, label: 'Check for updates'),
+      if (section.title == 'Servers' && machines != null) ...<PopupItem>[
+        const PopupItem.separator('Machines'),
+        for (final MonitorMachine machine in machines)
+          PopupItem(
+            id: '$machineHitPrefix${machine.id}',
+            label: machine.name,
+            value: machine.status,
+            children: machineMenuItems(machine),
+          ),
+        PopupItem(
+          id: machineActionHitId(MachineAction.add),
+          label: 'Add machine',
+        ),
+      ],
     ],
   ];
 }

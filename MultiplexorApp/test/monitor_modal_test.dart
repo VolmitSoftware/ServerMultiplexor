@@ -150,6 +150,7 @@ void main() {
         InstanceModalAction.folder,
         InstanceModalAction.update,
         InstanceModalAction.clone,
+        InstanceModalAction.copyToMachine,
         InstanceModalAction.forceStop,
         InstanceModalAction.factoryReset,
         InstanceModalAction.delete,

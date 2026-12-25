@@ -21,7 +21,17 @@ typedef ServerDraft = ({
   bool plugins,
 });
 
-enum NewServerResult { pending, cancel, submit }
+/// Where a server can be created. [id] is null for this computer.
+typedef ServerPlace = ({String? id, String name, bool online});
+
+enum NewServerResult {
+  pending,
+  cancel,
+  submit,
+
+  /// Another machine was picked: [NewServerDialog.place] names it.
+  move,
+}
 
 /// Downloads belong to the workspace so closing the card never starts a
 /// second build or abandons a running BuildTools process.
@@ -57,6 +67,8 @@ class NewServerDialog {
     required this.validVersion,
     required this.create,
     required this.redraw,
+    this.places = const <ServerPlace>[],
+    this.place,
     String? initialType,
   }) : _index = math.max(
          0,
@@ -67,11 +79,17 @@ class NewServerDialog {
     });
   }
 
+  /// The machines to pick from; empty while there is only this computer.
+  final List<ServerPlace> places;
+
+  /// The machine the card is about, null for this computer.
+  String? place;
   final List<ServerPlatform> platforms;
   final Future<Map<String, Duration?>> Function() loadAges;
   final Future<BuildVersionCatalog> Function(String) loadVersions;
   final ServerDownloads? downloads;
-  final InstalledServerSoftware? Function(String instance)? installedVersion;
+  final Future<InstalledServerSoftware?> Function(String instance)?
+  installedVersion;
   InstalledServerSoftware? _installed;
   final _catalogs = <String, BuildVersionCatalog>{};
   final _checking = <String, Future<BuildVersionCatalog?>>{};
@@ -84,6 +102,10 @@ class NewServerDialog {
   final void Function() redraw;
   int _index;
   ServerPlatform get _platform => platforms[_index];
+
+  /// The platform in focus, and whether the card compares software.
+  String get type => _platform.type;
+  bool get comparesSoftware => _software;
   Map<String, Duration?>? _ages;
   bool _ageError = false;
   bool _setup = false;
@@ -117,21 +139,30 @@ class NewServerDialog {
   /// Open a read-only comparison. Only the separate download action writes.
   void showSoftware([String? instance]) {
     _software = true;
-    if (instance != null) {
-      try {
-        _installed = installedVersion?.call(instance);
-        final index = platforms.indexWhere((p) => p.type == _installed?.type);
-        if (index >= 0) {
-          _index = index;
-        } else {
-          _installed = null;
-        }
-      } catch (_) {
-        // The server may have disappeared since the last dashboard sweep.
-      }
-    }
+    if (instance != null) unawaited(_readInstalled(instance));
     _refreshList();
   }
+
+  Future<void> _readInstalled(String instance) async {
+    final int shown = _index;
+    try {
+      final InstalledServerSoftware? found = await installedVersion?.call(
+        instance,
+      );
+      final int index = platforms.indexWhere(
+        (ServerPlatform p) => p.type == found?.type,
+      );
+      if (index < 0) return;
+      _installed = found;
+      if (_index == shown) _index = index;
+      redraw();
+    } catch (_) {
+      // The server may have disappeared since the last dashboard sweep.
+    }
+  }
+
+  ServerPlace get _place =>
+      places.firstWhere((ServerPlace item) => item.id == place);
 
   bool get _refreshing =>
       _checking.keys.any((type) => downloads?.pending(type) == null);
@@ -230,18 +261,38 @@ class NewServerDialog {
   }
 
   /// Every version, under the one the form holds.
-  void _openVersions(List<MonitorHitbox> hits) {
+  void _openVersions(List<MonitorHitbox> hits) =>
+      _openMenu(hits, 'version', 'Minecraft', <PopupItem>[
+        for (final String version in _versions)
+          PopupItem(id: version, label: version, checked: version == _version),
+      ]);
+
+  void _openPlaces(List<MonitorHitbox> hits) =>
+      _openMenu(hits, 'machine', 'Machine', <PopupItem>[
+        for (final ServerPlace item in places)
+          PopupItem(
+            id: item.id ?? '',
+            label: item.name,
+            value: item.online ? '' : 'offline',
+            checked: item.id == place,
+            enabled: item.online,
+          ),
+      ]);
+
+  void _openMenu(
+    List<MonitorHitbox> hits,
+    String from,
+    String title,
+    List<PopupItem> items,
+  ) {
     final MonitorHitbox? box = hits
-        .where((MonitorHitbox box) => box.id == 'version')
+        .where((MonitorHitbox box) => box.id == from)
         .firstOrNull;
     if (box == null) return;
     _hovered = null;
     _menu = PopupMenu(
-      title: 'Minecraft',
-      items: <PopupItem>[
-        for (final String version in _versions)
-          PopupItem(id: version, label: version, checked: version == _version),
-      ],
+      title: title,
+      items: items,
       anchor: (
         top: box.row,
         bottom: box.row + 1,
@@ -258,8 +309,15 @@ class NewServerDialog {
     if (_menu case final PopupMenu menu) {
       final String? picked = menu.handle(event);
       if (menu.closed) _menu = null;
-      if (picked != null) _pick(picked);
-      return pending;
+      if (picked == null) return pending;
+      if (_setup) {
+        _pick(picked);
+        return pending;
+      }
+      final String? moved = picked.isEmpty ? null : picked;
+      if (moved == place) return pending;
+      place = moved;
+      return NewServerResult.move;
     }
     if (key == TermEventKind.escape) return _back();
     if (hits.isEmpty) return pending;
@@ -302,6 +360,10 @@ class NewServerDialog {
       return pending;
     }
     if (!_setup) {
+      if (clicked == 'machine' || shortcut == 'm') {
+        _openPlaces(hits);
+        return pending;
+      }
       if (clicked == 'download' || shortcut == 'd') {
         _download();
         return pending;
@@ -486,6 +548,8 @@ class NewServerDialog {
         theme: theme,
         fit: fit,
         add: add,
+        hit: (String id, int start, int end) =>
+            hit(id, content.length, start, end),
       );
     } else if (_catalog == null) {
       add('');
@@ -601,9 +665,11 @@ class NewServerDialog {
     final CardRender rendered = renderCard(
       title: _software
           ? 'Server software'
-          : _setup
+          : !_setup
+          ? 'New server'
+          : place == null
           ? 'New server / ${_platform.label}'
-          : 'New server',
+          : 'New server on ${_place.name} / ${_platform.label}',
       badge: badge,
       content: content,
       buttons: chips,
@@ -680,6 +746,7 @@ class NewServerDialog {
     required MonitorTheme theme,
     required String Function(String text, int size) fit,
     required void Function(String text, {String? id, String? bg}) add,
+    required void Function(String id, int start, int end) hit,
   }) {
     final MonitorGlyphs glyphs = theme.glyphs;
     final String strong = theme.bold + theme.textStrong;
@@ -689,7 +756,10 @@ class NewServerDialog {
     final bool fullLabels = inner >= 48;
     final int stride = compare
         ? 1
-        : ((lines - 10) ~/ platforms.length).clamp(1, 3);
+        : ((lines - (places.isEmpty ? 10 : 12)) ~/ platforms.length).clamp(
+            1,
+            3,
+          );
     final InstalledServerSoftware? installed = lines >= 14 ? _installed : null;
     final bool topPadding = installed != null || roomy;
     // Reserve the frame, headings and details before scrolling.
@@ -697,6 +767,11 @@ class NewServerDialog {
         lines -
         3 -
         (topPadding ? 1 : 0) -
+        (places.isEmpty
+            ? 0
+            : roomy
+            ? 2
+            : 1) -
         (roomy ? 1 : 0) -
         (compare ? (fullLabels ? 2 : 3) : 0);
     final int count = math.min(platforms.length, available ~/ stride);
@@ -720,6 +795,28 @@ class NewServerDialog {
       );
     } else if (roomy) {
       add('');
+    }
+    if (places.isNotEmpty) {
+      final String head = '   Machine'.padRight(nameWidth);
+      final ButtonRowRender picker = layoutChips(
+        buttons: <ButtonSpec>[
+          ButtonSpec(
+            id: 'machine',
+            label: _place.name,
+            shortcut: 'm',
+            menu: true,
+          ),
+        ],
+        width: inner - nameWidth,
+        theme: theme,
+        hoveredId: _hovered,
+        pressedId: _pressed,
+      );
+      add(paint(head, theme.muted) + picker.row);
+      for (final ButtonSpan span in picker.spans) {
+        hit(span.id, nameWidth + span.colStart, nameWidth + span.colEnd);
+      }
+      if (roomy) add('');
     }
     final String headings = compare
         ? cell('Cached') + cell('Latest') + (wide ? 'Status' : '')

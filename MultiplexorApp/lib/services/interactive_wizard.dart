@@ -32,27 +32,41 @@ import 'instance_bulk.dart';
 import 'local_server_flows.dart';
 import 'local_workspace_flows.dart';
 import 'app_header.dart';
+import 'machines/copy_manifest.dart';
+import 'machines/machine.dart';
+import 'machines/machine_check.dart';
+import 'machines/machine_connection.dart';
+import 'machines/machine_links.dart';
+import 'machines/machine_log.dart';
+import 'machines/machine_prompts.dart';
+import 'machines/machine_setup.dart';
+import 'machines/machine_transfer.dart';
+import 'machines/server_id.dart';
+import 'monitor/fleet_feed.dart';
 import 'monitor/local_monitor_feed.dart';
+import 'monitor/log_source.dart';
 import 'monitor/metric_sample.dart';
 import 'monitor/metrics_sampler.dart';
 import 'monitor/monitor_frame_util.dart';
+import 'monitor/monitor_hitbox.dart' show MachineAction;
 import 'monitor/monitor_modal.dart';
 import 'monitor/monitor_layout.dart';
-import 'monitor/monitor_network_tree.dart';
 import 'monitor/monitor_operations.dart';
 import 'monitor/monitor_screen.dart';
 import 'monitor/monitor_update.dart';
 import 'monitor/new_server_dialog.dart';
 import 'monitor/server_console.dart';
 import 'monitor/trend_store.dart';
+import 'monitor/workspace_feed.dart';
+import 'native_command_service.dart';
 import 'networks/network_definition.dart';
 import 'passthrough_service.dart';
+import 'server_commands.dart';
 import 'projects/project_build_service.dart';
 import 'projects/project_build_limits.dart';
 import 'projects/project_dashboard.dart';
 import 'projects/project_dashboard_model.dart';
 import 'projects/project_terminal.dart';
-import 'storage_settings.dart';
 import 'profiling/remote_profiler_models.dart';
 import 'pterodactyl/pterodactyl_client.dart';
 import 'pterodactyl/pterodactyl_console_protocol.dart';
@@ -78,11 +92,13 @@ import 'runtime_state.dart';
 import 'self_update_release.dart';
 import 'self_update_service.dart';
 import 'self_update_settings.dart';
+import 'wizard_network.dart';
 
 part 'interactive_wizard_addons.dart';
 part 'interactive_wizard_console.dart';
 part 'interactive_wizard_selection.dart';
 part 'interactive_wizard_connection.dart';
+part 'interactive_wizard_machines.dart';
 part 'interactive_wizard_networks.dart';
 part 'interactive_wizard_swarm.dart';
 part 'interactive_wizard_sessions.dart';
@@ -679,22 +695,6 @@ const localServerPlatforms = <String, ConsumerProfile>{
   'neoforge': ConsumerProfile.neoforge,
 };
 
-(ConsumerProfile, String)? localMonitorTarget(String identifier) {
-  if (identifier.startsWith('group:new:')) {
-    throw ArgumentError.value(identifier, 'identifier');
-  }
-  final int separator = identifier.indexOf('/');
-  if (separator < 0) return null;
-  final ConsumerProfile? profile = ConsumerProfile.parse(
-    identifier.substring(0, separator),
-  );
-  final String name = identifier.substring(separator + 1);
-  if (profile == null || name.isEmpty || name.contains('/')) {
-    throw ArgumentError.value(identifier, 'identifier');
-  }
-  return (profile, name);
-}
-
 /// Monitor-driven interactive wizard.
 ///
 /// The live dashboard is the home screen. Actions suspend it for prompts
@@ -703,6 +703,7 @@ class InteractiveWizard {
   InteractiveWizard({
     required this.consumerService,
     required this.passthrough,
+    required this.links,
     required this.pterodactyl,
     required this.pterodactylSmb,
     required this.transfer,
@@ -712,27 +713,38 @@ class InteractiveWizard {
 
   final ConsumerService consumerService;
   final PassthroughService passthrough;
+  final MachineLinks links;
   final PterodactylService pterodactyl;
   final PterodactylSmbService pterodactylSmb;
   final PterodactylTransferService transfer;
   final ConsumerProfile? requestedConsumer;
   final List<String>? automaticUpdateArguments;
   ConsumerProfile? _consumerOverride;
+
+  /// The added machine the running flow acts on, null for this computer.
+  Machine? _machine;
+  FleetFeed? _fleet;
   MonitorView _monitorView = MonitorView.local;
   late final _monitorLayout = MonitorLayout(
     file: File(p.join(passthrough.context.globalStateDir, 'dashboard.json')),
   );
   final _localOperations = MonitorOperations();
-  late final LocalServerFlows _localServer = LocalServerFlows(
-    passthrough,
-    runSwarm: _runSwarmWizard,
-    playerSessions: (String name) => _sessionRunsWizard(instance: name),
-  );
-  late final _downloads = ServerDownloads(_downloadServerBuild);
+
+  /// Bots and player sessions run on this computer, against its own servers.
+  LocalServerFlows get _localServer => _machine == null
+      ? LocalServerFlows(
+          passthrough,
+          runSwarm: _runSwarmWizard,
+          playerSessions: (String name) => _sessionRunsWizard(instance: name),
+        )
+      : LocalServerFlows(_commands);
+
+  /// By machine ID, null for this computer.
+  final Map<String?, ServerDownloads> _downloads = <String?, ServerDownloads>{};
 
   final _remoteOperations = <String?, MonitorOperations>{};
   bool _operationsBusy() =>
-      _downloads.busy ||
+      _downloads.values.any((ServerDownloads group) => group.busy) ||
       _localOperations.busy ||
       _remoteOperations.values.any((group) => group.busy);
 
@@ -800,7 +812,7 @@ class InteractiveWizard {
     } finally {
       await Future.wait([
         _localOperations.settle(),
-        _downloads.settle(),
+        for (final ServerDownloads group in _downloads.values) group.settle(),
         for (final group in _remoteOperations.values) group.settle(),
       ]);
       passthrough.disposeRcon();
@@ -829,10 +841,10 @@ class InteractiveWizard {
   }
 
   Future<bool> _localMonitorSession() async {
-    final Map<ConsumerProfile, PassthroughService> sources =
-        <ConsumerProfile, PassthroughService>{
+    final Map<ConsumerProfile, ServerCommands> sources =
+        <ConsumerProfile, ServerCommands>{
           for (final ConsumerProfile profile in ConsumerProfile.values)
-            profile: _commandsForConsumer(profile),
+            profile: _commandsFor(profile, machine: null),
         };
     MonitorScreen? screen;
     try {
@@ -851,44 +863,23 @@ class InteractiveWizard {
           );
         }
       }
-      final LocalMonitorFeed feed = LocalMonitorFeed(
-        captureMetrics: (ConsumerProfile profile) async {
-          final CapturedResult result = await sources[profile]!.capture(
-            <String>['runtime', 'metrics'],
-          );
-          if (!result.success) {
-            throw StateError(
-              result.stderr.trim().isEmpty
-                  ? 'Metrics capture failed (exit ${result.exitCode})'
-                  : result.stderr.trim(),
-            );
-          }
-          return result.stdout;
-        },
-        capturePrimary: (ConsumerProfile profile) async {
-          final CapturedResult result = await sources[profile]!.capture(
-            <String>['instance', 'current'],
-          );
-          if (result.exitCode == 1 &&
-              result.stdout.trim().isEmpty &&
-              result.stderr.trim().isEmpty) {
-            return null;
-          }
-          if (!result.success) {
-            throw StateError('Could not read the primary server.');
-          }
-          final String name = result.stdout.trim();
-          return name.isEmpty ? null : name;
-        },
+      final WorkspaceFeed local = WorkspaceFeed(
+        sources,
         stores: stores,
         historyWindow: _trendSeedWindow,
         ringCapacity: _localTrendCapacity,
       );
+      final FleetFeed feed = _fleet = FleetFeed(
+        local: local,
+        links: links,
+        trends: Directory(
+          p.join(passthrough.context.globalStateDir, 'machines'),
+        ),
+        historyWindow: _trendSeedWindow,
+        ringCapacity: _localTrendCapacity,
+      );
       // The local inventory is available before RCON and trend history.
-      for (final entry in sources.entries) {
-        final result = await entry.value.capture(['instance', 'list']);
-        if (result.success) feed.seedInventory(entry.key, result.stdout);
-      }
+      await local.loadInventory();
       final projects = ProjectBuildService(
         rootDirectory: passthrough.context.rootDir,
       );
@@ -900,7 +891,6 @@ class InteractiveWizard {
       final initial =
           preferred.where(inventory.isPrimary).firstOrNull ??
           preferred.firstOrNull;
-      List<WizardNetwork> networks = const <WizardNetwork>[];
       screen = MonitorScreen(
         layout: _monitorLayout,
         update: _updater,
@@ -921,35 +911,31 @@ class InteractiveWizard {
         },
         theme: MonitorTheme.detect(),
         loadSnapshot: () async {
-          bool topologyStale = false;
-          try {
-            final CapturedResult result = await sources[ConsumerProfile.plugin]!
-                .capture(<String>['network', 'list', '--json']);
-            if (result.success) {
-              networks = WizardNetwork.parseList(result.stdout);
-            } else {
-              topologyStale = true;
-            }
-          } on Exception {
-            topologyStale = true;
-          }
+          await local.loadNetworks();
           return feed.snapshot(
-            projectSummary: _projectSummary(projects, feed),
-            networks: <MonitorNetworkGroup>[
-              for (final WizardNetwork network in networks)
-                network.monitorGroup,
-            ],
-            advertisedEndpoints: <String, String>{
-              for (final WizardNetwork network in networks)
-                network.proxy: network.address,
-            },
-            networkTopologyStale: topologyStale,
+            projectSummary: _projectSummary(projects, local.servers),
           );
         },
         suspend: _suspendedFlow,
         instanceAction: _monitorInstanceAction,
         workspaceAction: _monitorWorkspaceAction,
-        newServerDialog: _newServerDialog,
+        newServerDialog:
+            (void Function() redraw, {String? place, String? type}) =>
+                _newServerDialog(
+                  redraw,
+                  places: <ServerPlace>[
+                    for (final MonitorMachine machine
+                        in feed.snapshot().machines)
+                      (
+                        id: machine.id == localMachine ? null : machine.id,
+                        name: machine.name,
+                        online: machine.online,
+                      ),
+                  ],
+                  place: place,
+                  type: type,
+                ),
+        machineAction: _machineAction,
         bulkAction:
             (
               List<String> instances,
@@ -980,7 +966,7 @@ class InteractiveWizard {
       }
     } finally {
       await screen?.settle();
-      for (final PassthroughService source in sources.values) {
+      for (final ServerCommands source in sources.values) {
         source.disposeRcon();
       }
     }
@@ -1304,13 +1290,13 @@ class InteractiveWizard {
       await _remoteInstanceAction(name, action);
       return;
     }
-    final (ConsumerProfile, String)? target = localMonitorTarget(name);
-    if (target != null) {
-      await _withConsumer(
-        target.$1,
-        () => _monitorInstanceAction(target.$2, action),
+    final ServerId? server = ServerId.tryParse(name);
+    if (server != null) {
+      return _targeting(
+        server.profile,
+        server.machine,
+        () => _monitorInstanceAction(server.name, action),
       );
-      return;
     }
     switch (action) {
       case InstanceModalAction.start:
@@ -1362,14 +1348,16 @@ class InteractiveWizard {
         await _updateInstance(name);
       case InstanceModalAction.clone:
         await _localServer.clone(name);
+      case InstanceModalAction.copyToMachine:
+        await _copyToMachine(name);
       case InstanceModalAction.factoryReset:
         if (await Ui.confirm(
-          'Factory reset $name? Worlds, config, and dropins are wiped.',
+          'Factory reset $name$_onMachine? Worlds, config, and dropins are wiped.',
           destructive: true,
         )) {
           await _settle(
             await _shellRun(<String>['instance', 'reset', name]),
-            'Factory reset $name',
+            'Factory reset $name$_onMachine',
           );
         }
     }
@@ -1384,15 +1372,18 @@ class InteractiveWizard {
     if (_monitorView == MonitorView.remote) {
       return _remoteWorkspaceAction(action, selectedIdentifier);
     }
-    final (ConsumerProfile, String)? target = localMonitorTarget(
-      selectedIdentifier ?? '',
-    );
-    if (target != null) {
-      return _withConsumer(
+    final ServerId? server = ServerId.tryParse(selectedIdentifier ?? '');
+    if (server != null) {
+      return _targeting(
         action == WorkspaceModalAction.networks
             ? ConsumerProfile.plugin
-            : target.$1,
-        () => _monitorWorkspaceAction(action, target.$2),
+            : server.profile,
+        // Projects and their builds are always on this computer.
+        action == WorkspaceModalAction.projects ||
+                action == WorkspaceModalAction.attention
+            ? null
+            : server.machine,
+        () => _monitorWorkspaceAction(action, server.name),
       );
     }
     switch (action) {
@@ -1405,7 +1396,7 @@ class InteractiveWizard {
       case WorkspaceModalAction.attention:
         return _projectsDashboard(initialTarget: _attentionTarget);
       case WorkspaceModalAction.diagnostics:
-        await LocalWorkspaceFlows(passthrough).diagnostics();
+        await LocalWorkspaceFlows(_commands).diagnostics();
       case WorkspaceModalAction.networks:
         await _networkMenu();
       case WorkspaceModalAction.buildTuning:
@@ -1472,6 +1463,7 @@ class InteractiveWizard {
       case InstanceModalAction.backups:
       case InstanceModalAction.update:
       case InstanceModalAction.clone:
+      case InstanceModalAction.copyToMachine:
       case InstanceModalAction.factoryReset:
         Ui.report('That action is Local-only');
     }
@@ -4169,53 +4161,74 @@ class InteractiveWizard {
   /// Captured commands never write to the terminal or change the active
   /// consumer, even when the user opens another workspace during a stop.
   Future<String> _localCommand(String id, MonitorCommand command) async {
-    final (profile, name) = localMonitorTarget(id) ?? (_activeConsumer(), id);
-    final source = _commandsForConsumer(profile);
+    final ServerId server =
+        ServerId.tryParse(id) ?? ServerId(_activeConsumer(), id);
+    final String name = server.name;
+    final ServerCommands source = _commandsFor(
+      server.profile,
+      machine: server.machine,
+    );
     try {
-      if (command == MonitorCommand.restart ||
-          command == MonitorCommand.stop ||
-          command == MonitorCommand.kill) {
-        final rows = await _loadInstanceRows(source: source);
-        final row = rows.where((row) => row.name == name).firstOrNull;
-        if (row == null) throw StateError('Cannot read the state of $name');
-        if (row.state == RuntimeState.stopped) {
-          if (command != MonitorCommand.restart) return '$name already stopped';
-          command = MonitorCommand.start;
-        }
-      }
-      final (args, message) = switch (command) {
-        MonitorCommand.start => (
-          ['runtime', 'start', name, '--no-console'],
-          'Started $name',
-        ),
-        MonitorCommand.restart => (
-          ['runtime', 'restart', name, '--no-console'],
-          'Restarted $name',
-        ),
-        MonitorCommand.stop => (['runtime', 'stop', name], 'Stopped $name'),
-        MonitorCommand.kill => (
-          ['runtime', 'stop', name, '--force'],
-          'Killed $name',
-        ),
-        MonitorCommand.makeActive => (
-          ['instance', 'activate', name],
-          'Made $name active',
-        ),
-        MonitorCommand.motd => (
-          ['instance', 'motd-style', name],
-          'Updated MOTD for $name',
-        ),
-        MonitorCommand.folder => (
-          ['instance', 'open', name],
-          'Opened folder for $name',
-        ),
+      final String message = await _runLocalCommand(source, name, command);
+      return switch (server.machine) {
+        null => message,
+        final String machine =>
+          '$message on ${links.store.require(machine).name}',
       };
-      final result = await source.capture(args);
-      if (!result.success) throw StateError('$name · ${_commandError(result)}');
-      return message;
     } finally {
       source.disposeRcon();
+      if (server.machine case final String machine) {
+        await _fleet?.refresh(machine);
+      }
     }
+  }
+
+  Future<String> _runLocalCommand(
+    ServerCommands source,
+    String name,
+    MonitorCommand command,
+  ) async {
+    if (command == MonitorCommand.restart ||
+        command == MonitorCommand.stop ||
+        command == MonitorCommand.kill) {
+      final rows = await _loadInstanceRows(source: source);
+      final row = rows.where((row) => row.name == name).firstOrNull;
+      if (row == null) throw StateError('Cannot read the state of $name');
+      if (row.state == RuntimeState.stopped) {
+        if (command != MonitorCommand.restart) return '$name already stopped';
+        command = MonitorCommand.start;
+      }
+    }
+    final (args, message) = switch (command) {
+      MonitorCommand.start => (
+        ['runtime', 'start', name, '--no-console'],
+        'Started $name',
+      ),
+      MonitorCommand.restart => (
+        ['runtime', 'restart', name, '--no-console'],
+        'Restarted $name',
+      ),
+      MonitorCommand.stop => (['runtime', 'stop', name], 'Stopped $name'),
+      MonitorCommand.kill => (
+        ['runtime', 'stop', name, '--force'],
+        'Killed $name',
+      ),
+      MonitorCommand.makeActive => (
+        ['instance', 'activate', name],
+        'Made $name active',
+      ),
+      MonitorCommand.motd => (
+        ['instance', 'motd-style', name],
+        'Updated MOTD for $name',
+      ),
+      MonitorCommand.folder => (
+        ['instance', 'open', name],
+        'Opened folder for $name',
+      ),
+    };
+    final result = await source.capture(args);
+    if (!result.success) throw StateError('$name · ${_commandError(result)}');
+    return message;
   }
 
   String _commandError(CapturedResult result) {
@@ -4227,7 +4240,7 @@ class InteractiveWizard {
 
   Future<void> _quickConsoles() async {
     final CapturedResult running = await Ui.shielded(
-      () => passthrough.capture(<String>['runtime', 'list']),
+      () => _commands.capture(<String>['runtime', 'list']),
     );
     if (!running.success) {
       Ui.error(running.stderr.trim());
@@ -4253,15 +4266,25 @@ class InteractiveWizard {
     }
   }
 
-  PassthroughService _commandsForConsumer(ConsumerProfile profile) =>
-      PassthroughService(passthrough.context, consumerService)
-        ..setConsumerOverride(profile);
+  /// Commands of their own for work beside the running flow. [machine] is the
+  /// ID of an added machine, null for this computer.
+  ServerCommands _commandsFor(
+    ConsumerProfile profile, {
+    required String? machine,
+  }) => machine == null
+      ? (PassthroughService(passthrough.context, consumerService)
+          ..setConsumerOverride(profile))
+      : links.commands(links.store.require(machine), profile);
+
+  /// [_commandsFor] on the machine of the running flow.
+  ServerCommands _commandsForConsumer(ConsumerProfile profile) =>
+      _commandsFor(profile, machine: _machine?.id);
 
   /// Downloads the newest build of each of [types] and returns the failures
   /// by platform name.
   Future<Map<String, CapturedResult>> _pullBuildsInParallel(
     List<String> types,
-    Map<String, PassthroughService> services, {
+    Map<String, ServerCommands> services, {
     String? version,
   }) async {
     if (types.isEmpty) return const <String, CapturedResult>{};
@@ -4285,9 +4308,16 @@ class InteractiveWizard {
 
   // ─── Create flow ─────────────────────────────────────────────────────
 
-  NewServerDialog _newServerDialog(void Function() redraw) => NewServerDialog(
+  NewServerDialog _newServerDialog(
+    void Function() redraw, {
+    required List<ServerPlace> places,
+    String? place,
+    String? type,
+  }) => NewServerDialog(
     redraw: redraw,
-    initialType: _lastPlatform,
+    places: places,
+    place: place,
+    initialType: type ?? _lastPlatform,
     platforms: [
       for (final entry in localServerPlatforms.entries)
         (
@@ -4300,28 +4330,46 @@ class InteractiveWizard {
               : 'Mods',
         ),
     ],
-    loadAges: _platformAges,
-    downloads: _downloads,
-    installedVersion: (id) {
-      final target = localMonitorTarget(id);
-      if (target == null) return null;
-      return passthrough.installedServerSoftware(target.$1, target.$2);
+    loadAges: () => _platformAges(place),
+    downloads: _downloads.putIfAbsent(
+      place,
+      () => ServerDownloads(
+        (String type, String version) =>
+            _downloadServerBuild(place, type, version),
+      ),
+    ),
+    installedVersion: (String id) async {
+      final ServerId? server = ServerId.tryParse(id);
+      if (server == null) return null;
+      return _commandsFor(
+        server.profile,
+        machine: server.machine,
+      ).installedServerSoftware(server.profile, server.name);
     },
-    loadVersions: (type) => _loadCatalog(type, localServerPlatforms[type]!),
+    loadVersions: (String type) =>
+        _loadCatalog(type, localServerPlatforms[type]!, machine: place),
     validName: isValidInstanceName,
     validVersion: looksLikeMinecraftVersion,
     create: (draft) {
       final type = draft.catalog.type;
       _lastPlatform = type;
-      return _withConsumer(
+      return _targeting(
         localServerPlatforms[type]!,
+        place,
         () => _createOnPlatform(draft),
       );
     },
   );
 
-  Future<bool> _downloadServerBuild(String type, String version) async {
-    final source = _commandsForConsumer(localServerPlatforms[type]!);
+  Future<bool> _downloadServerBuild(
+    String? machine,
+    String type,
+    String version,
+  ) async {
+    final ServerCommands source = _commandsFor(
+      localServerPlatforms[type]!,
+      machine: machine,
+    );
     try {
       final result = await source.capture(['build', type, '--mc', version]);
       return result.success;
@@ -4330,10 +4378,10 @@ class InteractiveWizard {
     }
   }
 
-  Future<Map<String, Duration?>> _platformAges() async {
+  Future<Map<String, Duration?>> _platformAges(String? machine) async {
     final entries = await Future.wait(
       ConsumerProfile.values.map((profile) async {
-        final source = _commandsForConsumer(profile);
+        final ServerCommands source = _commandsFor(profile, machine: machine);
         try {
           final builds = await _cachedBuilds('all', source: source);
           return builds.where(
@@ -4369,7 +4417,9 @@ class InteractiveWizard {
           )
         : const <String>[];
 
-    Ui.doing('Creating ${serverTypeLabel(type)} $version server "$name"');
+    Ui.doing(
+      'Creating ${serverTypeLabel(type)} $version server "$name"$_onMachine',
+    );
     final int code = await _shellRun(<String>[
       'server',
       'create',
@@ -4399,7 +4449,7 @@ class InteractiveWizard {
     final bool? addonsReady = await Ui.step<bool>(
       () => _configureInstanceAddons(name, duringSetup: true),
     );
-    if (addonsReady == null) Ui.report('Created $name');
+    if (addonsReady == null) Ui.report('Created $name$_onMachine');
     if (addonsReady != true) return;
 
     final List<String> all = await _instanceNames();
@@ -4409,39 +4459,14 @@ class InteractiveWizard {
       await _shellRun(<String>['runtime', 'start', name]);
       return;
     }
-    Ui.report('Created $name');
+    Ui.report('Created $name$_onMachine');
   }
 
   Future<List<String>> _selectDropinArtifacts(String prompt) async {
-    final String command = _isPluginConsumer() ? 'plugins' : 'mods';
-    final String? source = await Ui.shielded(
-      () => passthrough.captureStdoutLine(<String>[command, 'show-source']),
-    );
-    if (source == null || source.isEmpty) {
-      Ui.warn(
-        'Drop-ins folder could not be resolved; creating with no artifacts.',
-      );
-      return const <String>[];
-    }
-
-    final Directory directory = Directory(source);
-    final List<String> artifacts =
-        directory
-            .listSync(recursive: false, followLinks: false)
-            .where(
-              (FileSystemEntity entity) =>
-                  FileSystemEntity.typeSync(entity.path, followLinks: true) ==
-                      FileSystemEntityType.file &&
-                  entity.path.toLowerCase().endsWith('.jar'),
-            )
-            .map((FileSystemEntity entity) => p.basename(entity.path))
-            .toList(growable: false)
-          ..sort(
-            (String left, String right) =>
-                left.toLowerCase().compareTo(right.toLowerCase()),
-          );
+    final DropinFolder folder = await Ui.shielded(_commands.dropins);
+    final List<String> artifacts = folder.jars;
     if (artifacts.isEmpty) {
-      Ui.note('No .jar artifacts are available in $source.');
+      Ui.note('No .jar artifacts are available in ${folder.path}.');
       return const <String>[];
     }
 
@@ -4462,7 +4487,7 @@ class InteractiveWizard {
     }
 
     final String command = _isPluginConsumer() ? 'plugins' : 'mods';
-    await passthrough.quiet(
+    await _commands.quiet(
       <String>[
         command,
         'copy',
@@ -4515,16 +4540,15 @@ class InteractiveWizard {
 
     // Each type has a dedicated consumer context so parallel builds never
     // change the dashboard's active consumer or write to another cache.
-    final Map<String, PassthroughService> typeServices =
-        <String, PassthroughService>{
-          for (final String type in types)
-            type: _commandsForConsumer(switch (type) {
-              'forge' || 'mohist' => ConsumerProfile.forge,
-              'fabric' => ConsumerProfile.fabric,
-              'neoforge' => ConsumerProfile.neoforge,
-              _ => ConsumerProfile.plugin,
-            }),
-        };
+    final Map<String, ServerCommands> typeServices = <String, ServerCommands>{
+      for (final String type in types)
+        type: _commandsForConsumer(switch (type) {
+          'forge' || 'mohist' => ConsumerProfile.forge,
+          'fabric' => ConsumerProfile.fabric,
+          'neoforge' => ConsumerProfile.neoforge,
+          _ => ConsumerProfile.plugin,
+        }),
+    };
     try {
       final String? versionFilter = mc.trim().isEmpty ? null : mc.trim();
       final Map<String, Duration?> ages = <String, Duration?>{};
@@ -4575,7 +4599,7 @@ class InteractiveWizard {
         '${notRefreshed.isEmpty ? '' : ' from cached ${notRefreshed.keys.join(', ')} builds'}',
       );
     } finally {
-      for (final PassthroughService service in typeServices.values) {
+      for (final ServerCommands service in typeServices.values) {
         service.disposeRcon();
       }
     }
@@ -4588,15 +4612,14 @@ class InteractiveWizard {
   Future<void> _refreshAllBuilds() async {
     final ConsumerProfile profile = _activeConsumer();
     final List<String> types = _serverTypesForActiveConsumer();
-    final Map<String, PassthroughService> services =
-        <String, PassthroughService>{
-          for (final String type in types) type: _commandsForConsumer(profile),
-        };
+    final Map<String, ServerCommands> services = <String, ServerCommands>{
+      for (final String type in types) type: _commandsForConsumer(profile),
+    };
     final Map<String, CapturedResult> failed;
     try {
       failed = await _pullBuildsInParallel(types, services);
     } finally {
-      for (final PassthroughService service in services.values) {
+      for (final ServerCommands service in services.values) {
         service.disposeRcon();
       }
     }
@@ -4615,11 +4638,14 @@ class InteractiveWizard {
   }
 
   Future<void> _wipeEverything() async {
+    final String where = _machine == null && links.machines.isNotEmpty
+        ? ' on this computer'
+        : _onMachine;
     Ui.warn(
-      'This deletes EVERY instance across plugin/forge/fabric/neoforge consumers.',
+      'This deletes EVERY instance$where across plugin/forge/fabric/neoforge consumers.',
     );
     if (!await Ui.confirm(
-      'Wipe every instance in every consumer profile? This cannot be undone.',
+      'Wipe every instance$where in every consumer profile? This cannot be undone.',
       destructive: true,
     )) {
       return;
@@ -4632,33 +4658,13 @@ class InteractiveWizard {
         '--everywhere',
         '--force',
       ]),
-      'Wiped every instance',
+      'Wiped every instance$where',
     );
   }
 
   Future<void> _updateInstance(String name) async {
-    final String? pathRaw = await passthrough.captureStdoutLine(<String>[
-      'instance',
-      'path',
-      name,
-    ]);
-    if (pathRaw == null || pathRaw.trim().isEmpty) {
-      Ui.error('Could not resolve instance path for $name');
-      await Ui.pause();
-      return;
-    }
-    final File sourceFile = File('${pathRaw.trim()}/.server-source');
-    String? type;
-    if (sourceFile.existsSync()) {
-      for (final String line in sourceFile.readAsLinesSync()) {
-        if (line.startsWith('type=')) {
-          type = line.substring('type='.length).trim();
-          break;
-        }
-      }
-    }
-    type ??= 'custom';
-    final String currentType = type;
+    final String currentType =
+        await Ui.shielded(() => _commands.serverType(name)) ?? 'custom';
 
     if (!localServerPlatforms.containsKey(currentType)) {
       final String jar = await Ui.input(
@@ -4679,7 +4685,7 @@ class InteractiveWizard {
           'safe-update',
           name,
           '--jar',
-          jar,
+          await _commands.place(jar),
           '--mc',
           minecraft,
           '--promote',
@@ -4737,13 +4743,11 @@ class InteractiveWizard {
     while (true) {
       final bool plugins = _isPluginConsumer();
       final String dropinLabel = plugins ? 'plugins' : 'mods';
-      final RuntimeSettingsPrompts defaults = RuntimeSettingsPrompts(
-        passthrough,
-      );
+      final RuntimeSettingsPrompts defaults = RuntimeSettingsPrompts(_commands);
       late final RuntimeSettings settings;
       late final List<BuildCacheEntry> cache;
       late final CapturedResult storage;
-      final PassthroughService scoped = _commandsForConsumer(_activeConsumer());
+      final ServerCommands scoped = _commandsForConsumer(_activeConsumer());
       try {
         await Ui.spin(
           'Loading build & tuning state',
@@ -4762,9 +4766,10 @@ class InteractiveWizard {
       } finally {
         scoped.disposeRcon();
       }
-      final bool keepDownloads = StorageSettings(
-        passthrough.context.metadataDir,
-      ).keepDownloads;
+      final bool keepDownloads = RegExp(
+        r'^Keep downloads cached: on$',
+        multiLine: true,
+      ).hasMatch(storage.stdout);
 
       final String? oldLogs = RegExp(
         r'^Logs of deleted servers: (.+)$',
@@ -4845,27 +4850,27 @@ class InteractiveWizard {
       await Ui.step<void>(
         () => switch (last) {
           _BuildAct.build => _buildServerArtifact(),
-          _BuildAct.cache => passthrough.show(<String>[
+          _BuildAct.cache => _commands.show(<String>[
             'build',
             'list',
           ], doing: 'Reading the build cache'),
-          _BuildAct.keepDownloads => passthrough.quiet(
+          _BuildAct.keepDownloads => _commands.quiet(
             <String>['storage', 'keep-downloads', keepDownloads ? 'off' : 'on'],
             doing: 'Saving the storage setting',
             done: 'Keep downloads cached: ${keepDownloads ? 'off' : 'on'}',
           ),
-          _BuildAct.clearLogs => passthrough.quiet(
+          _BuildAct.clearLogs => _commands.quiet(
             <String>['storage', 'clear-logs'],
             doing: 'Clearing old logs',
             done: 'Cleared $oldLogs of old logs',
           ),
-          _BuildAct.content => LocalWorkspaceFlows(passthrough).content(),
-          _BuildAct.sync => passthrough.quiet(
+          _BuildAct.content => LocalWorkspaceFlows(_commands).content(),
+          _BuildAct.sync => _commands.quiet(
             <String>[dropinLabel, 'sync', '--all'],
             doing: 'Syncing $dropinLabel',
             done: 'Synced $dropinLabel to every shared server',
           ),
-          _BuildAct.source => passthrough.show(<String>[
+          _BuildAct.source => _commands.show(<String>[
             dropinLabel,
             'show-source',
           ], doing: 'Reading the $dropinLabel source'),
@@ -4921,9 +4926,10 @@ class InteractiveWizard {
 
   Future<BuildVersionCatalog> _loadCatalog(
     String type,
-    ConsumerProfile profile,
-  ) async {
-    final scoped = _commandsForConsumer(profile);
+    ConsumerProfile profile, {
+    required String? machine,
+  }) async {
+    final ServerCommands scoped = _commandsFor(profile, machine: machine);
     try {
       return await scoped.serverVersions(type);
     } finally {
@@ -4936,7 +4942,7 @@ class InteractiveWizard {
     while (true) {
       final catalog = await Ui.spin(
         'Checking $label versions',
-        () => _loadCatalog(type, _activeConsumer()),
+        () => _loadCatalog(type, _activeConsumer(), machine: _machine?.id),
       );
       final visible = catalog.versions.take(30).toList();
       String? versionDetail(String version) {
@@ -5054,11 +5060,13 @@ class InteractiveWizard {
 
   Future<List<BuildCacheEntry>> _cachedBuilds(
     String type, {
-    PassthroughService? source,
+    ServerCommands? source,
   }) async {
-    final CapturedResult result = await (source ?? passthrough).capture(
-      <String>['build', 'cache-info', type],
-    );
+    final CapturedResult result = await (source ?? _commands).capture(<String>[
+      'build',
+      'cache-info',
+      type,
+    ]);
     if (!result.success) {
       return const <BuildCacheEntry>[];
     }
@@ -5107,7 +5115,7 @@ class InteractiveWizard {
   /// Runs a native command shielded: echo off while it runs, stale
   /// keystrokes drained afterwards.
   Future<int> _shellRun(List<String> args) {
-    return Ui.shielded(() => passthrough.run(args));
+    return Ui.shielded(() => _commands.run(args));
   }
 
   /// Ends a flow on a command's exit [code]: success returns straight to
@@ -5126,21 +5134,41 @@ class InteractiveWizard {
     return _shellRun(<String>[command, 'sync', '--all']);
   }
 
-  Future<T> _withConsumer<T>(
+  /// Runs [action] with the servers of [profile] on [machine] as its target.
+  Future<T> _targeting<T>(
     ConsumerProfile profile,
+    String? machine,
     Future<T> Function() action,
   ) async {
     final ConsumerProfile? previous = _consumerOverride;
     final ConsumerProfile previousCommands = passthrough.effectiveConsumer;
+    final Machine? previousMachine = _machine;
+    _machine = machine == null ? null : links.store.require(machine);
     _consumerOverride = profile;
     passthrough.setConsumerOverride(profile);
     try {
-      return await action();
+      final Machine? target = _machine;
+      return await (target == null
+          ? action()
+          : PromptLayer.at(target.name, action));
     } finally {
+      _machine = previousMachine;
       _consumerOverride = previous;
       passthrough.setConsumerOverride(previousCommands);
     }
   }
+
+  /// The commands of the running flow's target.
+  ServerCommands get _commands => switch (_machine) {
+    null => passthrough,
+    final Machine machine => links.commands(machine, _activeConsumer()),
+  };
+
+  /// Names the target in a prompt, unless it is this computer.
+  String get _onMachine => switch (_machine) {
+    null => '',
+    final Machine machine => ' on ${machine.name}',
+  };
 
   ConsumerProfile _activeConsumer() {
     return _consumerOverride ??
@@ -5152,18 +5180,19 @@ class InteractiveWizard {
     return _activeConsumer() == ConsumerProfile.plugin;
   }
 
-  Future<List<_InstanceRow>> _loadInstanceRows({
-    PassthroughService? source,
-  }) async {
-    final CapturedResult result = await (source ?? passthrough).capture(
-      <String>['runtime', 'states'],
-    );
-    if (!result.success) {
-      return const <_InstanceRow>[];
-    }
+  Future<List<_InstanceRow>> _loadInstanceRows({ServerCommands? source}) async {
+    final CapturedResult result = await (source ?? _commands).capture(<String>[
+      'runtime',
+      'states',
+    ]);
+    return result.success
+        ? _parseInstanceRows(result.stdout)
+        : const <_InstanceRow>[];
+  }
 
+  List<_InstanceRow> _parseInstanceRows(String states) {
     final List<_InstanceRow> rows = <_InstanceRow>[];
-    for (final String line in result.stdout.split('\n')) {
+    for (final String line in states.split('\n')) {
       final List<String> parts = line.trim().split('\t');
       if (parts.length < 3 || parts[0].isEmpty) {
         continue;
@@ -5195,7 +5224,7 @@ class InteractiveWizard {
   }
 
   Future<List<String>> _instanceNames() async {
-    final CapturedResult result = await passthrough.capture(<String>[
+    final CapturedResult result = await _commands.capture(<String>[
       'instance',
       'list',
     ]);

@@ -177,6 +177,7 @@ const Map<String, String> _defaults = <String, String>{
   'content': 'list',
   'addons': 'list',
   'gameplay': 'doctor',
+  'machine': 'list',
   'network': 'list',
   'projects': 'list',
   'storage': 'show',
@@ -303,6 +304,13 @@ const Map<String, int> _maximumPositionals = <String, int>{
   'projects destination': 1,
   'projects destinations': 0,
   'projects dashboard': 0,
+  'machine list': 0,
+  'machine add': 2,
+  'machine check': 1,
+  'machine update': 1,
+  'machine rename': 2,
+  'machine remove': 1,
+  'machine copy': 1,
   'network list': 0,
   'network candidates': 0,
   'network recover': 0,
@@ -429,6 +437,11 @@ const Map<String, String> _commandAliases = <String, String>{
 };
 
 const Map<String, int> _minimumPositionals = <String, int>{
+  'machine add': 2,
+  'machine check': 1,
+  'machine rename': 2,
+  'machine remove': 1,
+  'machine copy': 1,
   'storage keep-downloads': 1,
   'projects init': 1,
   'projects scan': 1,

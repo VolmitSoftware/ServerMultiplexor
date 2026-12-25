@@ -251,7 +251,8 @@ class MonitorRollup {
   /// claiming a state for every member.
   final int up;
 
-  /// Instances in the workspace, sampled or not.
+  /// Instances in the workspace, sampled or not, without those on a machine
+  /// that does not answer.
   final int total;
 
   /// Players across every instance that reported a count, and whether any
@@ -370,7 +371,7 @@ class MonitorRollup {
 
     return MonitorRollup(
       up: up,
-      total: snapshot.instances.length,
+      total: snapshot.instances.where(snapshot.reachable).length,
       players: players,
       anyPlayers: anyPlayers,
       meanTps: tpsCount == 0 ? null : tpsTotal / tpsCount,

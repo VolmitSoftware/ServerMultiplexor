@@ -63,6 +63,7 @@ enum InstanceModalAction {
   folder,
   update,
   clone,
+  copyToMachine,
   forceStop,
   factoryReset,
   delete,
@@ -165,7 +166,8 @@ String instanceModalActionHotkey(InstanceModalAction action) =>
       InstanceModalAction.addons => 'o',
       InstanceModalAction.backups => 'b',
       InstanceModalAction.settings => 'e',
-      InstanceModalAction.history => 'h',
+      // Never on one card: history is Remote-only, the copy is Local-only.
+      InstanceModalAction.history || InstanceModalAction.copyToMachine => 'h',
       // Never on one card: reinstall is Remote-only, clone is Local-only.
       InstanceModalAction.reinstall || InstanceModalAction.clone => 'n',
       InstanceModalAction.forceStop => 'k',
@@ -525,6 +527,8 @@ List<MenuSection> _instanceSections({
   required MetricSample? latest,
   required bool locked,
   required bool isolated,
+  required bool elsewhere,
+  required bool machines,
 }) {
   final RuntimeState? state = latest?.state;
   final bool stopped = state == null || state == RuntimeState.stopped;
@@ -548,13 +552,21 @@ List<MenuSection> _instanceSections({
     MenuSection('Files', <ButtonSpec>[
       _instanceButton(InstanceModalAction.backups, 'Backups'),
       _instanceButton(InstanceModalAction.update, 'Update', enabled: stopped),
-      _instanceButton(InstanceModalAction.folder, 'Folder'),
-      _instanceButton(
-        InstanceModalAction.pushToRemote,
-        'Push to remote',
-        enabled: stopped,
-      ),
+      if (!elsewhere) ...<ButtonSpec>[
+        _instanceButton(InstanceModalAction.folder, 'Folder'),
+        _instanceButton(
+          InstanceModalAction.pushToRemote,
+          'Push to remote',
+          enabled: stopped,
+        ),
+      ],
       _instanceButton(InstanceModalAction.clone, 'Clone', enabled: stopped),
+      if (machines)
+        _instanceButton(
+          InstanceModalAction.copyToMachine,
+          'Copy to machine',
+          enabled: stopped,
+        ),
     ]),
     MenuSection('Danger', <ButtonSpec>[
       if (!stopped)
@@ -649,15 +661,43 @@ List<MenuSection> _remoteWorkspaceSections() => <MenuSection>[
 
 /// The actions on one server, by group. The card, the context menu and the
 /// command search all draw from here, so they share the same state gates.
+/// [elsewhere] is a server on an added machine, [machines] whether there are
+/// any.
 List<MenuSection> instanceMenuSections({
   required bool remote,
   required MetricSample? latest,
   bool locked = false,
   bool isolated = false,
   bool blocked = false,
-}) => remote
-    ? _remoteInstanceSections(latest: latest, operationsBlocked: blocked)
-    : _instanceSections(latest: latest, locked: locked, isolated: isolated);
+  bool elsewhere = false,
+  bool machines = false,
+}) {
+  if (remote) {
+    return _remoteInstanceSections(latest: latest, operationsBlocked: blocked);
+  }
+  final List<MenuSection> sections = _instanceSections(
+    latest: latest,
+    locked: locked,
+    isolated: isolated,
+    elsewhere: elsewhere,
+    machines: machines,
+  );
+  return blocked
+      ? <MenuSection>[
+          for (final MenuSection section in sections)
+            MenuSection(section.title, <ButtonSpec>[
+              for (final ButtonSpec button in section.buttons)
+                ButtonSpec(
+                  id: button.id,
+                  label: button.label,
+                  shortcut: button.shortcut,
+                  danger: button.danger,
+                  enabled: false,
+                ),
+            ]),
+        ]
+      : sections;
+}
 
 /// The actions on the workspace, by group.
 List<MenuSection> workspaceMenuSections({
@@ -759,6 +799,8 @@ MonitorModalFrame overlayModal({
   required bool isolated,
   bool remote = false,
   String? operationBlockReason,
+  String? machine,
+  bool machines = false,
   required MonitorTheme theme,
   String? selectedId,
   String? hoveredId,
@@ -769,13 +811,19 @@ MonitorModalFrame overlayModal({
   String displayTitle(String name) {
     if (remote || !name.contains('/')) return monitorPlainText(name);
     final split = name.indexOf('/');
-    final profile = ConsumerProfile.parse(name.substring(0, split));
+    final profile = ConsumerProfile.parse(
+      name.substring(name.indexOf(':') + 1, split),
+    );
     if (profile == null) return monitorPlainText(name);
-    return '${monitorConsumerLabel(profile)}  /  ${monitorPlainText(name.substring(split + 1))}';
+    return <String>[
+      if (machine != null) monitorPlainText(machine),
+      monitorConsumerLabel(profile),
+      monitorPlainText(name.substring(split + 1)),
+    ].join('  /  ');
   }
 
   final String title = displayTitle(modal.instance);
-  final bool blocked = remote && operationBlockReason != null;
+  final bool blocked = operationBlockReason != null;
   final String badge = blocked ? 'Blocked' : monitorStateText(latest);
   final List<MenuSection> sections = instanceMenuSections(
     remote: remote,
@@ -783,6 +831,8 @@ MonitorModalFrame overlayModal({
     locked: locked,
     isolated: isolated,
     blocked: blocked,
+    elsewhere: machine != null,
+    machines: machines,
   );
   final List<String> factParts = _instanceFacts(
     latest: latest,

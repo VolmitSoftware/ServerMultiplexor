@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../utils/user_prompt.dart';
+import '../machines/machine.dart';
 import 'project_build_limits.dart';
 import 'project_dashboard_model.dart';
 import 'project_dashboard_selection.dart';
@@ -45,10 +46,19 @@ typedef ProjectDashboardCommand =
 /// results), `['log']` to open the focused target's log, `['notice', text]`
 /// for a footer message, or null.
 class ProjectDashboardPrompts {
-  ProjectDashboardPrompts(this.command, {this.remote, this.terminal});
+  ProjectDashboardPrompts(
+    this.command, {
+    this.remote,
+    this.terminal,
+    this.machines = _noMachines,
+  });
 
   final ProjectDashboardCommand command;
   final ProjectRemote? remote;
+
+  /// The machines added to this workspace.
+  final List<Machine> Function() machines;
+  static List<Machine> _noMachines() => const <Machine>[];
 
   /// Where the full-screen Locations editor draws; the process terminal when
   /// null.
@@ -556,10 +566,14 @@ class ProjectDashboardPrompts {
   }
 
   String _destinationDetail(Map<String, Object?> destination) {
+    final String machine = projectText(destination['machine']);
+    final String place = machine.isEmpty
+        ? ''
+        : ' on ${Machine.nameOf(machines(), machine)}';
     String kind = switch (destination['kind']) {
       'directory' => 'Folder ${projectText(destination['path'])}',
-      'instance' => 'Instance ${projectText(destination['instance'])}',
-      'dropins' => 'Shared dropins',
+      'instance' => 'Instance ${projectText(destination['instance'])}$place',
+      'dropins' => 'Shared dropins$place',
       'remote' =>
         'Remote ${projectText(destination['serverName'] ?? destination['server'])}'
             ' /${projectText(destination['directory'])}',
@@ -604,6 +618,7 @@ class ProjectDashboardPrompts {
       activeConnection: activeConnection,
       connectionsError: connectionsError,
       pickServer: remote == null ? null : _pickServer,
+      machines: machines(),
     );
     while (true) {
       ProjectDestinationEdit? edit = await editor.run();
@@ -788,7 +803,9 @@ class ProjectDashboardPrompts {
       Ui.theme.paint(
         remote
             ? 'UPLOAD TO ${projectText(preview['server'])} ${projectText(preview['directory'])}'
-            : 'DELIVER TO ${name.toUpperCase()}  ${projectText(preview['path'])}',
+            : 'DELIVER TO ${name.toUpperCase()}  '
+                  '${preview['machine'] == null ? '' : '${projectText(preview['machine'])}: '}'
+                  '${projectText(preview['path'])}',
         Ui.theme.bold,
       ),
     );

@@ -1,8 +1,8 @@
 # Multiplexor
 
-A terminal dashboard and CLI for local Minecraft servers and Pterodactyl fleets,
-including builds, backups, content, Velocity networks, remote profiling, and
-gameplay tools.
+A terminal dashboard and CLI for Minecraft servers on this and other computers
+and for Pterodactyl fleets, including builds, backups, content, Velocity
+networks, remote profiling, and gameplay tools.
 
 All documentation is maintained in the [Volmit docs](https://github.com/VolmitSoftware/docs/blob/master/servermultiplexor.md).
 
@@ -19,6 +19,7 @@ All documentation is maintained in the [Volmit docs](https://github.com/VolmitSo
 - [Workspace and source builds](https://github.com/VolmitSoftware/docs/blob/master/servermultiplexor/10-workspace-and-source.md)
 - [Scenario suites](https://github.com/VolmitSoftware/docs/blob/master/servermultiplexor/11-scenario-suites.md)
 - [Session observer](https://github.com/VolmitSoftware/docs/blob/master/servermultiplexor/12-session-observer.md)
+- [Machines](https://github.com/VolmitSoftware/docs/blob/master/servermultiplexor/14-machines.md)
 
 For gameplay with a release executable, extract the matching `multiplexor-v<version>-gameplay.tar.gz` in the Multiplexor workspace and run `multiplexor gameplay setup` with Node.js 22 or newer. Source checkouts initialize the pinned gameplay submodules during setup. Setup downloads the official 26.4 client to generate viewer textures and block models. To use a local copy, set `PRISMARINE_VIEWER_CLIENT_JAR` to the path of the 26.4 client jar before setup. The installer checks its SHA-1. Run `multiplexor gameplay doctor --version 26.4` to verify the installed protocol stack and viewer assets. The running viewer serves its rendering coverage report at `/textures/26.4/coverage.json`, listing special block and entity renderers, rendered effects, dynamic item models and any remaining visible geometry gaps.
 

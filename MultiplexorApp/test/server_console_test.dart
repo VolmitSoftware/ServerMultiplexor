@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:multiplexor/services/monitor/console_log.dart';
+import 'package:multiplexor/services/monitor/log_source.dart';
 import 'package:multiplexor/services/monitor/console_view.dart';
 import 'package:multiplexor/services/monitor/server_console.dart';
 import 'package:test/test.dart';
@@ -41,9 +42,9 @@ void main() {
     test('reads new output of the file its tab shows', () async {
       console.writeAsStringSync('Starting\n');
       log.writeAsStringSync('[20:00:00] [Server/WARN]: Slow disk\n');
-      final FileConsole server = FileConsole(
-        console: console.path,
-        log: log.path,
+      final LogConsole server = LogConsole(
+        console: FileLog(console.path),
+        log: FileLog(log.path),
       );
 
       expect(await server.poll(), isTrue);
@@ -63,7 +64,7 @@ void main() {
           for (int line = 0; line < 60000; line++) 'line $line of the output',
         ].join('\n'),
       );
-      final FileConsole server = FileConsole(console: console.path);
+      final LogConsole server = LogConsole(console: FileLog(console.path));
       await server.poll();
       expect(server.view.source.complete, isFalse);
 
@@ -78,8 +79,8 @@ void main() {
     });
 
     test('a server that never ran has no lines and no error', () async {
-      final FileConsole server = FileConsole(
-        console: '${directory.path}/none.log',
+      final LogConsole server = LogConsole(
+        console: FileLog('${directory.path}/none.log'),
       );
       expect(await server.poll(), isFalse);
       expect(server.view.console.lines, isEmpty);
@@ -121,6 +122,25 @@ void main() {
       consoles.retain(<String>['survival']);
       expect(consoles.show('survival'), same(survival));
       expect(consoles.show('lobby'), isNot(same(lobby)));
+    });
+
+    test('a slow console does not hold up another one', () async {
+      int draws = 0;
+      consoles.show('far');
+      opened['far']!.answer = Completer<bool>();
+      consoles.poll(() => draws++);
+
+      consoles
+        ..show('near')
+        ..poll(() => draws++);
+      await pumpEventQueue();
+      expect(opened['near']!.polls, 1);
+      expect(draws, 1);
+
+      consoles
+        ..show('far')
+        ..poll(() => draws++);
+      expect(opened['far']!.polls, 1);
     });
 
     test('reads one at a time and only draws the console on screen', () async {

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:multiplexor/utils/terminal/popup_menu.dart';
 import 'package:multiplexor/services/monitor/monitor_menus.dart';
 import 'package:multiplexor/services/interactive_wizard.dart';
+import 'package:multiplexor/services/wizard_network.dart';
 import 'package:multiplexor/services/monitor/monitor_modal.dart';
 import 'package:test/test.dart';
 

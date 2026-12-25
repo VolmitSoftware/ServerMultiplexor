@@ -71,6 +71,9 @@ class _DetailChart {
 /// priority charts when the rows for a readable plot are not there), the
 /// console in what is left, and a footer that carries the prompt.
 ///
+/// With [away], what its machine is up to instead of answering, the charts end
+/// where the readings do and nothing is shown as current.
+///
 /// Pure apart from laying the console out. [now] must be UTC, matching the
 /// timestamps on [history]; every chart window is `[now - range, now]`.
 MonitorFrame buildDetailFrame({
@@ -87,6 +90,7 @@ MonitorFrame buildDetailFrame({
   String? pressedId,
   String? pending,
   bool blocked = false,
+  String? away,
   bool siblings = true,
   String? notice,
 }) {
@@ -103,7 +107,7 @@ MonitorFrame buildDetailFrame({
 
   // Only `[now - range, now]` is ever drawn; see [monitorHistorySince].
   history = monitorHistorySince(history, now.subtract(range));
-  final MetricSample? latest = history.isEmpty ? null : history.last;
+  final MetricSample? latest = away == null ? history.lastOrNull : null;
   final DateTime start = chartWindowStart(
     history: history,
     now: now,
@@ -141,6 +145,7 @@ MonitorFrame buildDetailFrame({
     instance: instance,
     pending: pending,
     blocked: blocked,
+    away: away,
     focused: console?.focused == true,
     latest: latest,
     frame: frame,
@@ -325,7 +330,7 @@ List<_DetailChart> _resolveCharts({
       peakMaxPlayers = max.toDouble();
     }
   }
-  final int? memoryLimit = latest?.memoryLimitBytes;
+  final int? memoryLimit = history.lastOrNull?.memoryLimitBytes;
   String titled(String title, String? reading) =>
       reading == null ? title : '$title $reading';
   final NetworkRateUnit? networkUnit = preferredNetworkRateUnit(history);
@@ -457,6 +462,7 @@ _DetailHeader _headerPanel({
   required String instance,
   required String? pending,
   required bool blocked,
+  required String? away,
   required bool focused,
   required MetricSample? latest,
   required int frame,
@@ -478,7 +484,7 @@ _DetailHeader _headerPanel({
       ? null
       : networkTxRate(latest, networkUnit);
   final List<String> facts = <String>[
-    'STATE ${theme.paint(pending == null ? monitorStateText(latest) : '${monitorSpinner(theme, frame)} $pending', pending != null
+    'STATE ${theme.paint(pending == null ? away ?? monitorStateText(latest) : '${monitorSpinner(theme, frame)} $pending', pending != null
         ? theme.warn
         : latest == null
         ? theme.faint

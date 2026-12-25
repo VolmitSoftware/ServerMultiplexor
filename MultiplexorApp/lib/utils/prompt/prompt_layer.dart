@@ -28,6 +28,22 @@ final class PromptLayer {
     zoneValues: {_key: PromptLayer(rows, theme ?? MonitorTheme.cached)},
   );
 
+  static final _placeKey = Object();
+
+  /// Runs [flow] with the name of the other machine it works on. Every dialog
+  /// and result of the flow carries it.
+  static Future<T> at<T>(String place, Future<T> Function() flow) =>
+      runZoned(flow, zoneValues: {_placeKey: place});
+
+  /// The other machine the running flow works on, null for this computer.
+  static String? get place => Zone.current[_placeKey] as String?;
+
+  /// How [place] looks in the corner of a dialog.
+  static String? placeBadge(MonitorTheme theme) => switch (place) {
+    null => null,
+    final String name => theme.paint(name, theme.accent),
+  };
+
   void note(String text) {
     if (_notes.length < 100) _notes.add(text);
   }

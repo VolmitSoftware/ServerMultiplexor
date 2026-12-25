@@ -1,7 +1,7 @@
 import '../utils/process_runner.dart';
 import '../utils/user_prompt.dart';
-import 'passthrough_service.dart';
 import 'quiet_command.dart';
+import 'server_commands.dart';
 
 /// JVM and console settings as `runtime settings show` prints them.
 final class RuntimeSettings {
@@ -40,7 +40,7 @@ final class RuntimeSettings {
 final class RuntimeSettingsPrompts {
   const RuntimeSettingsPrompts(this.commands, {this.instance});
 
-  final PassthroughService commands;
+  final ServerCommands commands;
   final String? instance;
 
   static const List<String> _heapSizes = <String>[

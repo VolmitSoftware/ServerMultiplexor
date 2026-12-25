@@ -181,6 +181,7 @@ MenuFrame renderMenu<T>(
   required int columns,
   required int lines,
   required MonitorTheme theme,
+  String? badge,
   String? footer,
   List<String> notes = const <String>[],
   bool padded = false,
@@ -255,7 +256,10 @@ MenuFrame renderMenu<T>(
       columns - _cardChrome,
       <int>[
         _menuMinInner,
-        Ansi.visibleLength(title) + _borderChrome - _cardChrome,
+        Ansi.visibleLength(title) +
+            (badge == null ? 0 : Ansi.visibleLength(badge) + 2) +
+            _borderChrome -
+            _cardChrome,
         buttons.fold(
               -1,
               (int sum, ButtonSpec chip) => sum + 1 + chipWidth(chip, theme),
@@ -384,6 +388,8 @@ MenuFrame renderMenu<T>(
 
   final CardRender card = renderCard(
     title: title,
+    badge: badge,
+    styledBadge: badge,
     content: content,
     buttons: buttons,
     width: width,

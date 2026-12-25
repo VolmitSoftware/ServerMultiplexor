@@ -45,9 +45,14 @@ enum MonitorCommand {
 final class MonitorOperations {
   final _pending = <String, String>{};
   final _running = <Future<void>>{};
+  final Map<String, void Function()> _stops = <String, void Function()>{};
   Map<String, String> get pending => Map.unmodifiable(_pending);
   bool contains(String id) => _pending.containsKey(id);
   bool get busy => _running.isNotEmpty;
+
+  /// Whether the command running on [id] can end early.
+  bool canStop(String id) => _stops.containsKey(id);
+  void stop(String id) => _stops[id]?.call();
   Future<void> settle() => Future.wait(_running);
 
   void Function(Map<String, String> finished)? onComplete;
@@ -67,10 +72,16 @@ final class MonitorOperations {
   bool startBatch(
     Map<String, String> labels,
     Future<String> Function(void Function(Map<String, String> eligible) narrow)
-    run,
-  ) {
+    run, {
+    void Function()? stop,
+  }) {
     if (labels.isEmpty || labels.keys.any(contains)) return false;
     _pending.addAll(labels);
+    if (stop != null) {
+      for (final String id in labels.keys) {
+        _stops[id] = stop;
+      }
+    }
     final targets = Map<String, String>.of(labels);
     void narrow(Map<String, String> eligible) {
       _pending.removeWhere(
@@ -98,6 +109,7 @@ final class MonitorOperations {
         _running.remove(task);
         for (final id in targets.keys) {
           _pending.remove(id);
+          _stops.remove(id);
         }
         onComplete?.call(targets);
       }),

@@ -1,6 +1,7 @@
 import 'dart:collection';
 import 'dart:io';
 
+import 'package:multiplexor/services/machines/machine.dart';
 import 'package:multiplexor/services/projects/project_build_limits.dart';
 import 'package:multiplexor/services/projects/project_dashboard_prompts.dart';
 import 'package:multiplexor/services/projects/project_dashboard_selection.dart';
@@ -13,6 +14,8 @@ import 'package:multiplexor/utils/terminal/ansi.dart';
 import 'package:multiplexor/utils/terminal/term_events.dart';
 import 'package:multiplexor/utils/terminal/theme.dart';
 import 'package:test/test.dart';
+
+import 'support/machine_pipe.dart';
 
 void main() {
   test('folder picker selection stays a draft until Save', () async {
@@ -239,6 +242,58 @@ void main() {
       expect(outcome.terminal.output, contains('[Enter Accept] [Esc Cancel]'));
       expect(outcome.terminal.output, contains(answer));
     }
+  });
+
+  test('servers and dropins can be on an added machine', () async {
+    const Map<String, Object?> lobby = <String, Object?>{
+      'name': 'lobby',
+      'kind': 'instance',
+      'instance': 'lobby',
+      'platform': 'plugin',
+      'minecraft': '26.3',
+    };
+    // Down to the row below Kind.
+    const List<TermEvent> toMachine = <TermEvent>[_tab, _tab];
+    final _Outcome alone = await _run(
+      <TermEvent>[_escape],
+      destinations: const <Map<String, Object?>>[lobby],
+    );
+    expect(alone.terminal.output, isNot(contains('< $thisMachineName >')));
+
+    final _Outcome chosen = await _run(
+      <TermEvent>[...toMachine, _right, _char('s')],
+      destinations: const <Map<String, Object?>>[lobby],
+      machines: <Machine>[testMachine()],
+    );
+    expect(chosen.terminal.output, contains('< $thisMachineName >'));
+    expect(chosen.result!.arguments, <String>[
+      'destination',
+      'lobby',
+      '--instance',
+      'lobby',
+      '--machine',
+      'pc',
+      '--platform',
+      'plugin',
+      '--mc',
+      '26.3',
+    ]);
+
+    final _Outcome back = await _run(
+      <TermEvent>[...toMachine, _right, _char('s')],
+      destinations: const <Map<String, Object?>>[
+        <String, Object?>{...lobby, 'machine': 'pc'},
+      ],
+      machines: <Machine>[testMachine()],
+    );
+    expect(back.terminal.output, contains('< PC >'));
+    expect(back.result!.arguments, isNot(contains('--machine')));
+
+    final _Outcome folder = await _run(
+      <TermEvent>[_escape],
+      machines: <Machine>[testMachine()],
+    );
+    expect(folder.terminal.output, isNot(contains('< $thisMachineName >')));
   });
 
   test('non-directory destinations do not open the folder picker', () async {
@@ -945,6 +1000,7 @@ Future<_Outcome> _run(
   ProjectDirectoryPicker? directoryPicker,
   List<ProjectRemoteConnection> connections = const <ProjectRemoteConnection>[],
   ProjectServerPicker? pickServer,
+  List<Machine> machines = const <Machine>[],
   Duration gap = Duration.zero,
 }) async {
   _Terminal terminal = _Terminal(columns: columns, lines: lines, gap: gap)
@@ -959,6 +1015,7 @@ Future<_Outcome> _run(
     connections: connections,
     activeConnection: connections.firstOrNull?.id,
     pickServer: pickServer,
+    machines: machines,
   ).run();
   try {
     return _Outcome(

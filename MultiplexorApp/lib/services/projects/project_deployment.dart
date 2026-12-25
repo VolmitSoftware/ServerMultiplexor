@@ -7,6 +7,12 @@ import '../../models/consumer_profile.dart';
 import '../../utils/async_work_pool.dart';
 import '../../utils/process_runner.dart';
 import '../consumer_service.dart';
+import '../machines/machine.dart';
+import '../machines/machine_commands.dart';
+import '../machines/machine_connection.dart';
+import '../machines/machine_links.dart';
+import '../machines/machine_protocol.dart';
+import '../machines/machine_store.dart';
 import '../manager_context.dart';
 import '../native_command_service.dart';
 import '../pterodactyl/pterodactyl_models.dart';
@@ -19,13 +25,18 @@ import 'project_store.dart';
 bool projectDestinationAuto(Map<String, Object?> destination) =>
     destination['auto'] != false;
 
+/// The artifacts to deliver and those that do not fit the destination.
+typedef _Selection = (List<Map<String, Object?>>, List<Map<String, Object?>>);
+
 class ProjectDeployment {
   ProjectDeployment(
     this.store, {
     void Function(File, String)? moveFile,
     ProjectRemote? remote,
+    MachineLinks? machines,
   }) : _moveFile = moveFile ?? moveProjectFile,
-       _remoteOverride = remote;
+       _remoteOverride = remote,
+       _machinesOverride = machines;
 
   final ProjectStore store;
   final void Function(File, String) _moveFile;
@@ -34,6 +45,14 @@ class ProjectDeployment {
   ProjectRemote get _remote =>
       _remoteOverride ??
       (_workspaceRemote ??= PterodactylProjectRemote(store.workspace));
+  final MachineLinks? _machinesOverride;
+  late final MachineLinks _machines =
+      _machinesOverride ??
+      MachineLinks(
+        MachineStore(
+          ManagerContext(rootDir: store.workspace, verbose: false).metadataDir,
+        ),
+      );
   static final Map<String, AsyncGate> _gates = <String, AsyncGate>{};
   static const String _manifestName = '.multiplexor-project-artifacts.json';
   static const Set<String> _platforms = <String>{
@@ -52,6 +71,7 @@ class ProjectDeployment {
     String? minecraft,
     String? instance,
     bool dropins = false,
+    String? machine,
     String? remoteServer,
     String? connection,
     String? remoteDirectory,
@@ -74,6 +94,11 @@ class ProjectDeployment {
         'Connection, folder and restart apply only to remote destinations',
       );
     }
+    if (machine != null && instance == null && !dropins) {
+      throw const FormatException(
+        'A machine applies only to instance and dropins destinations',
+      );
+    }
     if (platform != null && !_platforms.contains(platform)) {
       throw FormatException('Unknown destination platform: $platform');
     }
@@ -91,6 +116,7 @@ class ProjectDeployment {
       'platform': ?platform,
       'minecraft': ?minecraft,
       'instance': ?instance,
+      if (machine != null) 'machine': _machines.store.require(machine).id,
       if (remoteServer != null)
         ...await _configureRemote(
           remoteServer,
@@ -101,7 +127,25 @@ class ProjectDeployment {
           minecraft: minecraft,
         ),
     };
-    destination = await _resolve(destination, checkRuntime: false);
+    if (machine == null) {
+      destination = await _resolve(destination, checkRuntime: false);
+    } else {
+      final Map<String, Object?> found = await _onMachine(
+        destination,
+        (MachineConnection connection) => connection.request(
+          'delivery.resolve',
+          <String, Object?>{'destination': destination},
+        ),
+      );
+      for (final String key in const <String>[
+        'path',
+        'consumer',
+        'platform',
+        'minecraft',
+      ]) {
+        if (found[key] case final String value) destination[key] = value;
+      }
+    }
     return store.locked(() async {
       List<Map<String, Object?>> saved = destinations();
       destination['auto'] =
@@ -250,6 +294,112 @@ class ProjectDeployment {
         }
       });
     }
+    if (configured['machine'] != null) {
+      return _deployToMachine(runId, configured, targets, preview);
+    }
+    return _deployHere(
+      runId,
+      configured,
+      () => _select(
+        _source(runId, targets),
+        runId,
+        configured,
+        targets,
+        runtime: configured['kind'] != 'directory',
+      ),
+      preview: preview,
+    );
+  }
+
+  /// Installs [artifacts] another Multiplexor sent for a server or the
+  /// dropins of this workspace.
+  Future<Map<String, Object?>> receive(
+    Map<String, Object?> destination,
+    List<Map<String, Object?>> artifacts, {
+    required bool preview,
+  }) => _deployHere(
+    null,
+    destination,
+    () async => (artifacts, const <Map<String, Object?>>[]),
+    preview: preview,
+  );
+
+  /// What a destination for [receive] stands for in this workspace.
+  Future<Map<String, Object?>> resolve(Map<String, Object?> destination) =>
+      _resolve(destination, checkRuntime: false);
+
+  Future<Map<String, Object?>> _deployToMachine(
+    String? runId,
+    Map<String, Object?> destination,
+    List<String>? targets,
+    bool preview,
+  ) async {
+    final _Selection chosen = await _select(
+      _source(runId, targets),
+      runId,
+      destination,
+      targets,
+      runtime: true,
+    );
+    final Map<String, Object?> result = await _onMachine(destination, (
+      MachineConnection connection,
+    ) async {
+      final List<Map<String, Object?>> artifacts = <Map<String, Object?>>[];
+      for (final Map<String, Object?> artifact in chosen.$1) {
+        artifacts.add(<String, Object?>{
+          ...artifact,
+          if (!preview)
+            'source': await uploadToMachine(
+              connection,
+              File(artifact['source'] as String),
+            ),
+        });
+      }
+      return connection.request('delivery.install', <String, Object?>{
+        'destination': destination,
+        'artifacts': artifacts,
+        'preview': preview,
+      });
+    });
+    return <String, Object?>{
+      ...result,
+      'runId': runId,
+      'machine': _machines.store.require(destination['machine'] as String).name,
+      'skipped': chosen.$2,
+    };
+  }
+
+  /// The `result` the machine of [destination] answers with, over a
+  /// connection of its own: a build worker shares none with the dashboard.
+  Future<Map<String, Object?>> _onMachine(
+    Map<String, Object?> destination,
+    Future<MachineFrame> Function(MachineConnection) ask,
+  ) async {
+    final Machine machine = _machines.store.require(
+      destination['machine'] as String,
+    );
+    final MachineConnection connection = _machines.separate(machine);
+    try {
+      return (await ask(connection)).value<Map<String, Object?>>('result');
+    } on MachineFailure catch (error) {
+      throw StateError('${machine.name}: ${error.message}');
+    } on MachineOffline catch (error) {
+      throw StateError(
+        error.message.contains(machine.name)
+            ? error.message
+            : '${machine.name}: ${error.message}',
+      );
+    } finally {
+      await connection.close();
+    }
+  }
+
+  Future<Map<String, Object?>> _deployHere(
+    String? runId,
+    Map<String, Object?> configured,
+    Future<_Selection> Function() select, {
+    required bool preview,
+  }) async {
     Map<String, Object?> resolved = await _resolve(
       configured,
       checkRuntime: true,
@@ -258,7 +408,7 @@ class ProjectDeployment {
     return _gates.putIfAbsent(directory, AsyncGate.new).run(() async {
       _safePath(directory);
       if (preview) {
-        return _prepare(runId, resolved, targets, null, preview: true);
+        return _prepare(runId, resolved, select, null, preview: true);
       }
       Directory(directory).createSync(recursive: true);
       String lockPath = p.join(directory, '$_manifestName.lock');
@@ -275,7 +425,7 @@ class ProjectDeployment {
           throw StateError('Destination changed while deployment was starting');
         }
         stage = Directory.systemTemp.createTempSync('multiplexor-stage-');
-        return await _prepare(runId, resolved, targets, stage, preview: false);
+        return await _prepare(runId, resolved, select, stage, preview: false);
       } on _DeploymentRecoveryFailure {
         preserveStage = true;
         rethrow;
@@ -543,7 +693,7 @@ class ProjectDeployment {
   /// The successful runtime artifacts of [run] that [destination] accepts,
   /// each verified against the kept build output and carrying its `source`
   /// path and owning `runId`, plus the incompatible ones as skipped.
-  Future<(List<Map<String, Object?>>, List<Map<String, Object?>>)> _select(
+  Future<_Selection> _select(
     Map<String, Object?> run,
     String? runId,
     Map<String, Object?> destination,
@@ -628,14 +778,13 @@ class ProjectDeployment {
     List<String>? targets,
     bool preview,
   ) async {
-    (List<Map<String, Object?>>, List<Map<String, Object?>>) chosen =
-        await _select(
-          _source(runId, targets),
-          runId,
-          destination,
-          targets,
-          runtime: true,
-        );
+    final _Selection chosen = await _select(
+      _source(runId, targets),
+      runId,
+      destination,
+      targets,
+      runtime: true,
+    );
     String server = destination['server'] as String;
     String serverName = destination['serverName'] as String? ?? server;
     String directory = '/${destination['directory'] ?? 'plugins'}';
@@ -689,11 +838,10 @@ class ProjectDeployment {
   Future<Map<String, Object?>> _prepare(
     String? runId,
     Map<String, Object?> destination,
-    List<String>? targets,
+    Future<_Selection> Function() select,
     Directory? stage, {
     required bool preview,
   }) async {
-    Map<String, Object?> run = _source(runId, targets);
     String directory = destination['path'] as String;
     bool runtime = destination['kind'] != 'directory';
     File manifest = File(p.join(directory, _manifestName));
@@ -702,8 +850,7 @@ class ProjectDeployment {
         ? manifest.readAsStringSync()
         : null;
     List<Map<String, Object?>> previous = _readManifest(manifest);
-    (List<Map<String, Object?>>, List<Map<String, Object?>>) chosen =
-        await _select(run, runId, destination, targets, runtime: runtime);
+    final _Selection chosen = await select();
     List<Map<String, Object?>> skipped = chosen.$2;
     List<Map<String, Object?>> selected = <Map<String, Object?>>[];
     Set<String> filenames = <String>{};

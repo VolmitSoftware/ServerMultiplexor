@@ -12,6 +12,10 @@ const Duration localRuntimeGracefulStopTimeout = Duration(minutes: 10);
 /// When a local stop starts telling the user it is still waiting.
 const Duration localRuntimeStopNotice = Duration(seconds: 5);
 
+/// Paper drops a stop command that arrives before its worlds are loaded, so
+/// the request is repeated until the server exits.
+const Duration runtimeStopRequestInterval = Duration(seconds: 5);
+
 /// How long a server that missed the stop deadline gets to save after
 /// SIGTERM before it is killed.
 const Duration localRuntimeTermGrace = Duration(seconds: 15);
@@ -23,15 +27,24 @@ Future<bool> stopRuntime({
   required Future<bool> Function() isStopped,
   required Future<void> Function() forceStop,
   Duration timeout = runtimeStopTimeout,
+  Duration requestInterval = runtimeStopRequestInterval,
   Duration pollInterval = const Duration(milliseconds: 100),
   bool allowForce = true,
 }) async {
   final Stopwatch elapsed = Stopwatch()..start();
   try {
     await requestStop().timeout(timeout);
+    Duration nextRequest = elapsed.elapsed + requestInterval;
     while (elapsed.elapsed < timeout) {
-      final Duration remaining = timeout - elapsed.elapsed;
-      if (await isStopped().timeout(remaining)) return true;
+      if (await isStopped().timeout(timeout - elapsed.elapsed)) return true;
+      if (elapsed.elapsed >= nextRequest && elapsed.elapsed < timeout) {
+        try {
+          await requestStop().timeout(timeout - elapsed.elapsed);
+        } on TimeoutException {
+          // The console closes while the server saves.
+        }
+        nextRequest = elapsed.elapsed + requestInterval;
+      }
       final Duration delay = timeout - elapsed.elapsed;
       if (delay <= Duration.zero) break;
       await Future<void>.delayed(delay < pollInterval ? delay : pollInterval);

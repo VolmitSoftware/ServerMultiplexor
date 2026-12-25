@@ -80,6 +80,8 @@ class _PromptCard {
 
     final CardRender card = renderCard(
       title: title,
+      badge: PromptLayer.place,
+      styledBadge: PromptLayer.placeBadge(MonitorTheme.cached),
       content: content,
       buttons: promptChips(chips),
       width: width,
@@ -164,7 +166,11 @@ String readLineCard(
   void draw() {
     final MonitorTheme theme = MonitorTheme.cached;
     // A prompt too long for the border goes above the field instead.
-    final bool titled = Ansi.visibleLength(prompt) <= card.width - 6;
+    final int badge = switch (PromptLayer.place) {
+      null => 0,
+      final String place => Ansi.visibleLength(place) + 2,
+    };
+    final bool titled = Ansi.visibleLength(prompt) + badge <= card.width - 6;
     final int room = math.max(1, card.inner - 2);
     final ({String text, int back}) view = promptFieldView(
       shown.characters,

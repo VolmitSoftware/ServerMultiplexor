@@ -116,3 +116,6 @@ multiplexor.exe.building.*
 
 # Local server backups
 backups/
+
+# Local worktrees
+.worktrees/

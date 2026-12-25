@@ -22,25 +22,48 @@ PterodactylPowerSignal? remotePowerSignal(
 /// What the dashboard shows of a server's console and what it types into it.
 extension _ConsoleWizard on InteractiveWizard {
   /// The console capture and log file of a local server, by consumer root.
-  FileConsole? _localConsole(Map<ConsumerProfile, String> roots, String id) {
-    final (ConsumerProfile, String)? target = localMonitorTarget(id);
-    final String? root = roots[target?.$1];
-    if (target == null || root == null) return null;
-    return FileConsole(
-      console: p.join(root, 'state', 'runtime', '${target.$2}.log'),
-      log: p.join(root, 'instances', target.$2, 'logs', 'latest.log'),
+  LogConsole? _localConsole(Map<ConsumerProfile, String> roots, String id) {
+    final ServerId? server = ServerId.tryParse(id);
+    if (server == null) return null;
+    if (server.machine case final String id) {
+      final Machine? machine;
+      try {
+        machine = links.store.find(id);
+      } on Exception {
+        // The heading already says that the list of machines is unreadable.
+        return null;
+      }
+      if (machine == null) return null;
+      final MachineConnection connection = links.connection(machine);
+      return LogConsole(
+        console: MachineLog(connection, server, console: true),
+        log: MachineLog(connection, server, console: false),
+        depth: Ui.theme.depth,
+      );
+    }
+    final String? root = roots[server.profile];
+    if (root == null) return null;
+    return LogConsole(
+      console: FileLog(p.join(root, 'state', 'runtime', '${server.name}.log')),
+      log: FileLog(
+        p.join(root, 'instances', server.name, 'logs', 'latest.log'),
+      ),
       depth: Ui.theme.depth,
     );
   }
 
   Future<void> _sendLocalCommand(String id, String command) async {
-    final (profile, name) = localMonitorTarget(id) ?? (_activeConsumer(), id);
-    final PassthroughService source = _commandsForConsumer(profile);
+    final ServerId server =
+        ServerId.tryParse(id) ?? ServerId(_activeConsumer(), id);
+    final ServerCommands source = _commandsFor(
+      server.profile,
+      machine: server.machine,
+    );
     try {
       final CapturedResult result = await source.capture(<String>[
         'runtime',
         'command',
-        name,
+        server.name,
         command,
       ]);
       if (!result.success) throw StateError(_commandError(result));
@@ -51,9 +74,9 @@ extension _ConsoleWizard on InteractiveWizard {
 
   /// Opens the terminals of every running server on the platform of [id].
   Future<void> _attachLocalConsoles(String? id) async {
-    final (ConsumerProfile, String)? target = localMonitorTarget(id ?? '');
-    if (target == null) return _quickConsoles();
-    await _withConsumer(target.$1, _quickConsoles);
+    final ServerId? server = ServerId.tryParse(id ?? '');
+    if (server == null) return _quickConsoles();
+    await _targeting(server.profile, server.machine, _quickConsoles);
   }
 
   Future<String> _remoteCommand(

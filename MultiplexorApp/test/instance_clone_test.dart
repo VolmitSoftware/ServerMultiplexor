@@ -116,6 +116,16 @@ void main() {
     expect(values(file('copy', 'server.properties'))['motd'], contains('copy'));
   });
 
+  test('the styled MOTD is renamed after the server rewrote it', () async {
+    await command(<String>['instance', 'motd-style', 'source']);
+    final File properties = file('source', 'server.properties');
+    properties.writeAsStringSync(
+      properties.readAsStringSync().replaceFirst('§r\n', '\n'),
+    );
+    await command(<String>['instance', 'clone', 'source', 'copy']);
+    expect(values(file('copy', 'server.properties'))['motd'], contains('copy'));
+  });
+
   test('links into the source folder point into the clone', () async {
     Link(
       p.join(instances, 'source', 'maps'),

@@ -54,6 +54,28 @@ PopupItem _item(List<PopupItem> items, String label) =>
 
 void main() {
   group('server menu', () {
+    test('a server being copied can stop that', () {
+      final PopupItem stop = _item(
+        serverMenuItems(
+          latest: _sample(RuntimeState.stopped),
+          remote: false,
+          locked: false,
+          isolated: false,
+          blocked: false,
+          busy: true,
+          stoppable: true,
+          checked: false,
+        ),
+        'Stop copying',
+      );
+      expect(stop.enabled, isTrue);
+      expect(stop.id, stopCopyHitId);
+      expect(
+        _all(_server(busy: true)).map((PopupItem item) => item.label),
+        isNot(contains('Stop copying')),
+      );
+    });
+
     test('a server with a command under way offers no second one', () {
       final List<PopupItem> items = _server(busy: true);
       expect(_item(items, 'Stop').enabled, isFalse);

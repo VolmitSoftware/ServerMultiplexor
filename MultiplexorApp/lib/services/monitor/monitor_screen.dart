@@ -25,6 +25,8 @@ import '../../utils/terminal/term_io.dart';
 import '../../utils/terminal/theme.dart';
 import '../app_header.dart';
 import '../instance_bulk.dart';
+import '../machines/machine.dart' show localMachine;
+import '../projects/project_process.dart' show projectErrorText;
 import '../runtime_state.dart';
 import '../space_menu.dart';
 import 'console_log.dart';
@@ -238,6 +240,7 @@ class MonitorScreen {
     ServerConsole? Function(String instance)? openConsole,
     this.attachConsoles,
     this.newServerDialog,
+    this.machineAction,
     this.resumeBuilds,
     Duration sweepInterval = _localSweepInterval,
     this.sweepIntervalProvider,
@@ -254,7 +257,18 @@ class MonitorScreen {
        _sweepInterval = sweepInterval,
        _initialInstance = initialInstance;
 
-  final NewServerDialog Function(void Function() redraw)? newServerDialog;
+  /// Opens the card on [place], a machine ID, and [type].
+  final NewServerDialog Function(
+    void Function() redraw, {
+    String? place,
+    String? type,
+  })?
+  newServerDialog;
+
+  /// Runs [action] on the machine with this ID; adding one has none. Null
+  /// where machines cannot be added.
+  final Future<void> Function(MachineAction action, String machine)?
+  machineAction;
   NewServerDialog? _newServer;
   final MonitorMetricsSource sampler;
   final MonitorOperations operations;
@@ -802,6 +816,9 @@ class MonitorScreen {
             instance: _detailInstance,
             pending: pending[_detailInstance],
             blocked: _snapshot.operationBlockReasonFor(_detailInstance) != null,
+            away: _snapshot.reachable(_detailInstance)
+                ? null
+                : _snapshot.machineFor(_detailInstance)?.status,
             siblings: _snapshot.instances.length > 1,
             notice: notice,
             history: _historyFor(_detailInstance),
@@ -930,6 +947,7 @@ class MonitorScreen {
             ),
       list: _list,
       total: _fleet.instances.length,
+      stoppable: operations.canStop(_selectedInstance ?? ''),
     );
   }
 
@@ -1058,6 +1076,8 @@ class MonitorScreen {
       isolated: flags.isolated,
       remote: _snapshot.view == MonitorView.remote,
       operationBlockReason: _snapshot.operationBlockReasonFor(instance),
+      machine: _snapshot.addedMachineFor(instance)?.name,
+      machines: _snapshot.machines.isNotEmpty,
       theme: theme,
       selectedId: _modalSelectedId,
       hoveredId: _hoveredId,

@@ -54,7 +54,7 @@ Future<bool> installSelfUpdate({
     final String previousHash = await _hash(target);
     stage = await target.parent.createTemp('.multiplexor-update-');
     final File candidate = File(p.join(stage.path, executableName));
-    await _extract(archive, candidate, executableName);
+    await extractSelfUpdate(archive, candidate, executableName);
     if (!Platform.isWindows) {
       final ProcessResult mode = await Process.run('/bin/chmod', <String>[
         '0755',
@@ -244,7 +244,12 @@ Future<int?> runSelfUpdateHelper(List<String> arguments) async {
   }
 }
 
-Future<void> _extract(File archive, File candidate, String name) async {
+/// Unpacks the one executable a release archive holds, called [name].
+Future<void> extractSelfUpdate(
+  File archive,
+  File candidate,
+  String name,
+) async {
   final int archiveSize = await archive.length();
   if (archiveSize <= 0 || archiveSize > _maxExecutableBytes) {
     throw const FormatException('Update archive exceeds the size limit.');

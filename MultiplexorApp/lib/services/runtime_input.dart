@@ -2,15 +2,16 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-/// Authenticated local stdin transport for a proxy owned by the Windows host.
-final class ProxyRuntimeControl {
-  ProxyRuntimeControl._(this._server);
+/// Types into a server that the Windows host runs. Only holders of the owner
+/// token are heard.
+final class RuntimeInput {
+  RuntimeInput._(this._server);
 
   final ServerSocket _server;
   final Set<Socket> _clients = <Socket>{};
   int get port => _server.port;
 
-  static Future<ProxyRuntimeControl> start({
+  static Future<RuntimeInput> start({
     required String token,
     required Future<void> Function(String) onCommand,
   }) async {
@@ -22,12 +23,12 @@ final class ProxyRuntimeControl {
       0,
       shared: false,
     );
-    final ProxyRuntimeControl control = ProxyRuntimeControl._(server);
+    final RuntimeInput input = RuntimeInput._(server);
     server.listen((Socket client) {
-      control._clients.add(client);
-      unawaited(control._handle(client, token, onCommand));
+      input._clients.add(client);
+      unawaited(input._handle(client, token, onCommand));
     });
-    return control;
+    return input;
   }
 
   Future<void> _handle(
@@ -62,7 +63,7 @@ final class ProxyRuntimeControl {
     required String token,
     required String command,
   }) async {
-    if (!validCommand(command)) throw ArgumentError('Invalid proxy command');
+    if (!validCommand(command)) throw ArgumentError('Invalid command');
     Socket? socket;
     try {
       socket = await Socket.connect(

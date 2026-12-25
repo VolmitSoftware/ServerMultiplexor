@@ -9,6 +9,7 @@ import '../../utils/terminal/theme.dart';
 import '../minecraft_console_completion.dart';
 import 'console_log.dart';
 import 'console_view.dart';
+import 'log_source.dart';
 
 abstract interface class ServerConsole {
   ConsoleView get view;
@@ -23,11 +24,11 @@ abstract interface class ServerConsole {
   void rest();
 }
 
-/// A local server: the capture of its terminal and its own log file.
-final class FileConsole implements ServerConsole {
-  FileConsole({
-    required String console,
-    String? log,
+/// The capture of a server's terminal and its own log file.
+final class LogConsole implements ServerConsole {
+  LogConsole({
+    required LogSource console,
+    LogSource? log,
     ColorDepth depth = ColorDepth.truecolor,
   }) : view = ConsoleView(
          console: ConsoleLog(console, depth: depth),
@@ -71,7 +72,7 @@ final class MonitorConsoles {
       LinkedHashMap<String, ServerConsole>();
   final Map<String, _Learned> _learned = <String, _Learned>{};
   String? _shown;
-  bool _reading = false;
+  final Set<ServerConsole> _reading = Set<ServerConsole>.identity();
   final Stopwatch _since = Stopwatch();
 
   /// The console of [instance], which is now the one on screen.
@@ -123,13 +124,13 @@ final class MonitorConsoles {
   void poll(void Function() changed) {
     final String? instance = _shown;
     final ServerConsole? console = _consoles[instance];
-    if (console == null || _reading) return;
+    if (console == null || _reading.contains(console)) return;
     if (_since.isRunning &&
         _since.elapsed < interval &&
         !console.view.wantsOlder) {
       return;
     }
-    _reading = true;
+    _reading.add(console);
     _since
       ..reset()
       ..start();
@@ -145,7 +146,7 @@ final class MonitorConsoles {
     try {
       drew = await console.poll();
     } finally {
-      _reading = false;
+      _reading.remove(console);
     }
     if (drew && instance == _shown) changed();
   }

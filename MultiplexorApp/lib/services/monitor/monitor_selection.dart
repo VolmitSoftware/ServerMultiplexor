@@ -69,11 +69,13 @@ bool monitorBulkEligible(
 ) {
   if (!snapshot.instances.contains(instance)) return false;
   final bool remote = snapshot.view == MonitorView.remote;
+  final bool blocked = snapshot.operationBlockReasonFor(instance) != null;
+  if (blocked && !remote) return false;
   if (action == InstanceBulkAction.delete) {
     return remote || !snapshot.flagsFor(instance).locked;
   }
   if (action == InstanceBulkAction.reinstall) return remote;
-  if (snapshot.operationBlockReasonFor(instance) != null) return false;
+  if (blocked) return false;
   final RuntimeState? state = snapshot.latestFor(instance)?.state;
   return switch (action) {
     InstanceBulkAction.start => state == RuntimeState.stopped,

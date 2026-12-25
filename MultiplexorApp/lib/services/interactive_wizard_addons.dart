@@ -128,11 +128,13 @@ extension _AddonWizard on InteractiveWizard {
       'plugin',
       'mod',
     ][await Ui.choose('Addon kind', ['Plugin', 'Mod'])];
-    final provider = [
-      'modrinth',
-      'url',
-      'file',
-    ][await Ui.choose('Source', ['Modrinth', 'JAR URL', 'Local JAR'])];
+    final provider =
+        ['modrinth', 'url', 'file'][await Ui.choose('Source', [
+          'Modrinth',
+          'JAR URL',
+          // The catalog keeps the path, which only means something here.
+          if (_machine == null) 'Local JAR',
+        ])];
     final source = await Ui.input(switch (provider) {
       'modrinth' => 'Modrinth project slug or ID',
       'url' => 'JAR URL',
@@ -186,7 +188,7 @@ extension _AddonWizard on InteractiveWizard {
         1;
     final response = await Ui.spin(
       'Preparing update preview',
-      () => passthrough.capture([
+      () => _commands.capture([
         'updates',
         'preview',
         if (instance != null && instance.isNotEmpty) instance,
@@ -252,7 +254,7 @@ extension _AddonWizard on InteractiveWizard {
     late WizardAddonChecklist checklist;
     while (true) {
       final CapturedResult result = await Ui.shielded(
-        () => passthrough.capture(<String>[
+        () => _commands.capture(<String>[
           'addons',
           'list',
           name,

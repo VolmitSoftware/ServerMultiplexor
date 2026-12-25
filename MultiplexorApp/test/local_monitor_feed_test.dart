@@ -334,9 +334,10 @@ void main() {
         },
         capturePrimary: (ConsumerProfile profile) async => null,
         stores: stores,
+        historyWindow: const Duration(days: 7),
         clock: () => now,
       );
-      await feed.initialize(window: const Duration(days: 7));
+      await feed.sweep();
       expect(
         feed.history('plugin/demo').map((MetricSample sample) => sample.port),
         <int>[25565, 25565],

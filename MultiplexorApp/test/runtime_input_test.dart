@@ -1,17 +1,17 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:multiplexor/services/proxy_runtime_control.dart';
+import 'package:multiplexor/services/runtime_input.dart';
 import 'package:test/test.dart';
 
 void main() {
   const String token = '0123456789abcdef0123456789abcdef';
-  late ProxyRuntimeControl control;
+  late RuntimeInput control;
   late List<String> commands;
 
   setUp(() async {
     commands = <String>[];
-    control = await ProxyRuntimeControl.start(
+    control = await RuntimeInput.start(
       token: token,
       onCommand: (String command) async => commands.add(command),
     );
@@ -25,7 +25,7 @@ void main() {
       'end',
     ]) {
       expect(
-        await ProxyRuntimeControl.send(
+        await RuntimeInput.send(
           port: control.port,
           token: token,
           command: command,
@@ -38,7 +38,7 @@ void main() {
 
   test('wrong owner cannot send commands', () async {
     expect(
-      await ProxyRuntimeControl.send(
+      await RuntimeInput.send(
         port: control.port,
         token: 'bad-owner-token',
         command: 'end',
@@ -57,11 +57,7 @@ void main() {
         'a' * 4097,
       ]) {
         await expectLater(
-          ProxyRuntimeControl.send(
-            port: control.port,
-            token: token,
-            command: command,
-          ),
+          RuntimeInput.send(port: control.port, token: token, command: command),
           throwsArgumentError,
         );
       }

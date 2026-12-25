@@ -21,6 +21,7 @@ import '../../utils/terminal/space.dart';
 import '../../utils/terminal/theme.dart';
 import '../app_header.dart';
 import '../instance_bulk.dart';
+import '../machines/machine.dart' show localMachine;
 import '../runtime_state.dart';
 import 'metric_sample.dart';
 import 'monitor_console_pane.dart';
@@ -48,6 +49,7 @@ final class MonitorControls {
     this.console,
     this.list,
     this.total = 0,
+    this.stoppable = false,
   });
 
   final MonitorPrompt? prompt;
@@ -59,6 +61,9 @@ final class MonitorControls {
 
   /// Servers in the fleet, before the list filter.
   final int total;
+
+  /// Whether what the server in focus is busy with can end early.
+  final bool stoppable;
 
   bool get filtered => list != null && list!.filter.trim().isNotEmpty;
 }
@@ -741,7 +746,9 @@ MonitorFrame _compactHome({
     final sample = snapshot.latestFor(name);
     final status =
         pending[name] ??
-        (sample?.state == RuntimeState.stopped
+        (!snapshot.reachable(name)
+            ? snapshot.machineFor(name)!.status
+            : sample?.state == RuntimeState.stopped
             ? theme.glyphs.bulletOff
             : sample?.state.name ?? '…');
     final flag = checked.contains(name)

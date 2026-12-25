@@ -66,6 +66,18 @@ final class MonitorListView {
       for (final String id in snapshot.instances)
         if (checked.contains(id) || _matches(snapshot, id, terms)) id,
     ];
+    if (snapshot.machines.isEmpty) return _ordered(snapshot, shown);
+    return <String>[
+      for (final MonitorMachine machine in snapshot.machines)
+        ..._ordered(snapshot, <String>[
+          for (final String id in shown)
+            if (snapshot.machineFor(id) == machine) id,
+        ]),
+    ];
+  }
+
+  /// The servers of one machine in the chosen order.
+  List<String> _ordered(MonitorSnapshot snapshot, List<String> shown) {
     if (sort == MonitorSort.platform) {
       return reversed ? shown.reversed.toList() : shown;
     }
@@ -76,9 +88,9 @@ final class MonitorListView {
       final int order = switch (sort) {
         MonitorSort.name =>
           snapshot
-              .displayNameFor(left)
+              .nameFor(left)
               .toLowerCase()
-              .compareTo(snapshot.displayNameFor(right).toLowerCase()),
+              .compareTo(snapshot.nameFor(right).toLowerCase()),
         MonitorSort.state => _stateRank(
           snapshot.latestFor(left)?.state,
         ).compareTo(_stateRank(snapshot.latestFor(right)?.state)),
@@ -122,7 +134,8 @@ final class MonitorListView {
     if (terms.isEmpty) return true;
     final MetricSample? sample = snapshot.latestFor(id);
     final String text = <String>[
-      snapshot.displayNameFor(id),
+      snapshot.nameFor(id),
+      ?snapshot.machineFor(id)?.name,
       if (snapshot.view == MonitorView.local)
         snapshot.consumerFor(id).shortName,
       if (sample != null) sample.state.name,

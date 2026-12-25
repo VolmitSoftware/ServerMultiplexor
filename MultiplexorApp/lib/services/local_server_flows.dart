@@ -4,9 +4,9 @@ import '../utils/input_rules.dart';
 import '../utils/process_runner.dart';
 import '../utils/user_prompt.dart';
 
-import 'passthrough_service.dart';
 import 'quiet_command.dart';
 import 'runtime_settings_prompts.dart';
+import 'server_commands.dart';
 
 enum _BackupAction { create, prune, open }
 
@@ -27,7 +27,7 @@ enum _RuntimeAction {
 final class LocalServerFlows {
   const LocalServerFlows(this.commands, {this.runSwarm, this.playerSessions});
 
-  final PassthroughService commands;
+  final ServerCommands commands;
   final Future<void> Function(String name)? runSwarm;
   final Future<void> Function(String name)? playerSessions;
 
@@ -51,7 +51,7 @@ final class LocalServerFlows {
     if (port == current) return;
     final String identity = '${commands.effectiveConsumer.shortName}/$name';
     final List<String> owners =
-        (commands.configuredInstancePorts()[port] ?? const <String>[])
+        ((await commands.configuredInstancePorts())[port] ?? const <String>[])
             .where((String owner) => owner != identity)
             .toList(growable: false);
     if (owners.isNotEmpty &&
@@ -135,21 +135,34 @@ final class LocalServerFlows {
     }
   }
 
-  Future<void> clone(String name) async {
+  /// Asks for the name of a new server, starting from the first free one of
+  /// [suggestions], or the last when all are taken.
+  Future<String> unusedName(String prompt, List<String> suggestions) async {
     final CapturedResult listed = await Ui.shielded(
       () => commands.capture(<String>['instance', 'list']),
     );
+    if (!listed.success) throw StateError(listed.stderr.trim());
     final Set<String> taken = <String>{
       for (final String line in listed.stdout.split('\n'))
         line.replaceAll(' (active)', '').trim().toLowerCase(),
     };
-    final String target = await Ui.input(
-      'Name for the copy of $name',
-      initialValue: '$name-copy',
+    return Ui.input(
+      prompt,
+      initialValue: suggestions.firstWhere(
+        (String name) => !taken.contains(name.toLowerCase()),
+        orElse: () => suggestions.last,
+      ),
       validator: (String value) =>
           isValidInstanceName(value) && !taken.contains(value.toLowerCase()),
       validationMessage:
           'Choose an unused name with letters, numbers, dots, dashes or underscores.',
+    );
+  }
+
+  Future<void> clone(String name) async {
+    final String target = await unusedName(
+      'Name for the copy of $name',
+      <String>['$name-copy'],
     );
     await commands.quiet(
       <String>['instance', 'clone', name, target],
@@ -160,7 +173,9 @@ final class LocalServerFlows {
 
   Future<void> backups(String name, {required bool running}) async {
     while (true) {
-      final List<BackupSummary> stored = commands.listBackups(name);
+      final List<BackupSummary> stored = await Ui.shielded(
+        () => commands.listBackups(name),
+      );
       if (running && stored.isEmpty) {
         Ui.report('$name has no backups');
         return;

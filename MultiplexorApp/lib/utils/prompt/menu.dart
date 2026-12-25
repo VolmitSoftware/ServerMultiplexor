@@ -243,6 +243,7 @@ class _OpenMenu<T> {
     final MenuFrame frame = renderMenu<T>(
       list,
       title: title,
+      badge: PromptLayer.placeBadge(MonitorTheme.cached),
       chips: _chips,
       // An inline row that reached the last column would wrap and push the
       // rest of the frame out of place.

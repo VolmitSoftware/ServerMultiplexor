@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:multiplexor/services/monitor/console_log.dart';
+import 'package:multiplexor/services/monitor/log_source.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -23,7 +24,7 @@ void main() {
         <String>[for (int i = 0; i < 1000; i++) 'line $i\n'].join(),
       );
       final ConsoleLog log = ConsoleLog(
-        file.path,
+        FileLog(file.path),
         tailBytes: 200,
         chunkBytes: 1500,
       );
@@ -47,7 +48,7 @@ void main() {
 
   test('new output is appended and an unfinished line waits', () async {
     file.writeAsStringSync('one\ntw');
-    final ConsoleLog log = ConsoleLog(file.path);
+    final ConsoleLog log = ConsoleLog(FileLog(file.path));
     await log.poll();
     expect(plain(log), <String>['one']);
     expect(await log.poll(), isFalse);
@@ -61,7 +62,7 @@ void main() {
         .expand((int unit) => unit == 0xe9 ? <int>[0xc3, 0xa9] : <int>[unit])
         .toList();
     file.writeAsBytesSync(bytes.sublist(0, 4));
-    final ConsoleLog log = ConsoleLog(file.path);
+    final ConsoleLog log = ConsoleLog(FileLog(file.path));
     await log.poll();
     file.writeAsBytesSync(bytes.sublist(4), mode: FileMode.append);
     await log.poll();
@@ -72,7 +73,7 @@ void main() {
     'a restarted log starts over, even when it grew past the old one',
     () async {
       file.writeAsStringSync('first run\nmore\n');
-      final ConsoleLog log = ConsoleLog(file.path);
+      final ConsoleLog log = ConsoleLog(FileLog(file.path));
       await log.poll();
       final int generation = log.generation;
       file.writeAsStringSync('second run is longer than before\nready\n');
@@ -83,7 +84,7 @@ void main() {
   );
 
   test('a missing file is empty and appears once written', () async {
-    final ConsoleLog log = ConsoleLog(file.path);
+    final ConsoleLog log = ConsoleLog(FileLog(file.path));
     expect(await log.poll(), isFalse);
     expect(log.available, isFalse);
     file.writeAsStringSync('hello\n');
@@ -98,7 +99,7 @@ void main() {
     'the oldest lines go first once the log is long, and can return',
     () async {
       file.writeAsStringSync('seed\n');
-      final ConsoleLog log = ConsoleLog(file.path, maxLines: 100);
+      final ConsoleLog log = ConsoleLog(FileLog(file.path), maxLines: 100);
       await log.poll();
       file.writeAsStringSync(
         <String>[for (int i = 0; i < 300; i++) 'n$i\n'].join(),
@@ -128,7 +129,7 @@ Caused by: java.io.IOException: disk
 [23Dec2026 19:29:35.120] [main/WARN] [forge/]: forge style
 [19:29:36 ERROR]: paper style
 ''');
-    final ConsoleLog log = ConsoleLog(file.path);
+    final ConsoleLog log = ConsoleLog(FileLog(file.path));
     await log.poll();
     expect(log.lines.map((ConsoleLine line) => line.level), <ConsoleLevel>[
       ConsoleLevel.info,
@@ -163,7 +164,7 @@ Caused by: java.io.IOException: disk
     ];
     file.writeAsStringSync(lines.join());
     final ConsoleLog log = ConsoleLog(
-      file.path,
+      FileLog(file.path),
       tailBytes: 900,
       chunkBytes: 1500,
       maxLines: 400,

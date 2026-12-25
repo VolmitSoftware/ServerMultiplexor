@@ -207,7 +207,7 @@ void main() {
         Keys.enter,
       ]);
       await probe.run(() => Ui.checklist('Types', versions));
-      final (int row, int column) = probe.find(' All ');
+      final (int row, int column) = probe.find(' All');
       expect(
         await filtered(<String>[
           '/',

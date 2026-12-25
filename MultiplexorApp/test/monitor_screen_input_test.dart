@@ -380,6 +380,60 @@ void main() {
       });
     });
 
+    test('Enter on a server being copied offers to stop the copy', () async {
+      final _Dashboard dashboard = _Dashboard();
+      final Completer<String> copy = Completer<String>();
+      await dashboard.run((ScreenHarness terminal) async {
+        await terminal.shows('lobby');
+        dashboard.operations.startBatch(
+          <String, String>{'lobby': 'COPYING 40%'},
+          (_) => copy.future,
+          stop: () => copy.complete('Stopped copying lobby'),
+        );
+        await terminal.shows('COPYING 40%');
+        await terminal.press(_enter);
+        expect(terminal.screen, contains('Stop copying'));
+        await terminal.press(_enter);
+        await terminal.shows('Stopped copying lobby');
+        expect(dashboard.operations.busy, isFalse);
+      });
+    });
+
+    test('a checked server being copied still offers to stop it', () async {
+      final _Dashboard dashboard = _Dashboard();
+      final Completer<String> copy = Completer<String>();
+      await dashboard.run((ScreenHarness terminal) async {
+        await terminal.press('a');
+        dashboard.operations.startBatch(
+          <String, String>{'lobby': 'COPYING 40%'},
+          (_) => copy.future,
+          stop: () => copy.complete('Stopped copying lobby'),
+        );
+        await terminal.shows('COPYING 40%');
+        await terminal.press(_enter);
+        expect(terminal.screen, contains('Stop copying'));
+        await terminal.press(_enter);
+        await terminal.shows('Stopped copying lobby');
+      });
+    });
+
+    test('Enter does nothing on a server that is only busy', () async {
+      final _Dashboard dashboard = _Dashboard();
+      final Completer<String> work = Completer<String>();
+      await dashboard.run((ScreenHarness terminal) async {
+        await terminal.shows('lobby');
+        expect(terminal.screen, contains('Actions'));
+        dashboard.operations.startBatch(<String, String>{
+          'lobby': 'STOPPING',
+        }, (_) => work.future);
+        await terminal.shows('STOPPING');
+        await terminal.shows('Details');
+        await terminal.press(_enter);
+        expect(terminal.screen, isNot(contains('Make primary')));
+        work.complete('Stopped lobby');
+      });
+    });
+
     test('delete names the servers and waits for yes', () async {
       final _Dashboard dashboard = _Dashboard();
       await dashboard.run((ScreenHarness terminal) async {

@@ -407,7 +407,40 @@ extension _MonitorActions on MonitorScreen {
       return;
     }
     _clearPointer();
-    _newServer = newServerDialog!(_markDirty)..showSoftware(_actionTarget());
+    _newServer = newServerDialog!(_markDirty, place: _newServerPlace)
+      ..showSoftware(_actionTarget());
+  }
+
+  /// The machine in focus while it answers, else this computer.
+  String? get _newServerPlace {
+    final MonitorMachine? machine = _fleet.addedMachineFor(
+      _actionTarget() ?? '',
+    );
+    return machine != null && machine.online ? machine.id : null;
+  }
+
+  Future<MonitorResult?> _runMachineAction(
+    MachineAction action,
+    String id,
+  ) async {
+    final Future<void> Function(MachineAction, String)? run = machineAction;
+    if (run == null) return null;
+    if (action == MachineAction.connect) {
+      unawaited(_connectMachine(() => run(action, id)));
+      return null;
+    }
+    final bool invalidated = await _suspended(() => run(action, id));
+    return invalidated ? const MonitorSwitchConsumer() : null;
+  }
+
+  /// A machine that is off answers after seconds, so nothing waits for it.
+  Future<void> _connectMachine(Future<void> Function() connect) async {
+    try {
+      await connect();
+    } catch (error) {
+      _report(projectErrorText(error));
+    }
+    _kickRefresh(queue: true);
   }
 
   Future<void> _resumeBuilds() async {
@@ -549,7 +582,7 @@ extension _MonitorActions on MonitorScreen {
     );
     final String? blocked = _fleet.operationBlockReasonFor(target);
     if (blocked != null &&
-        (command != null || action == InstanceModalAction.console)) {
+        (!remote || command != null || action == InstanceModalAction.console)) {
       _showNotice('${_fleet.displayNameFor(target)}: $blocked');
       return null;
     }
@@ -571,7 +604,11 @@ extension _MonitorActions on MonitorScreen {
   ) async {
     switch (action) {
       case WorkspaceModalAction.startAll:
-        return _act(InstanceBulkAction.start, _snapshot.instances);
+        return _act(
+          InstanceBulkAction.start,
+          _snapshot.instances,
+          ask: _fleet.machines.isNotEmpty,
+        );
       case WorkspaceModalAction.stopAll:
         return _act(InstanceBulkAction.stop, _snapshot.instances, ask: true);
       case WorkspaceModalAction.wipe when operations.busy:
@@ -579,7 +616,7 @@ extension _MonitorActions on MonitorScreen {
         return null;
       case WorkspaceModalAction.newInstance when newServerDialog != null:
         _clearPointer();
-        _newServer = newServerDialog!(_markDirty);
+        _newServer = newServerDialog!(_markDirty, place: _newServerPlace);
         return null;
       default:
         break;

@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:path/path.dart' as p;
 
+import '../../utils/detached_process.dart';
 import 'project_build_limits.dart';
 import 'project_deployment.dart';
 import 'project_files.dart';
@@ -357,6 +358,7 @@ class ProjectBuildService {
                   'platform',
                   'mc',
                   'instance',
+                  'machine',
                   'server',
                   'connection',
                   'dir',
@@ -380,6 +382,7 @@ class ProjectBuildService {
                 minecraft: args.option('mc'),
                 instance: args.option('instance'),
                 dropins: args.flag('dropins'),
+                machine: args.option('machine'),
                 remoteServer: args.option('server'),
                 connection: args.option('connection'),
                 remoteDirectory: args.option('dir'),
@@ -776,7 +779,7 @@ class ProjectBuildService {
     return id;
   });
 
-  Future<void> _startWorker(String id) => Process.start(
+  Future<void> _startWorker(String id) => startDetached(
     Platform.resolvedExecutable,
     projectExecutableArguments(<String>[
       '--root',
@@ -786,10 +789,8 @@ class ProjectBuildService {
       id,
     ]),
     workingDirectory: store.workspace,
-    mode: ProcessStartMode.detached,
     environment: <String, String>{...Platform.environment}
       ..remove('GIT_CONFIG_COUNT'),
-    includeParentEnvironment: false,
   );
 
   /// Stops the selected run and its owned children before trashing its files.

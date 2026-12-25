@@ -33,6 +33,15 @@ extension _MonitorInput on MonitorScreen {
       _newServer = null;
       _clearPointer();
       if (result == NewServerResult.cancel) return null;
+      if (result == NewServerResult.move) {
+        _newServer = newServerDialog!(
+          _markDirty,
+          place: dialog.place,
+          type: dialog.type,
+        );
+        if (dialog.comparesSoftware) _newServer!.showSoftware();
+        return null;
+      }
       final bool invalidated = await _suspended(
         () => dialog.create(dialog.draft),
       );
@@ -475,7 +484,9 @@ extension _MonitorInput on MonitorScreen {
   }
 
   void _openInstanceModal(String? instance) {
-    if (instance == null || instance.isEmpty || _pending(instance)) {
+    if (instance == null || instance.isEmpty) return;
+    if (_pending(instance)) {
+      if (operations.canStop(instance)) _openServerMenu(instance);
       return;
     }
     _modal = InstanceModal(instance);

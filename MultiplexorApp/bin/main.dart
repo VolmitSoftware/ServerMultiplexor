@@ -3,8 +3,10 @@ import 'dart:io';
 import 'package:fast_log/fast_log.dart';
 
 import 'package:multiplexor/cli/command_help.dart';
+import 'package:multiplexor/cli/global_options.dart';
 import 'package:multiplexor/cli/runner.dart';
 import 'package:multiplexor/services/app_context.dart';
+import 'package:multiplexor/services/machines/machine_ssh.dart';
 import 'package:multiplexor/services/self_update_installer.dart';
 import 'package:multiplexor/services/self_update_release.dart';
 import 'package:multiplexor/services/self_update_service.dart';
@@ -19,8 +21,22 @@ Future<void> _run(List<String> arguments) async {
   if (helperCode != null) {
     exit(helperCode);
   }
-  final parsed = _parseGlobalFlags(arguments);
-  final normalizedArgs = parsed.args;
+  final GlobalOptions parsed;
+  try {
+    parsed = GlobalOptions.parse(arguments);
+  } on FormatException catch (error) {
+    stderr.writeln('[ERROR] ${error.message}');
+    exit(2);
+  }
+  final List<String> normalizedArgs = parsed.args;
+  if (parsed.machine == null &&
+      normalizedArgs.length == 2 &&
+      normalizedArgs.first == 'exec') {
+    return _run(<String>[
+      if (parsed.root != null) ...<String>['--root', parsed.root!],
+      ...MachineSsh.decodeArguments(normalizedArgs.last),
+    ]);
+  }
 
   if (parsed.verbose) {
     lDebugMode = true;
@@ -28,7 +44,7 @@ Future<void> _run(List<String> arguments) async {
     stdout.writeln('[debug] normalized=${normalizedArgs.join(' ')}');
   }
 
-  if (isCliHelpRequest(normalizedArgs)) {
+  if (parsed.machine == null && isCliHelpRequest(normalizedArgs)) {
     final code = printCliHelpForArgs(normalizedArgs);
     if (code != 0) {
       exit(code);
@@ -36,17 +52,20 @@ Future<void> _run(List<String> arguments) async {
     return;
   }
 
-  if (isCliVersionRequest(normalizedArgs)) {
+  if (parsed.machine == null && isCliVersionRequest(normalizedArgs)) {
     printCliVersion();
     return;
   }
 
   final bool updateCommand =
-      normalizedArgs.isNotEmpty && normalizedArgs.first == 'update';
+      parsed.machine == null &&
+      normalizedArgs.isNotEmpty &&
+      normalizedArgs.first == 'update';
   final bool releaseBuild =
       multiplexorReleaseBuild && isRunningCompiledExecutable();
   final bool automaticUpdate =
       releaseBuild &&
+      parsed.machine == null &&
       opensUpdateDashboard(normalizedArgs) &&
       stdin.hasTerminal &&
       stdout.hasTerminal &&
@@ -92,76 +111,9 @@ Future<void> _run(List<String> arguments) async {
   final code = await runCli(
     normalizedArgs,
     automaticUpdateArguments: automaticUpdate ? arguments : null,
+    machine: parsed.machine,
   );
   if (code != 0) {
     exit(code);
   }
-}
-
-_GlobalParseResult _parseGlobalFlags(List<String> args) {
-  final out = <String>[];
-  String? consumer;
-  String? root;
-  var verbose = false;
-
-  for (var i = 0; i < args.length; i++) {
-    final arg = args[i];
-    if (arg == '--verbose' || arg == '-v') {
-      verbose = true;
-      continue;
-    }
-
-    if (arg == '--consumer') {
-      if (i + 1 >= args.length || args[i + 1].startsWith('--')) {
-        stderr.writeln('[ERROR] Missing value for --consumer');
-        exit(2);
-      }
-      consumer = args[i + 1];
-      i++;
-      continue;
-    }
-
-    if (arg.startsWith('--consumer=')) {
-      consumer = arg.substring('--consumer='.length);
-      continue;
-    }
-
-    if (arg == '--root') {
-      if (i + 1 >= args.length || args[i + 1].startsWith('--')) {
-        stderr.writeln('[ERROR] Missing value for --root');
-        exit(2);
-      }
-      root = args[i + 1];
-      i++;
-      continue;
-    }
-
-    if (arg.startsWith('--root=')) {
-      root = arg.substring('--root='.length);
-      continue;
-    }
-
-    out.add(arg);
-  }
-
-  return _GlobalParseResult(
-    args: out,
-    consumer: consumer,
-    root: root,
-    verbose: verbose,
-  );
-}
-
-class _GlobalParseResult {
-  _GlobalParseResult({
-    required this.args,
-    required this.consumer,
-    required this.root,
-    required this.verbose,
-  });
-
-  final List<String> args;
-  final String? consumer;
-  final String? root;
-  final bool verbose;
 }

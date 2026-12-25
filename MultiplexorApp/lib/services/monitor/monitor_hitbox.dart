@@ -62,6 +62,9 @@ const String filterHitId = 'list:filter';
 const String checkHitId = 'list:check';
 const String copyNamesHitId = 'copy:names';
 
+/// Ends the copy of a server to another machine.
+const String stopCopyHitId = 'copy:stop';
+
 /// The chart range over the selected server: a dropdown whose rows carry the
 /// window in minutes behind [rangeHitPrefix].
 const String rangeHitId = 'range';
@@ -79,6 +82,24 @@ const String consoleMenuHitId = 'menu:console';
 const String viewMenuHitId = 'menu:view';
 const String workspaceMenuHitId = 'menu:workspace';
 const String serverMenuHitId = 'menu:server';
+
+/// What the owner can do about an added machine, or to add one.
+enum MachineAction { add, connect, check, update, rename, remove }
+
+/// A machine's heading in the list, by machine ID. It opens the machine's menu.
+const String machineHitPrefix = 'machine:';
+const String _machineActionPrefix = 'machine-action:';
+
+String machineActionHitId(MachineAction action, [String machine = '']) =>
+    '$_machineActionPrefix${action.name}:$machine';
+
+(MachineAction, String)? machineActionForId(String id) {
+  if (!id.startsWith(_machineActionPrefix)) return null;
+  final List<String> parts = id
+      .substring(_machineActionPrefix.length)
+      .split(':');
+  return (MachineAction.values.byName(parts.first), parts.last);
+}
 
 /// Leaves the full-page view of one server.
 const String detailBackHitId = 'view:back';

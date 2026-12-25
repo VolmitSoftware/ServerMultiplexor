@@ -19,11 +19,13 @@ import '../models/server_type.dart';
 import '../models/upstream_release_branches.dart';
 import '../utils/async_work_pool.dart';
 import '../utils/delete_path.dart';
+import '../utils/detached_process.dart';
 import '../utils/duration_format.dart';
 import '../utils/long_path.dart';
 import '../utils/process_runner.dart';
 import '../utils/table.dart';
 import '../utils/terminal/ansi.dart';
+import '../utils/windows_process_stats.dart';
 import 'addons/addon_catalog.dart';
 import 'addons/addon_installer.dart';
 import 'addons/addon_resolver.dart';
@@ -38,6 +40,7 @@ import 'dropin_sync_policy.dart';
 import 'gameplay_test_service.dart';
 import 'instance_bulk.dart';
 import 'java_runtime.dart';
+import 'machines/copy_manifest.dart';
 import 'manager_context.dart';
 import 'minimal_log4j_config.dart';
 import 'monitor/metric_sample.dart';
@@ -47,16 +50,17 @@ import 'networks/network_configuration.dart';
 import 'networks/network_definition.dart';
 import 'networks/network_store.dart';
 import 'networks/velocity_download.dart';
-import 'proxy_runtime_control.dart';
 import 'rcon_client.dart';
 import 'projects/project_build_service.dart';
 import 'recovery_snapshot.dart';
 import 'recovery_runtime.dart';
 import '../models/backup_summary.dart';
+import 'runtime_input.dart';
 import 'runtime_state.dart';
 import 'runtime_stop.dart';
 import 'server_ping.dart';
 import 'storage_settings.dart';
+import 'server_commands.dart';
 import 'self_update_service.dart';
 import 'self_update_release.dart';
 import 'self_update_settings.dart';
@@ -67,6 +71,7 @@ part 'native_command_addons.dart';
 part 'native_command_updates.dart';
 part 'native_command_bulk.dart';
 part 'native_command_console.dart';
+part 'native_command_copy.dart';
 part 'native_command_recovery.dart';
 part 'native_command_network.dart';
 part 'native_command_swarm.dart';
@@ -2993,12 +2998,10 @@ class NativeCommandService {
         profile: profile,
         args: <String>[commandName, 'watch-daemon', ownerToken],
       );
-      final Process process = await Process.start(
+      final int started = await startDetached(
         invocation.executable,
         invocation.arguments,
         workingDirectory: context.rootDir,
-        mode: ProcessStartMode.detached,
-        runInShell: false,
       );
       File(_pluginsWatchTokenFile(profile, mods: mods))
         ..createSync(recursive: true)
@@ -3011,7 +3014,7 @@ class NativeCommandService {
           io.write('[INFO] source: ${_dropinsSource(profile, mods: mods)}');
           return 0;
         }
-        if (!await _pidRunning(process.pid)) {
+        if (!await _pidRunning(started)) {
           break;
         }
         await Future<void>.delayed(const Duration(milliseconds: 100));
@@ -3635,6 +3638,30 @@ class NativeCommandService {
       type: type,
       name: name,
       version: [mc, ?serverBuildLabel(type, mc, jar)].join(' '),
+    );
+  }
+
+  String? serverType(ConsumerProfile profile, String instance) => _serverSource(
+    profile,
+    _validateSimpleName(instance, label: 'instance'),
+  )['type']?.trim();
+
+  DropinFolder dropins() {
+    final ConsumerProfile profile = _activeConsumer;
+    final String path = _dropinsSource(
+      profile,
+      mods: !_isPluginConsumer(profile),
+    );
+    return (
+      path: path,
+      jars:
+          <String>[
+            for (final File jar in _jarsIn(Directory(path)))
+              p.basename(jar.path),
+          ]..sort(
+            (String left, String right) =>
+                left.toLowerCase().compareTo(right.toLowerCase()),
+          ),
     );
   }
 
@@ -4768,14 +4795,9 @@ class NativeCommandService {
       return;
     }
 
-    final jars =
-        dir
-            .listSync()
-            .whereType<File>()
-            .where((f) => f.path.endsWith('.jar'))
-            .map((f) => f.path)
-            .toList(growable: false)
-          ..sort();
+    final List<String> jars = <String>[
+      for (final File jar in _jarsIn(dir)) jar.path,
+    ]..sort();
 
     if (jars.isEmpty) {
       io.write('  (none)');
@@ -4866,8 +4888,8 @@ class NativeCommandService {
     if (!dir.existsSync()) return const [];
     final now = DateTime.now();
     return [
-      for (final file in dir.listSync().whereType<File>())
-        if (file.path.endsWith('.jar') && p.basename(file.path) != 'latest.jar')
+      for (final File file in _jarsIn(dir))
+        if (p.basename(file.path) != 'latest.jar')
           BuildCacheEntry(
             type: type,
             jarName: p.basename(file.path),
@@ -6235,23 +6257,21 @@ class NativeCommandService {
     File(_runtimeHostPidFile(profile, instance)).deleteSyncSafe();
     File(_runtimeHostTokenFile(profile, instance)).deleteSyncSafe();
     File(_runtimeHostOwnerFile(profile, instance)).deleteSyncSafe();
-    File(_runtimeProxyControlFile(profile, instance)).deleteSyncSafe();
+    File(_runtimeInputFile(profile, instance)).deleteSyncSafe();
 
     final String ownerToken = _newPinSalt();
     final _SelfInvocation invocation = _selfInvocation(
       profile: profile,
       args: <String>['runtime', 'host', instance, ownerToken],
     );
-    final Process host = await Process.start(
+    final int host = await startDetached(
       invocation.executable,
       invocation.arguments,
       workingDirectory: context.rootDir,
-      mode: ProcessStartMode.detached,
-      runInShell: false,
     );
     File(_runtimeHostPidFile(profile, instance))
       ..createSync(recursive: true)
-      ..writeAsStringSync('${host.pid}\n');
+      ..writeAsStringSync('$host\n');
     File(_runtimeHostTokenFile(profile, instance))
       ..createSync(recursive: true)
       ..writeAsStringSync('$ownerToken\n');
@@ -6262,7 +6282,7 @@ class NativeCommandService {
       if (serverPid != null && await _pidRunning(serverPid)) {
         break;
       }
-      if (!await _pidRunning(host.pid)) {
+      if (!await _pidRunning(host)) {
         break;
       }
       await Future<void>.delayed(const Duration(milliseconds: 100));
@@ -6306,7 +6326,7 @@ class NativeCommandService {
     final IOSink log = logFile.openWrite(mode: FileMode.append);
     Process? server;
     Timer? ownerHeartbeat;
-    ProxyRuntimeControl? proxyControl;
+    RuntimeInput? input;
     try {
       final File tokenFile = File(_runtimeHostTokenFile(profile, instance));
       final File hostPidFile = File(_runtimeHostPidFile(profile, instance));
@@ -6362,19 +6382,18 @@ class NativeCommandService {
         ..createSync(recursive: true)
         ..writeAsStringSync('${server.pid}\n');
 
-      if (proxy) {
-        final Process proxyProcess = server;
-        proxyControl = await ProxyRuntimeControl.start(
-          token: ownerToken,
-          onCommand: (String command) async {
-            proxyProcess.stdin.writeln(command);
-            await proxyProcess.stdin.flush();
-          },
-        );
-        File(_runtimeProxyControlFile(profile, instance))
-          ..createSync(recursive: true)
-          ..writeAsStringSync('${proxyControl.port}\n');
-      }
+      final IOSink console = server.stdin;
+      console.done.ignore();
+      input = await RuntimeInput.start(
+        token: ownerToken,
+        onCommand: (String command) async {
+          console.writeln(command);
+          await console.flush();
+        },
+      );
+      File(_runtimeInputFile(profile, instance))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('${input.port}\n');
 
       final Future<void> stdoutDone = server.stdout.forEach(log.add);
       final Future<void> stderrDone = server.stderr.forEach(log.add);
@@ -6389,7 +6408,7 @@ class NativeCommandService {
       rethrow;
     } finally {
       ownerHeartbeat?.cancel();
-      await proxyControl?.close();
+      await input?.close();
       final int? recordedPid = _readPid(
         _runtimeServerPidFile(profile, instance),
       );
@@ -6401,7 +6420,7 @@ class NativeCommandService {
       final File tokenFile = File(_runtimeHostTokenFile(profile, instance));
       if (tokenFile.existsSync() &&
           tokenFile.readAsStringSync().trim() == ownerToken) {
-        File(_runtimeProxyControlFile(profile, instance)).deleteSyncSafe();
+        File(_runtimeInputFile(profile, instance)).deleteSyncSafe();
         File(_runtimeHostPidFile(profile, instance)).deleteSyncSafe();
         File(_runtimeHostOwnerFile(profile, instance)).deleteSyncSafe();
         tokenFile.deleteSyncSafe();
@@ -6409,21 +6428,21 @@ class NativeCommandService {
     }
   }
 
-  String _runtimeProxyControlFile(ConsumerProfile profile, String instance) =>
-      p.join(_runtimeDir(profile), '$instance.proxy-control');
+  String _runtimeInputFile(ConsumerProfile profile, String instance) =>
+      p.join(_runtimeDir(profile), '$instance.input');
 
-  Future<String?> _runtimeProxyCommand(
+  Future<String?> _runtimeHostCommand(
     ConsumerProfile profile,
     String instance,
     String command,
   ) async {
     if (!await _runtimeWindowsHostOwned(profile, instance)) return null;
-    final File endpoint = File(_runtimeProxyControlFile(profile, instance));
+    final File endpoint = File(_runtimeInputFile(profile, instance));
     final File tokenFile = File(_runtimeHostTokenFile(profile, instance));
     if (!endpoint.existsSync() || !tokenFile.existsSync()) return null;
     final int? port = int.tryParse(endpoint.readAsStringSync().trim());
     if (port == null || port < 1 || port > 65535) return null;
-    final bool sent = await ProxyRuntimeControl.send(
+    final bool sent = await RuntimeInput.send(
       port: port,
       token: tokenFile.readAsStringSync().trim(),
       command: command,
@@ -6809,9 +6828,7 @@ class NativeCommandService {
       targets: targets,
       lateral: lateral,
       sendCommand: (NativeConsoleTarget target, String command) =>
-          _instanceIsVelocity(profile, target.name)
-          ? _runtimeProxyCommand(profile, target.name, command)
-          : _instanceRconCommand(profile, target.name, command),
+          _runtimeHostCommand(profile, target.name, command),
     ).run();
   }
 
@@ -7267,7 +7284,7 @@ class NativeCommandService {
       File(_runtimeHostPidFile(profile, instance)).deleteSyncSafe();
       File(_runtimeHostTokenFile(profile, instance)).deleteSyncSafe();
       File(_runtimeHostOwnerFile(profile, instance)).deleteSyncSafe();
-      File(_runtimeProxyControlFile(profile, instance)).deleteSyncSafe();
+      File(_runtimeInputFile(profile, instance)).deleteSyncSafe();
       File(_runtimeServerPidFile(profile, instance)).deleteSyncSafe();
       io.write(
         stopped
@@ -7350,6 +7367,9 @@ class NativeCommandService {
         : '${timeout.inMinutes}m';
     final Stopwatch waited = Stopwatch()..start();
     bool noticed = false;
+    bool asked = false;
+    String failure() =>
+        asked ? 'did not exit within $limit' : 'did not take the stop command';
     final bool exited;
     try {
       exited = await stopRuntime(
@@ -7362,20 +7382,17 @@ class NativeCommandService {
               : 'stop';
           if (Platform.isWindows) {
             if (pids.isEmpty) return;
-            if (_instanceIsVelocity(profile, instance)) {
-              if (await _runtimeProxyCommand(profile, instance, command) !=
-                  null) {
-                return;
-              }
-              throw TimeoutException('Proxy control is unavailable');
-            }
-            if (await _instanceSendRconCommand(profile, instance, 'stop')) {
+            if (await _runtimeHostCommand(profile, instance, command) != null ||
+                await _instanceSendRconCommand(profile, instance, command)) {
+              asked = true;
               return;
             }
-            // A native host without RCON has no graceful control channel.
-            throw TimeoutException('RCON is unavailable');
+            throw TimeoutException('The console did not accept "$command"');
           }
-          if (await _tmuxType(tmuxSession, command)) return;
+          if (await _tmuxType(tmuxSession, command)) {
+            asked = true;
+            return;
+          }
           // The JVM saves on SIGTERM too, but only a verified pid is signalled.
           final int? serverPid = _readPid(
             _runtimeServerPidFile(profile, instance),
@@ -7383,6 +7400,7 @@ class NativeCommandService {
           if (serverPid != null &&
               await _runtimeOwnsPid(profile, instance, serverPid)) {
             Process.killPid(serverPid, ProcessSignal.sigterm);
+            asked = true;
             return;
           }
           throw TimeoutException('The console did not accept "$command"');
@@ -7413,12 +7431,12 @@ class NativeCommandService {
               ? null
               : await _runtimeVerifiedPid(profile, instance);
           if (serverPid == null) {
-            io.write('[WARN] $instance did not exit within $limit; forcing it');
+            io.write('[WARN] $instance ${failure()}; forcing it');
             await _runtimeForceStop(profile, instance, io);
             return;
           }
           io.write(
-            '[WARN] $instance did not exit within $limit; sent SIGTERM so '
+            '[WARN] $instance ${failure()}; sent SIGTERM so '
             'it saves, killing it in ${localRuntimeTermGrace.inSeconds}s',
           );
           final bool saved = await terminateBeforeKill(
@@ -7440,8 +7458,8 @@ class NativeCommandService {
       );
     } on TimeoutException {
       throw _NativeCommandException(
-        '$instance did not stop gracefully within $limit and was not '
-        'killed. Force it with: runtime stop $instance --force',
+        '$instance ${failure()} and was not killed. '
+        'Force it with: runtime stop $instance --force',
         1,
       );
     }
@@ -8441,6 +8459,10 @@ class NativeCommandService {
     final List<String> extraJvm = <String>[
       if (log4jConfigPath != null && log4jConfigPath.isNotEmpty)
         '-Dlog4j.configurationFile=$log4jConfigPath',
+      // Windows would write the console in its own code page.
+      if (Platform.isWindows)
+        for (final String stream in <String>['stdin', 'stdout', 'stderr'])
+          '-D$stream.encoding=UTF-8',
     ];
 
     if (launch.kind == _LaunchKind.argsFile) {
@@ -9005,10 +9027,8 @@ class NativeCommandService {
           _instanceDir(targetProfile, instance),
         );
         if (clean) {
-          for (final FileSystemEntity entity in targetDir.listSync()) {
-            if (entity is File &&
-                entity.path.endsWith('.jar') &&
-                !addons.protects('$targetSubdir/${p.basename(entity.path)}')) {
+          for (final File entity in _jarsIn(targetDir)) {
+            if (!addons.protects('$targetSubdir/${p.basename(entity.path)}')) {
               entity.deleteSync();
             }
           }
@@ -9024,18 +9044,11 @@ class NativeCommandService {
             (String key, String _) => key.startsWith('$targetSubdir/'),
           );
         }
-        final List<File> jars =
-            sourceDir
-                .listSync()
-                .whereType<File>()
-                .where(
-                  (File entity) => entity.path.toLowerCase().endsWith('.jar'),
-                )
-                .toList(growable: false)
-              ..sort(
-                (File a, File b) =>
-                    p.basename(a.path).compareTo(p.basename(b.path)),
-              );
+        final List<File> jars = _jarsIn(sourceDir)
+          ..sort(
+            (File a, File b) =>
+                p.basename(a.path).compareTo(p.basename(b.path)),
+          );
 
         for (final File entity in jars) {
           try {
@@ -9230,7 +9243,8 @@ class NativeCommandService {
         '$targetPath.next.$pid.${DateTime.now().microsecondsSinceEpoch}';
     final File temporary = File(temporaryPath);
     try {
-      sourceFile.copySync(temporaryPath);
+      // Windows does not copy through a link.
+      File(sourceFile.resolveSymbolicLinksSync()).copySync(temporaryPath);
       temporary.setLastModifiedSync(sourceStat.modified);
       final FileSystemEntityType targetType = FileSystemEntity.typeSync(
         targetPath,
@@ -10202,22 +10216,45 @@ class NativeCommandService {
     String source,
     String target,
   ) async {
-    final int port = await _findAvailableServerPort(profile, target);
-    _instanceSetServerPort(profile, target, port);
-    _instanceSetProperties(profile, target, <String, String>{
-      if (_instanceGetProperty(profile, target, 'query.port') != null)
-        'query.port': '$port',
-      if (_instanceGetProperty(profile, target, 'rcon.port') != null)
-        'rcon.port': '${port + (port + 10000 <= 65535 ? 10000 : -10000)}',
-      if ((_instanceGetProperty(profile, target, 'rcon.password') ?? '')
-          .isNotEmpty)
+    _instanceMovePorts(
+      profile,
+      target,
+      await _findAvailableServerPort(profile, target),
+    );
+    if ((_instanceGetProperty(profile, target, 'rcon.password') ?? '')
+        .isNotEmpty) {
+      _instanceSetProperties(profile, target, <String, String>{
         'rcon.password': _newRconPassword(),
+      });
+    }
+    _instanceRenameStyledMotd(profile, source, target);
+  }
+
+  /// Moves the query and RCON ports along with the server's.
+  void _instanceMovePorts(ConsumerProfile profile, String instance, int port) {
+    _instanceSetServerPort(profile, instance, port);
+    _instanceSetProperties(profile, instance, <String, String>{
+      if (_instanceGetProperty(profile, instance, 'query.port') != null)
+        'query.port': '$port',
+      if (_instanceGetProperty(profile, instance, 'rcon.port') != null)
+        'rcon.port': '${port + (port + 10000 <= 65535 ? 10000 : -10000)}',
     });
-    if (_instanceGetMotdRaw(profile, target) ==
-        _instanceStyledMotd(
-          profile,
-          source,
-          _instanceSourceType(profile, source),
+  }
+
+  void _instanceRenameStyledMotd(
+    ConsumerProfile profile,
+    String source,
+    String target,
+  ) {
+    // Servers drop the closing reset code when they rewrite the file.
+    String? plain(String? motd) => motd?.replaceFirst(RegExp(r'§r$'), '');
+    if (plain(_instanceGetMotdRaw(profile, target)) ==
+        plain(
+          _instanceStyledMotd(
+            profile,
+            source,
+            _instanceSourceType(profile, target),
+          ),
         )) {
       _instanceApplyStyledMotd(profile, target, force: true);
     }
@@ -10270,7 +10307,7 @@ class NativeCommandService {
     File(_runtimeHostPidFile(profile, name)).deleteSyncSafe();
     File(_runtimeHostTokenFile(profile, name)).deleteSyncSafe();
     File(_runtimeHostOwnerFile(profile, name)).deleteSyncSafe();
-    File(_runtimeProxyControlFile(profile, name)).deleteSyncSafe();
+    File(_runtimeInputFile(profile, name)).deleteSyncSafe();
     File(_runtimeRestartTokenFile(profile, name)).deleteSyncSafe();
     File(_runtimeLogFile(profile, name)).deleteSyncSafe();
     File(_runtimeRestartLogFile(profile, name)).deleteSyncSafe();
@@ -10515,6 +10552,17 @@ class NativeCommandService {
     _replaceWithSymlink(_rootActiveInstanceLink(), _instanceDir(profile, name));
   }
 
+  /// Jars and links to jars. Following links while listing would keep their
+  /// targets open on Windows, so that nothing can replace them.
+  static List<File> _jarsIn(Directory directory) => <File>[
+    for (final FileSystemEntity entity in directory.listSync(
+      followLinks: false,
+    ))
+      if (entity.path.toLowerCase().endsWith('.jar') &&
+          FileSystemEntity.isFileSync(entity.path))
+        File(entity.path),
+  ];
+
   String? _findCachedJar(
     ConsumerProfile profile, {
     required String type,
@@ -10527,10 +10575,7 @@ class NativeCommandService {
     }
 
     final jars =
-        dir
-            .listSync()
-            .whereType<File>()
-            .where((f) => f.path.endsWith('.jar'))
+        _jarsIn(dir)
             .where(
               (File file) =>
                   inferServerMinecraftVersion(
@@ -10569,15 +10614,8 @@ class NativeCommandService {
       return latest.path;
     }
 
-    final jars =
-        dir
-            .listSync()
-            .whereType<File>()
-            .where((f) => f.path.endsWith('.jar'))
-            .toList(growable: false)
-          ..sort(
-            (a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()),
-          );
+    final List<File> jars = _jarsIn(dir)
+      ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
 
     return jars.isEmpty ? null : jars.first.path;
   }
@@ -10988,6 +11026,7 @@ class NativeCommandService {
     if (pids.isEmpty) {
       return const <int, PsStat>{};
     }
+    if (Platform.isWindows) return WindowsProcessStats.instance.read(pids);
     try {
       final result = await Process.run(
         'ps',

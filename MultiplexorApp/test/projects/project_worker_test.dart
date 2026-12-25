@@ -1564,7 +1564,8 @@ printf jar > build/result.jar
       (state['jobs'] as List<Object?>).single,
     );
     String log = File(job['logPath'] as String).readAsStringSync();
-    expect(log, isNot(contains('77')));
+    // The folder names in the log hold random hex digits.
+    expect(log, isNot(contains(RegExp('(?<![0-9a-f])77(?![0-9a-f])'))));
     expect(log, contains('argument=-Pname=value\n'));
     expect(log, contains('-Dkept=yes'));
     expect(

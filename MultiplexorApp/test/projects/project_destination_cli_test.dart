@@ -47,6 +47,29 @@ void main() {
     },
   );
 
+  test('a machine has to be known and is no removal setting', () async {
+    final (int, List<String>, List<String>) unknown = await run(<String>[
+      'destination',
+      'lobby',
+      '--instance',
+      'lobby',
+      '--machine',
+      'pc',
+    ]);
+    expect(unknown.$1, 2);
+    expect(unknown.$3.single, contains('machine add'));
+    final (int, List<String>, List<String>) removal = await run(<String>[
+      'destination',
+      'lobby',
+      '--remove',
+      '--machine',
+      'pc',
+    ]);
+    expect(removal.$1, 2);
+    expect(removal.$3.single, contains('--remove'));
+    expect(service.destinations(), isEmpty);
+  });
+
   test('auto delivery is switched per destination from the CLI', () async {
     String path = '${workspace.path}/exports';
     expect(

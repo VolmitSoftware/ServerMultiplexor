@@ -22,9 +22,7 @@ extension _NativeConsoleCommands on NativeCommandService {
     }
     final bool sent = !Platform.isWindows
         ? await _tmuxType(_tmuxSessionName(profile, instance), line)
-        : _instanceIsVelocity(profile, instance)
-        ? await _runtimeProxyCommand(profile, instance, line) != null
-        : await _instanceSendRconCommand(profile, instance, line);
+        : await _runtimeHostCommand(profile, instance, line) != null;
     if (!sent) {
       throw _NativeCommandException('$instance did not take the command', 1);
     }

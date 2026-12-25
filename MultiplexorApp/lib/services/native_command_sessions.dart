@@ -728,12 +728,10 @@ extension _NativeSessionCommands on NativeCommandService {
         profile: _activeConsumer,
         args: args,
       );
-      await Process.start(
+      await startDetached(
         invocation.executable,
         invocation.arguments,
         workingDirectory: context.rootDir,
-        mode: ProcessStartMode.detached,
-        runInShell: false,
       );
     }
     final Stopwatch elapsed = Stopwatch()..start();

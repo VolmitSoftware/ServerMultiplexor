@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:multiplexor/utils/source_build_id.dart';
 import 'package:path/path.dart' as p;
 
 Future<void> main(List<String> args) async {
@@ -9,6 +10,7 @@ Future<void> main(List<String> args) async {
 
   String? requestedOutput;
   String? requestedVersion;
+  final Map<String, String> target = <String, String>{};
   for (int i = 0; i < args.length; i += 1) {
     final String arg = args[i];
     if (arg == '--output' || arg == '-o') {
@@ -39,10 +41,20 @@ Future<void> main(List<String> args) async {
       continue;
     }
 
+    if (arg == '--target-os' || arg == '--target-arch') {
+      if (i + 1 >= args.length) {
+        stderr.writeln('Missing value for $arg');
+        exit(2);
+      }
+      target[arg] = args[++i];
+      continue;
+    }
+
     stderr.writeln('Unknown argument: $arg');
     stderr.writeln(
       'Usage: dart run tool/build_exe.dart '
-      '[--output <path>] [--version <semver>]',
+      '[--output <path>] [--version <semver>] '
+      '[--target-os <system>] [--target-arch <architecture>]',
     );
     exit(2);
   }
@@ -78,6 +90,11 @@ Future<void> main(List<String> args) async {
       'exe',
       if (requestedVersion != null) '-DMULTIPLEXOR_VERSION=$requestedVersion',
       if (requestedVersion != null) '-DMULTIPLEXOR_RELEASE=true',
+      '-DMULTIPLEXOR_BUILD=${sourceBuildId(appRoot.path)}',
+      for (final MapEntry<String, String> option in target.entries) ...<String>[
+        option.key,
+        option.value,
+      ],
       'bin/main.dart',
       '-o',
       outputPath,

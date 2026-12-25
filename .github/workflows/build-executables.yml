@@ -278,7 +278,12 @@ jobs:
                 await Future<void>.delayed(const Duration(milliseconds: 100));
               }
             }
-            await Future<void>.delayed(const Duration(seconds: 30));
+            await for (final String command in stdin
+                .transform(utf8.decoder)
+                .transform(const LineSplitter())
+                .timeout(const Duration(seconds: 60))) {
+              if (command == 'stop') return;
+            }
           }
           '@ | Set-Content -LiteralPath $fakeJavaSource
           dart compile exe $fakeJavaSource -o (Join-Path $fakeTools "java.exe")
@@ -365,8 +370,10 @@ jobs:
               }
             }
 
-            & $outputPath --root $smokeRoot --consumer $Consumer runtime stop $Name
-            if ($LASTEXITCODE -ne 0) { throw "Windows $Type runtime stop failed" }
+            $stopResult = (& $outputPath --root $smokeRoot --consumer $Consumer runtime stop $Name) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $stopResult -notmatch "Runtime stopped \(graceful\)") {
+              throw "Windows $Type runtime stop failed: $stopResult"
+            }
             $stoppedStatus = (& $outputPath --root $smokeRoot --consumer $Consumer runtime status $Name) -join "`n"
             if ($LASTEXITCODE -ne 0 -or $stoppedStatus -notmatch "Runtime stopped") {
               throw "Windows $Type stopped status failed: $stoppedStatus"
@@ -412,15 +419,14 @@ jobs:
               Start-Sleep -Milliseconds 100
             }
             $proxyArguments = @(Get-Content -Raw -LiteralPath $argumentsPath | ConvertFrom-Json)
-            if ($proxyArguments.Count -ne 5 -or $proxyArguments[0] -ne "-Xms1G" -or
-                $proxyArguments[1] -ne "-Xmx1G" -or $proxyArguments[2] -ne "-Dfile.encoding=UTF-8" -or
-                $proxyArguments[3] -ne "-jar") {
+            $expectedArguments = "-Xms1G -Xmx1G -Dstdin.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -Dfile.encoding=UTF-8 -jar"
+            if ($proxyArguments.Count -ne 8 -or ($proxyArguments[0..6] -join " ") -ne $expectedArguments) {
               throw "Windows Velocity Java arguments were incorrect: $($proxyArguments -join ' ')"
             }
-            $proxyJarPath = if ([System.IO.Path]::IsPathRooted($proxyArguments[4])) {
-              $proxyArguments[4]
+            $proxyJarPath = if ([System.IO.Path]::IsPathRooted($proxyArguments[7])) {
+              $proxyArguments[7]
             } else {
-              Join-Path $proxyRoot $proxyArguments[4]
+              Join-Path $proxyRoot $proxyArguments[7]
             }
             if (-not (Test-Path -LiteralPath $proxyJarPath -PathType Leaf)) {
               throw "Windows Velocity Java target does not exist: $proxyJarPath"

@@ -16,6 +16,7 @@ class LocalMonitorFeed implements MonitorMetricsSource {
     int ringCapacity = 900,
     DateTime Function()? clock,
   }) : _historyWindow = historyWindow,
+       _unseeded = stores.keys.toSet(),
        _capturePrimary = capturePrimary,
        _clock = clock ?? (() => DateTime.now().toUtc()) {
     for (final ConsumerProfile profile in profiles) {
@@ -48,7 +49,11 @@ class LocalMonitorFeed implements MonitorMetricsSource {
   final Map<ConsumerProfile, String?> _primary = <ConsumerProfile, String?>{};
   final Map<ConsumerProfile, String> _primaryErrors =
       <ConsumerProfile, String>{};
-  Duration? _historyWindow;
+  final Duration? _historyWindow;
+
+  /// The platforms whose stored history has not been read yet. It waits for
+  /// the first answer, which names the servers.
+  final Set<ConsumerProfile> _unseeded;
   final _inventory = <ConsumerProfile, List<String>>{};
   bool _sweeping = false;
   late DateTime _sampleTime;
@@ -73,11 +78,6 @@ class LocalMonitorFeed implements MonitorMetricsSource {
     _inventory[profile] = names;
   }
 
-  Future<void> initialize({required Duration window}) {
-    _historyWindow = window;
-    return sweep();
-  }
-
   @override
   Future<void> sweep() async {
     if (_sweeping) return;
@@ -87,11 +87,17 @@ class LocalMonitorFeed implements MonitorMetricsSource {
       await Future.wait<void>(<Future<void>>[
         for (final ConsumerProfile profile in profiles) _sweepProfile(profile),
       ]);
-      if (_historyWindow case final window?) {
-        _historyWindow = null;
-        await Future.wait([
-          for (final sampler in _samplers.values)
-            _initializeStore(sampler, window),
+      if (_historyWindow case final Duration window) {
+        final List<ConsumerProfile> answered = _unseeded
+            .where(
+              (ConsumerProfile profile) =>
+                  _samplers[profile]!.lastSuccessfulSweep != null,
+            )
+            .toList();
+        _unseeded.removeAll(answered);
+        await Future.wait(<Future<void>>[
+          for (final ConsumerProfile profile in answered)
+            _initializeStore(_samplers[profile]!, window),
         ]);
       }
     } finally {
@@ -124,7 +130,10 @@ class LocalMonitorFeed implements MonitorMetricsSource {
       if (target != null) names[target.$1]?.add(target.$2);
     }
     for (final ConsumerProfile profile in profiles) {
-      await _samplers[profile]!.retain(names[profile]!);
+      final MetricsSampler sampler = _samplers[profile]!;
+      // Without an answer nothing says that a server is gone.
+      if (sampler.lastSuccessfulSweep == null) continue;
+      await sampler.retain(names[profile]!);
     }
   }
 

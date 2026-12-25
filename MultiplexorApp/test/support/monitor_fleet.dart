@@ -61,3 +61,76 @@ MonitorSnapshot fleet({
     pending: pending,
   );
 }
+
+/// Servers on this computer, on the PC, and on a box that is offline.
+MonitorSnapshot machineFleet() {
+  MetricSample sample(
+    String id,
+    RuntimeState state, {
+    double? cpu,
+    int? players,
+    int port = 25565,
+  }) => MetricSample(
+    ts: fleetTime,
+    instance: id,
+    state: state,
+    port: port,
+    cpuPercent: cpu,
+    players: players,
+    maxPlayers: players == null ? null : 20,
+    version: '26.3',
+  );
+  final List<MetricSample> samples = <MetricSample>[
+    sample('plugin/lobby', RuntimeState.running, cpu: 12, players: 3),
+    sample('plugin/arena', RuntimeState.stopped, port: 25566),
+    sample('pc:plugin/lobby', RuntimeState.running, cpu: 80, players: 1),
+    sample('pc:fabric/modded', RuntimeState.stopped, port: 25569),
+    sample('ohio:plugin/survival', RuntimeState.running, cpu: 40, players: 9),
+  ];
+  return MonitorSnapshot(
+    instances: <String>[
+      for (final MetricSample sample in samples) sample.instance,
+    ],
+    history: <String, List<MetricSample>>{
+      for (final MetricSample sample in samples)
+        sample.instance: <MetricSample>[sample],
+    },
+    displayNames: <String, String>{
+      for (final MetricSample sample in samples)
+        sample.instance: sample.instance.split('/').last,
+    },
+    machines: const <MonitorMachine>[
+      MonitorMachine(
+        id: 'local',
+        name: 'This Mac',
+        status: MonitorMachine.onlineStatus,
+        servers: 2,
+        running: 1,
+      ),
+      MonitorMachine(
+        id: 'pc',
+        name: 'PC',
+        status: MonitorMachine.onlineStatus,
+        servers: 2,
+        running: 1,
+      ),
+      MonitorMachine(
+        id: 'ohio',
+        name: 'Ohio box',
+        status: MonitorMachine.offlineStatus,
+        problem: 'Connection timed out',
+        servers: 1,
+        running: 1,
+      ),
+    ],
+    operationBlockReasons: const <String, String>{
+      'ohio:plugin/survival': 'Ohio box is offline',
+    },
+    consumerName: 'plugin',
+    groupedLocal: true,
+    instanceConsumers: const <String, ConsumerProfile>{
+      'pc:fabric/modded': ConsumerProfile.fabric,
+    },
+    primaryInstances: const <String>{'plugin/lobby'},
+  );
+}

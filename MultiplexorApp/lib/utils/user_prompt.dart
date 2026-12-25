@@ -105,6 +105,10 @@ class Ui {
   /// Ends a step without a key press: [message] is shown by the menu or the
   /// dashboard the flow returns to.
   static void report(String message) {
+    final String? place = PromptLayer.place;
+    if (place != null && !message.contains(place)) {
+      message = '$place · $message';
+    }
     PromptLayer.current?.note(message);
     FlowNotice.post(message);
   }
@@ -176,6 +180,8 @@ class Ui {
         dialog.draw(
           renderPanel(
             title: 'Working',
+            badge: PromptLayer.place,
+            styledBadge: PromptLayer.placeBadge(theme),
             width: PromptDialog.cardWidth(io.terminalColumns),
             theme: theme,
             emphasis: PanelEmphasis.active,

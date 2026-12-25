@@ -11,16 +11,7 @@ import 'package:multiplexor/services/pterodactyl/pterodactyl_transfer_models.dar
 import 'package:test/test.dart';
 
 void main() {
-  group('Local monitor targets', () {
-    test('keeps duplicate server names scoped to their owning profile', () {
-      for (final ConsumerProfile profile in ConsumerProfile.values) {
-        expect(localMonitorTarget('${profile.shortName}/demo'), (
-          profile,
-          'demo',
-        ));
-      }
-    });
-
+  group('Local server platforms', () {
     test('the general server menu routes each platform to its consumer', () {
       expect(
         localServerPlatforms.values.toSet(),
@@ -40,28 +31,6 @@ void main() {
       expect(localServerPlatforms['mohist'], ConsumerProfile.forge);
       expect(localServerPlatforms['neoforge'], ConsumerProfile.neoforge);
       expect(localServerPlatforms['fabric'], ConsumerProfile.fabric);
-    });
-
-    test('plain names remain available to scoped action implementations', () {
-      expect(localMonitorTarget('demo'), isNull);
-      expect(localMonitorTarget(''), isNull);
-    });
-
-    test('rejects malformed scoped targets instead of redirecting them', () {
-      for (final String identifier in <String>[
-        'unknown/demo',
-        'forge/',
-        'forge/demo/other',
-        '/demo',
-        'group:new:unknown',
-        'group:new:',
-      ]) {
-        expect(
-          () => localMonitorTarget(identifier),
-          throwsArgumentError,
-          reason: identifier,
-        );
-      }
     });
   });
 

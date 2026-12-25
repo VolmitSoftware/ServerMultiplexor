@@ -45,6 +45,32 @@ const InstanceFlags _defaultFlags = InstanceFlags(
 /// Which fleet the dashboard is currently presenting.
 enum MonitorView { local, remote }
 
+/// A heading in the list: this computer or an added machine.
+final class MonitorMachine {
+  const MonitorMachine({
+    required this.id,
+    required this.name,
+    required this.status,
+    required this.servers,
+    required this.running,
+    this.problem,
+  });
+
+  static const String onlineStatus = 'online';
+  static const String offlineStatus = 'offline';
+
+  final String id;
+  final String name;
+  final String status;
+
+  /// Why it does not answer, or what it failed to read.
+  final String? problem;
+  final int servers;
+  final int running;
+
+  bool get online => status == onlineStatus;
+}
+
 /// Everything the dashboard needs to draw one frame: which instances exist,
 /// their metric history (chronological, oldest first), their lock/isolation
 /// flags, the active consumer profile's name, and which instance is the
@@ -70,7 +96,27 @@ class MonitorSnapshot {
     this.instanceConsumers = const <String, ConsumerProfile>{},
     this.primaryInstances = const <String>{},
     this.pending = const {},
+    this.machines = const <MonitorMachine>[],
   });
+
+  /// This computer, then the added machines. Empty without added ones.
+  final List<MonitorMachine> machines;
+
+  /// The machine [instance] is on, null while the list has no machines.
+  MonitorMachine? machineFor(String instance) {
+    if (machines.isEmpty) return null;
+    final int colon = instance.indexOf(':');
+    if (colon < 0) return machines.first;
+    final String id = instance.substring(0, colon);
+    return machines.where((MonitorMachine item) => item.id == id).firstOrNull;
+  }
+
+  /// The added machine [instance] is on, null for this computer.
+  MonitorMachine? addedMachineFor(String instance) =>
+      instance.contains(':') ? machineFor(instance) : null;
+
+  /// Whether the readings of [instance] are current.
+  bool reachable(String instance) => machineFor(instance)?.online ?? true;
 
   /// Instance names in display order.
   final List<String> instances;
@@ -130,8 +176,16 @@ class MonitorSnapshot {
   /// leaving read-only navigation available.
   final Map<String, String> operationBlockReasons;
 
-  String displayNameFor(String instance) =>
+  String nameFor(String instance) =>
       monitorPlainText(displayNames[instance] ?? instance);
+
+  /// [nameFor] with the machine, for places that show no machine of their
+  /// own: two machines may have a server of the same name.
+  String displayNameFor(String instance) => switch (addedMachineFor(instance)) {
+    null => nameFor(instance),
+    final MonitorMachine machine =>
+      '${nameFor(instance)} on ${monitorPlainText(machine.name)}',
+  };
 
   String? advertisedEndpointFor(String instance) =>
       advertisedEndpoints[instance];
@@ -156,11 +210,14 @@ class MonitorSnapshot {
   /// [instance]'s flags, or unlocked-and-shared when none are known.
   InstanceFlags flagsFor(String instance) => flags[instance] ?? _defaultFlags;
 
-  /// [instance]'s most recent sample, or null when it has none.
-  MetricSample? latestFor(String instance) {
-    final List<MetricSample> samples = historyFor(instance);
-    return samples.isEmpty ? null : samples.last;
-  }
+  /// [instance]'s most recent sample, or null when it has none or its machine
+  /// cannot be reached: nothing says then that it still runs.
+  MetricSample? latestFor(String instance) =>
+      reachable(instance) ? lastKnownFor(instance) : null;
+
+  /// [instance]'s most recent sample, however old.
+  MetricSample? lastKnownFor(String instance) =>
+      historyFor(instance).lastOrNull;
 
   /// True when the provider could not be reached, so [instances] is empty
   /// for lack of an answer rather than because the fleet is.
@@ -182,7 +239,10 @@ class MonitorSnapshot {
   MonitorSnapshot listing(List<String> instances) =>
       _copy(instances: instances);
 
+  MonitorSnapshot withError(String? error) => _copy(captureError: error);
+
   MonitorSnapshot _copy({
+    String? captureError,
     List<String>? instances,
     Map<String, List<MetricSample>>? history,
     Map<String, String>? pending,
@@ -198,7 +258,7 @@ class MonitorSnapshot {
     advertisedEndpoints: advertisedEndpoints,
     bindEndpoints: bindEndpoints,
     operationBlockReasons: operationBlockReasons,
-    captureError: captureError,
+    captureError: captureError ?? this.captureError,
     lastSuccessfulCapture: lastSuccessfulCapture,
     networkRows: networkRows,
     networkTopologyStale: networkTopologyStale,
@@ -206,6 +266,7 @@ class MonitorSnapshot {
     projectSummary: projectSummary,
     instanceConsumers: instanceConsumers,
     primaryInstances: primaryInstances,
+    machines: machines,
   );
 }
 

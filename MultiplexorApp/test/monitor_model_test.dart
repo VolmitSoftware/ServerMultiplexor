@@ -1677,8 +1677,10 @@ void main() {
       List<String>? logLines,
       List<MetricSample>? history,
       MonitorTheme? theme,
+      String? away,
     }) {
       return buildDetailFrame(
+        away: away,
         instance: 'alpha',
         history: history ?? runHistory('alpha'),
         controls: consoleControls(
@@ -1763,6 +1765,14 @@ void main() {
       ).join('\n');
       expect(joined, contains('n/a'));
       expect(joined, contains('stopped'));
+    });
+
+    test('shows nothing as current while the machine is away', () {
+      final String joined = stripAll(detail(away: 'offline')).join('\n');
+      expect(joined, contains('STATE offline'));
+      expect(joined, contains('CPU n/a'));
+      expect(joined, isNot(contains('running')));
+      expect(joined, contains(RegExp('[⠁-⣿]')));
     });
 
     test('falls back to the resize card below the floor', () {

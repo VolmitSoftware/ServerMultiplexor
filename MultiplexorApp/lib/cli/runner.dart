@@ -8,8 +8,10 @@ import '../utils/terminal/term_io.dart';
 import '../utils/user_prompt.dart' show PromptBackNavigation;
 import 'command_help.dart';
 import 'local_command.dart';
+import 'handlers/machine_handler.dart';
 import 'handlers/monitor_handler.dart';
 import 'handlers/remote_handler.dart';
+import 'handlers/serve_handler.dart';
 import 'handlers/wizard_handler.dart';
 
 /// Exit status for a failure nothing handled, matching the Dart VM's own.
@@ -50,8 +52,11 @@ void _reportToStderr(String message) => stderr.writeln(message);
 Future<int> runCli(
   List<String> args, {
   List<String>? automaticUpdateArguments,
+  String? machine,
 }) async {
   try {
+    if (machine != null) return await runOnMachine(machine, args);
+    if (args.firstOrNull == 'serve') return await handleServe();
     if (isCliHelpRequest(args)) return printCliHelpForArgs(args);
     if (isCliVersionRequest(args)) {
       printCliVersion();
@@ -65,6 +70,9 @@ Future<int> runCli(
       return await handleRemote(args.sublist(1));
     }
     final LocalCommand command = LocalCommand.parse(args);
+    if (command.arguments.first == 'machine') {
+      return await handleMachine(command.arguments.sublist(1));
+    }
     if (command.arguments.take(2).join(' ') == 'projects dashboard') {
       await ProjectDashboard(
         service: ProjectBuildService(rootDirectory: appContext.rootDir),
@@ -95,6 +103,7 @@ Future<int> runCli(
     stderr.writeln('[ERROR] $error');
     return 1;
   } finally {
+    await machineLinks.close();
     passthroughService.disposeRcon();
   }
 }

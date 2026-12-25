@@ -10,6 +10,7 @@ import 'dart:typed_data';
 import '../../utils/terminal/ansi.dart';
 import '../../utils/terminal/theme.dart';
 import 'console_text.dart';
+import 'log_source.dart';
 
 enum ConsoleLevel { info, warn, error }
 
@@ -77,9 +78,9 @@ final RegExp _warnWord = RegExp(r'\b(?:WARN|WARNING)\b');
 }
 
 final class ConsoleLog {
-  /// A log that grows on disk at [path]. Nothing is read before [poll].
+  /// A log that grows in [source]. Nothing is read before [poll].
   ConsoleLog(
-    String this.path, {
+    LogSource this.source, {
     this.depth = ColorDepth.truecolor,
     this.tailBytes = 256 * 1024,
     this.chunkBytes = 1024 * 1024,
@@ -88,11 +89,11 @@ final class ConsoleLog {
 
   /// A log fed through [append], such as a remote console.
   ConsoleLog.live({this.depth = ColorDepth.truecolor, this.maxLines = 20000})
-    : path = null,
+    : source = null,
       tailBytes = 0,
       chunkBytes = 0;
 
-  final String? path;
+  final LogSource? source;
   final ColorDepth depth;
 
   /// How much is read when the log is first opened, and per older part.
@@ -144,15 +145,15 @@ final class ConsoleLog {
   /// Reads what was written since the last call. Returns whether [lines]
   /// changed. A file that shrank or was replaced starts over.
   Future<bool> poll() async {
-    final String? path = this.path;
-    if (path == null || _busy) return false;
+    final LogSource? source = this.source;
+    if (source == null || _busy) return false;
     _busy = true;
-    RandomAccessFile? file;
+    OpenLog? file;
     final int before = revision;
     try {
-      file = await File(path).open();
-      final int length = await file.length();
-      final Uint8List head = await file.read(math.min(64, length));
+      file = await source.open();
+      final int length = file.length;
+      final Uint8List head = file.head;
       if (!available || length < _end || !_sameHead(head)) {
         _reset();
         available = true;
@@ -162,16 +163,17 @@ final class ConsoleLog {
           _reset();
           await _openTail(file, length);
         } else {
-          await file.setPosition(_end);
-          _take(await file.read(length - _end));
+          _take(await file.read(_end, length - _end));
         }
       }
       _head = head;
     } on FileSystemException {
       if (available || lines.isNotEmpty) _reset();
       available = false;
+    } on LogUnreachable {
+      // The lines stay until the log can be read again.
     } finally {
-      await _close(file);
+      await file?.close();
       _busy = false;
     }
     return revision != before;
@@ -180,17 +182,16 @@ final class ConsoleLog {
   /// Loads the part before the oldest line held. Returns whether it added
   /// any.
   Future<bool> loadOlder() async {
-    final String? path = this.path;
-    if (path == null || _busy || complete || !available) return false;
+    final LogSource? source = this.source;
+    if (source == null || _busy || complete || !available) return false;
     _busy = true;
-    RandomAccessFile? file;
+    OpenLog? file;
     try {
-      file = await File(path).open();
+      file = await source.open();
       int from = math.max(0, _start - chunkBytes);
       Uint8List bytes;
       while (true) {
-        await file.setPosition(from);
-        bytes = await file.read(_start - from);
+        bytes = await file.read(from, _start - from);
         final int newline = bytes.indexOf(0x0a);
         // A part that holds no whole line grows until it does.
         if (from == 0 || newline >= 0 && newline < bytes.length - 1) break;
@@ -232,8 +233,10 @@ final class ConsoleLog {
       return true;
     } on FileSystemException {
       return false;
+    } on LogUnreachable {
+      return false;
     } finally {
-      await _close(file);
+      await file?.close();
       _busy = false;
     }
   }
@@ -254,10 +257,9 @@ final class ConsoleLog {
     revision++;
   }
 
-  Future<void> _openTail(RandomAccessFile file, int length) async {
+  Future<void> _openTail(OpenLog file, int length) async {
     int from = math.max(0, length - tailBytes);
-    await file.setPosition(from);
-    Uint8List bytes = await file.read(length - from);
+    Uint8List bytes = await file.read(from, length - from);
     if (from > 0) {
       // The window almost always opens inside a line.
       final int newline = bytes.indexOf(0x0a);
@@ -355,7 +357,7 @@ final class ConsoleLog {
     final int cut = lines.length - maxLines * 3 ~/ 4;
     _tally(lines.take(cut), -1);
     lines.removeRange(0, cut);
-    if (path != null) _start = lines.first.offset;
+    if (source != null) _start = lines.first.offset;
   }
 
   bool _sameHead(Uint8List head) {
@@ -378,13 +380,5 @@ final class ConsoleLog {
     _headed = false;
     generation++;
     revision++;
-  }
-
-  static Future<void> _close(RandomAccessFile? file) async {
-    try {
-      await file?.close();
-    } on FileSystemException {
-      // The read already succeeded or failed on its own terms.
-    }
   }
 }

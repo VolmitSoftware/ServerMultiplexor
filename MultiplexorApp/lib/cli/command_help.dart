@@ -77,6 +77,15 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
     'profile recover <server> [--profile <id>]',
     'profile live <server> [--local-port <port>] [--profile <id>]',
   ]),
+  CommandHelpGroup('machine', <String>[
+    'list [--json]',
+    'add <name> <user@host[:port]> [--identity <path>] [--workspace <path>] [--host-key <SHA256:...>]',
+    'check <machine>',
+    'update <machine> | update --all',
+    'rename <machine> <name>',
+    'remove <machine>',
+    'copy <server> --to <machine|local> [--as <name>]',
+  ]),
   CommandHelpGroup('consumer', <String>[
     'list',
     'show',
@@ -103,7 +112,7 @@ const List<CommandHelpGroup> commandHelpGroups = <CommandHelpGroup>[
     'retry <run> [--packaging <local|compact>] [--wait] [--json]',
     'deploy [run] --to <name> [--target <project:target>|--targets <project:target,...>] [--preview] [--json]',
     'destinations [--json]',
-    'destination <name> (--path <path>|--instance <name>|--dropins|--server <name|id>) [--platform <plugin|fabric|forge|neoforge|velocity|bungee>] [--mc <version>] [--auto <on|off>] [--json]',
+    'destination <name> (--path <path>|--instance <name>|--dropins|--server <name|id>) [--machine <name>] [--platform <plugin|fabric|forge|neoforge|velocity|bungee>] [--mc <version>] [--auto <on|off>] [--json]',
     'destination <name> --server <name|id> [--connection <id>] [--dir <plugins|mods>] [--restart] --platform <platform> --mc <version>',
     'destination <name> --remove [--json]',
     'dashboard',
@@ -379,6 +388,7 @@ void writeGlobalHelp(void Function(String line) write) {
     '--consumer <profile>',
     'temporary profile override',
   );
+  _writeHelpCommand(write, '--machine <name>', 'run on another machine');
   _writeHelpCommand(write, '--root <path>', 'use a different workspace root');
   _writeHelpCommand(write, '--verbose', 'print debug argument normalization');
   write('');
@@ -448,6 +458,9 @@ void writeCommandHelp(
     );
     write(
       'A delivery that fails is a warning on the build, never a failed build.',
+    );
+    write(
+      '--machine with --instance or --dropins installs on another machine.',
     );
     write(
       '--server adds a Remote panel server, resolved once through the active connection unless --connection names another. Uploads go to --dir (plugins for plugin and proxy platforms, mods otherwise), replace older copies, and with --restart restart a running server.',
