@@ -7,7 +7,7 @@ import 'package:multiplexor/services/machines/machine_ssh.dart';
 import 'package:path/path.dart' as p;
 
 /// Stands in for `ssh`: runs the last argument here, among programs that make
-/// this computer look like a new Linux machine.
+/// this computer look like a new Linux machine without tmux.
 const String _ssh = r'''#!/bin/bash
 target=; hosts=
 here=$(cd "$(dirname "$0")" && pwd)
@@ -23,7 +23,7 @@ if [ -n "$scan" ]; then
   echo "machine $(cut -d' ' -f1,2 "$here/key.pub")" > "$hosts"; exit 255
 fi
 export FAKE="$here" FAKE_USER="${target%@*}" HOME="$here/home/${target%@*}"
-export SHELL="$here/login" PATH="$here/bin:/usr/bin:/bin" SSH_CONNECTION="1.2.3.4 5 6.7.8.9 2222"
+export SHELL="$here/login" PATH="$here/bin:$here/usr" SSH_CONNECTION="1.2.3.4 5 6.7.8.9 2222"
 mkdir -p "$HOME"
 exec /bin/sh -c "${!#}"
 ''';
@@ -62,6 +62,12 @@ final class NewMachine {
   NewMachine(this.directory) {
     _script('ssh', _ssh);
     _script('scp', _scp);
+    Process.runSync('/bin/sh', <String>[
+      '-c',
+      r'mkdir "$1"; ln -s /usr/bin/* /bin/* "$1"; rm -f "$1/tmux"',
+      'sh',
+      p.join(directory.path, 'usr'),
+    ]);
     _script('login', '#!/bin/sh\nexec /bin/sh -c "\$2"\n');
     for (final MapEntry<String, String> program in _programs.entries) {
       _script(p.join('bin', program.key), '#!/bin/sh\n${program.value}\n');

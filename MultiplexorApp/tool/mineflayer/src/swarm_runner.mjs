@@ -1,9 +1,10 @@
 import { setMaxListeners } from 'node:events'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
 
 import { swarmNeedsController, swarmWorkerNames, validateSwarmConfiguration } from './swarm_config.mjs'
+import { replaceFile } from './replace_file.mjs'
 import { startWebFeed, stopWebFeed } from './web_feed.mjs'
 
 export async function runSwarm(configuration, dependencies = {}) {
@@ -488,5 +489,5 @@ async function writeReport(report, directory) {
   report.artifact = path.join(directory, `${timestamp}-${instance}-swarm-${report.configuration.prefix}.json`)
   const temporary = `${report.artifact}.${process.pid}.tmp`
   await writeFile(temporary, `${JSON.stringify(report, null, 2)}\n`)
-  await rename(temporary, report.artifact)
+  await replaceFile(temporary, report.artifact)
 }

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises'
+import { mkdir, open, readFile, rm } from 'node:fs/promises'
 import path from 'node:path'
+import { replaceFile } from '../replace_file.mjs'
 
 export function processAlive(pid) {
   if (!Number.isInteger(pid) || pid < 1) return false
@@ -16,7 +17,7 @@ export async function atomicJson(file, value) {
     await handle.sync()
     await handle.close()
     handle = undefined
-    await rename(temporary, file)
+    await replaceFile(temporary, file)
   } finally {
     await handle?.close()
     await rm(temporary, { force: true })

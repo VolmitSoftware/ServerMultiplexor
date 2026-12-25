@@ -98,6 +98,12 @@ printf '> Task :assemble\\n'
     });
   }
 
+  /// Room for two builds at once, however few cores this computer has.
+  void allowTwoBuilds() => projectAtomicJson(
+    store.limitsFile,
+    <String, Object?>{'schema': 1, 'jobs': 4, 'memoryMiB': 8192, 'workers': 8},
+  );
+
   Map<String, Object?> run(
     String id,
     List<BuildProject> projects,
@@ -166,6 +172,7 @@ printf '> Task :assemble\\n'
   test(
     'copies uncommitted source and isolates simultaneous target output',
     () async {
+      allowTwoBuilds();
       BuildProject app = project('app', <Map<String, Object?>>[
         target('one'),
         target('two'),
@@ -336,6 +343,7 @@ printf '> Task :assemble\\n'
   test(
     'old queued project settings cannot serialize independent targets',
     () async {
+      allowTwoBuilds();
       BuildProject app = project('app', <Map<String, Object?>>[
         target('one'),
         target('two'),
@@ -1578,6 +1586,7 @@ printf jar > build/result.jar
   }, skip: Platform.isWindows);
 
   test('memory pressure marks the newest build as paused', () async {
+    allowTwoBuilds();
     BuildProject app = project('app', <Map<String, Object?>>[
       target('one'),
       target('two'),

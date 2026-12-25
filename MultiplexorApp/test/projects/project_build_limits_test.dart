@@ -557,7 +557,8 @@ void main() {
           final run = projectReadJson(service.store.runFile(second));
           final job = projectObject((run['jobs'] as List).single);
           if (job['status'] == 'running') break;
-          // The first build holds every core until it has shown what it uses.
+          // The first build holds its cores and memory until it has shown
+          // what it uses.
           if (job['waitReason'] case final String reason) {
             final allocation = projectObject(
               projectReadJson(service.store.workerFile)['allocation'],
@@ -566,6 +567,7 @@ void main() {
               expect(<String>[
                 'waiting for cores',
                 'waiting for other programs',
+                'waiting for memory',
               ], contains(reason));
               expect(allocation['running'], 1);
               expect(allocation['ready'], 1);

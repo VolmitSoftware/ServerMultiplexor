@@ -1,8 +1,9 @@
 import EventEmitter from 'node:events'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import path from 'node:path'
+import { replaceFile } from './replace_file.mjs'
 
 const LOOPBACK_ADDRESS = '127.0.0.1'
 
@@ -168,5 +169,5 @@ async function writeState(stateFile, state) {
   await mkdir(path.dirname(stateFile), { recursive: true })
   const temporaryFile = `${stateFile}.tmp`
   await writeFile(temporaryFile, `${JSON.stringify(state, null, 2)}\n`)
-  await rename(temporaryFile, stateFile)
+  await replaceFile(temporaryFile, stateFile)
 }
