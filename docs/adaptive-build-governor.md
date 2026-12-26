@@ -1,6 +1,6 @@
 # Live build scheduling in Multiplexor
 
-Multiplexor ships its own Gradle plugin in the executable. Each managed target receives a generated init script. Projects need no additional repositories, dependencies or build file edits. Running Gradle directly outside Multiplexor leaves the plugin inactive.
+Multiplexor decides how many builds run at once and how many cores and how much memory each one gets. Projects declare what to build. They have no say in how it is sized.
 
 ## Operator controls
 
@@ -9,57 +9,92 @@ Press `p` on the main screen for Projects, then `p` for Limits. The same setting
 | Action | Limits key | CLI |
 |---|---|---|
 | Clear manual limits and use available resources | `a` | `./multiplexor projects limits --auto` |
-| Limit new work to one worker and one expensive task at a time | `w` | `./multiplexor projects limits --mode quiet` |
-| Hold new builds and let active targets finish | `h` | `./multiplexor projects limits --mode hold` |
+| Run one build at a time | `w` | `./multiplexor projects limits --mode quiet` |
+| Hold new builds and let open ones finish | `h` | `./multiplexor projects limits --mode hold` |
 | Resume automatic scheduling | `r` | `./multiplexor projects limits --mode auto` |
 | Inspect the live decision | | `./multiplexor projects limits --json` |
 
-Press `z` on the main screen to resume a held queue. Hold applies to new target launches, including Gradle metadata reads. Cancellation still works. A scan that needs Gradle while held reports that it requires a resume.
+Press `z` on the main screen to resume a held queue. Hold applies to every new Gradle launch, including metadata reads. Cancellation still works. A scan that needs Gradle while held reports that it requires a resume.
 
-Automatic scheduling is the default. To clear old limits on concurrent builds, total memory and workers, run the following command from the Multiplexor workspace.
+Automatic scheduling is the default and stores no numbers. The jobs, memory and worker counts that `projects limits` prints then reflect the detected hardware. Manual ceilings from `--jobs`, `--memory` and `--workers` are hard limits. The disk-cache setting is independent.
 
-```sh
-./multiplexor projects limits --auto
-```
+## How builds share the machine
 
-Automatic mode stores no numeric build limits. The jobs, memory and worker counts printed by `projects limits` reflect detected hardware. The governor adjusts actual grants to available resources. The disk-cache setting is independent.
+An open build reserves the cores it was given. All open builds together never reserve more than the machine has free, so the queue finishes builds instead of opening more of them.
 
-The scheduler uses target declarations and measured memory peaks as starting requirements. When memory is available, the daemon can receive the full declared working set even with one worker. A Java heap failure raises the next memory estimate based on the failed grant. JVM heap and fork settings are computed at launch. When many targets are ready, the scheduler divides the available workers between JVMs and parallel work inside each JVM. With 16 available workers it initially assigns four workers to each of four independent Gradle builds. A single ready target can use all 16. This avoids launching a separate JVM per core into the same Gradle cache.
+The free cores are the host cores, minus what other programs use, minus one core for whoever sits at the machine. Multiplexor averages both over ten seconds. Test servers, browsers and IDEs count as other programs.
 
-An individual task must fit in available memory. Manual numeric limits remain available as a separate opt-in policy.
+A target that was built before gets the cores it used last time plus a quarter. It has at least two. A new target gets the square root of the core count, rounded up, which is five on an 18-core machine. Cores that no other waiting target could use go to the builds that are starting, so a single target can have the whole machine. A new target keeps everything it was given for 30 seconds. After that it only reserves what it uses.
+
+Cores can stay idle while every open build waits for downloads or disks. When that lasts, and the load average agrees, one more build starts every 30 seconds until the reservation reaches one and a half times the free cores.
+
+Builds start only once every target of the run has been checked for a reusable result. Otherwise the first one would take all the cores.
+
+One build always runs, however busy the machine is, unless builds are on hold, memory is under pressure or macOS reports a critical temperature.
+
+### Memory
+
+The scheduler keeps the last five builds of each target. It reserves the highest memory use among them plus a quarter, with at least 1 GiB to spare. A new target reserves 1.5 GiB per core and at least 4 GiB. One eighth of physical memory, up to 2 GiB, stays free for the desktop.
+
+Heap ceilings start at 6 GiB for Gradle and 4 GiB for each test JVM, or less if the memory is not there. If a build runs out of memory, Multiplexor doubles its heaps and tries once more. Later builds of that target start with the larger heaps for as long as they need them.
+
+A target that has waited ten seconds for memory gets the next memory that frees up. Smaller targets keep starting in the meantime if they leave enough for it.
+
+### Pausing
+
+Builds that are already open can still crowd the machine, for example when a server starts next to them. The newest build then stops at its next task and waits. If the machine is still crowded ten seconds later, the next newest one follows. Once there is room, the oldest paused build resumes first. The oldest open build never pauses.
+
+A running task is never interrupted, so a long test task finishes before its build pauses. Waiting does not count towards task timeouts.
+
+| Signal | Effect |
+|---|---|
+| Granted cores exceed the free ones, no idle cores, load average above 1.25 per core | Pause the newest build |
+| Memory pressure reported by the OS | Start nothing and pause the newest build |
+| macOS thermal state serious | Open no further build and pause the newest one |
+| macOS thermal state critical | Start nothing and pause the newest build |
+| Local server with players below 19 TPS | The same as a serious thermal state for one minute, then ignored until it recovers to 19.5 |
+
+The dashboard publishes the TPS reading. The scheduler opens no server connections of its own, and everything else works with the dashboard closed.
 
 ## Reading the dashboard
 
-The main screen keeps the project, queue summary and reason beside the server and console view. Projects shows waiting tasks, available task slots, running targets and granted workers. The worker heartbeat exposes the same information to the CLI.
+Projects shows the reason builds are held back, the open and paused targets, and the reserved cores out of the free ones. A paused target has its own state. The worker heartbeat gives the CLI the same information.
 
-- `workersUsed` counts workers granted at launch. The running JVM keeps its original worker and heap settings.
-- `nextWorkers` is the total budget for launch decisions. Already granted workers count against it.
-- `taskSlots` controls how many participating compile and test tasks may run across invocations. Existing tasks finish if this drops.
-- `reason`, `waiting` and `waitingTasks` explain the decision and identify blocked work. The target log records `MULTIPLEXOR_WAIT` and `MULTIPLEXOR_RESUME` events.
+- `cores` is what builds may use together. `coresUsed` is what the open ones reserve.
+- `otherCores` and `idleCores` are the measured averages.
+- `paused` lists the builds that wait at a task.
+- `reason` and `waiting` explain why targets are queued: `waiting for cores`, `waiting for memory`, `waiting for other programs`, `machine busy`, `manual limit`, `workspace in use`, `disk space`, `dependency`, `new builds on hold`, `memory pressure`, `thermal pressure`, `low server TPS` or `quiet`.
 
-## Decision loop
+The target log contains `MULTIPLEXOR_PAUSED` and `MULTIPLEXOR_RESUMED`. Gradle groups the output of a task, so these lines can arrive late.
 
-The project coordinator samples the host about every two seconds while the queue is active. Queue changes also wake it. Only fresh host samples advance the CPU counter. Recovery uses a monotonic clock.
+## What Multiplexor overrides
 
-| Signal | Decision |
-|---|---|
-| Memory pressure reported by the OS or critical macOS thermal state | Stop new launches. Defer participating tasks for up to 30 seconds, then allow one at a time so an active build can finish and release memory. |
-| Insufficient available memory for a target | Wait for memory, retaining a desktop reserve of one eighth of physical RAM up to 2 GiB. |
-| Quiet mode, serious macOS thermal state or sustained low local TPS | Limit the next worker budget and task concurrency to one. |
-| Competing CPU demand over two samples | Estimate other demand from host CPU minus owned build-tree CPU. Leave one core for interactive work, with at least one worker available when no hold applies. |
-| More capacity available | Restore half the remaining headroom after each healthy two-second interval. |
+The [bundled plugin](../MultiplexorApp/lib/services/projects/project_gradle_plugin.dart) reaches every managed target through a generated init script. Gradle runs outside Multiplexor never load it. It replaces these settings of a project:
 
-The local dashboard publishes the highest of three distinct recent TPS readings for each running server, taking the lowest result across servers. Below 19 TPS activates protection. Recovery starts at 19.5 TPS or when the signal expires. Samples expire after ten seconds. The worker opens no additional server connections. CPU and memory scheduling continue with the dashboard closed.
+- Gradle workers, parallel mode, priority, daemon heap, garbage collector and other `-X` flags of the daemon
+- number and heap of test JVMs, garbage collector threads and visible processors in test and compiler JVMs
+- compiler memory
+- Kotlin daemon settings, because Kotlin compiles inside the Gradle process
 
-On Unix, managed target commands launch with a niceness increment of five. This lets foreground work compete for CPU during a long compile. The scheduler cannot interrupt that compile, reduce the heap of an active JVM or change the number of forks of a running test task.
+It keeps system properties, module opens and encodings, since builds need those to work. `memoryMiB` and `workers` in a target declaration have no meaning.
 
-## Gradle integration
+Nested Gradle builds get the same treatment when the outer build passes on its init scripts, its worker count and the `org.gradle.jvmargs` property.
 
-The [bundled plugin](../MultiplexorApp/lib/services/projects/project_gradle_plugin.dart) checks the worker heartbeat before Java compilation, KotlinCompile tasks and Gradle Test tasks that execute. The live budget stays out of the build fingerprint. The plugin code itself is fingerprinted. A plugin change can therefore cause a one-time cache miss.
+Test JVMs see the real processor count, so executors and concurrency tests work as they do outside Multiplexor. On macOS all build JVMs run with `apple.awt.UIElement=true`, which lets Swing tests use the display without taking the focus.
 
-A Gradle build service uses byte-range locks on a local file shared by managed builds. Tasks release permits synchronously on success. A completion listener handles failure using the full Gradle build and task path. After 15 seconds of waiting, a task logs a warning and falls back to its launch allocation to prevent deadlock. Process exit releases OS locks. During a wait the plugin uses Gradle's internal worker lease service to yield the worker. Future Gradle releases may require an update to that integration. Missing, unreadable or stale coordinator state falls back to the launch limits after a warning. A separate shared service keeps forked Java compilers and tests within their common memory reservation.
+The plugin reads the worker heartbeat before each task. If the heartbeat is missing or older than 15 seconds, the build continues, because nobody would resume it. The live state stays out of the build fingerprint. The plugin code itself is part of it, so a plugin change causes a one-time cache miss.
 
-On macOS, the Gradle daemon and test JVMs use `apple.awt.UIElement=true` so Java can initialize Swing in the background. Tests still have access to the display. Multiplexor reduces parallel test forks to accommodate the project’s requested heap within the launch reservation. When a single requested heap exceeds the entire fork pool, one JVM receives that pool. Test JVMs retain their native processor count so executors and concurrency tests work as they do outside Multiplexor.
+`projects build --skip-tests` adds a second init script that disables every Gradle Test task. A nested Gradle build only skips its tests if the project passes init scripts on to it. Tests still compile, and other checks still run. The job, the kept artifacts and each delivery carry `untested`. A normal build never reuses an untested one.
+
+## Reuse
+
+An unchanged target takes its last build without waiting for CPU or memory. The fingerprint covers sources, commits, tags, dependencies and tools. It cannot see what a remote SNAPSHOT or changing module contains, so a target only qualifies when no build file in its sources names one, a dynamic version, a download or an environment variable. Otherwise the job records the first such file as `reuseBlockedBy` and Gradle runs. `--changed` reuses on the fingerprint alone. `--rebuild` always runs Gradle.
+
+A build from another source folder of the same project also counts, unless a build script reads branch names.
+
+## Timings
+
+Each job in `projects status` lists `phaseSeconds` for `queue`, `sync`, `git`, `gradle`, `collect` and `deliver`. `waitSeconds` splits the queue time by reason. `peakMemoryMiB`, `typicalCores` and `allocation` show what the build used and what it was given. The run lists its own `queue` and `prepare` time.
 
 ## Verification
 
@@ -70,4 +105,4 @@ dart run tool/check_gradle_governor.dart /path/to/gradle
 dart test --concurrency=1 test/projects/project_admission_test.dart test/projects/project_governor_test.dart
 ```
 
-The check runs a temporary composite Java build twice, one invocation at a time. It exercises simulated memory pressure, cross-process lock contention, compilation, forked test compilation, JUnit and configuration cache reuse. It removes its scratch files on exit. The [earlier scheduling measurements](../benchmarks/adaptive-builds.md) predate this plugin and do not measure its performance.
+The check builds a small composite Java project that asks for its own memory and forks. It covers pausing at a task, timeouts while paused, heaps and forks, the configuration cache, skipped tests and a missing coordinator. It removes its scratch files on exit. The [earlier scheduling measurements](../benchmarks/adaptive-builds.md) predate this scheduler.
