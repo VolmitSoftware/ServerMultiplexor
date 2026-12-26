@@ -136,4 +136,21 @@ void main() {
       contains('pass: RCON cannot be reached from this computer'),
     );
   });
+
+  test('RCON that drops the connection is no failure of the check', () async {
+    server(25565);
+    final List<String> checks = await IOOverrides.runZoned(
+      check,
+      // Dart reports a reset during connect without a SocketException.
+      socketConnect:
+          (
+            Object? host,
+            int port, {
+            Object? sourceAddress,
+            int sourcePort = 0,
+            Duration? timeout,
+          }) async => throw const OSError('Connection reset by peer', 54),
+    );
+    expect(checks, contains('pass: RCON cannot be reached from this computer'));
+  });
 }

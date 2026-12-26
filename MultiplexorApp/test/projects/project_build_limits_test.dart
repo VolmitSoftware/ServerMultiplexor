@@ -48,12 +48,7 @@ void main() {
   });
 
   tearDown(() async {
-    // The worker still cleans up after its last run is done.
-    final DateTime deadline = DateTime.now().add(const Duration(seconds: 20));
-    while (service.store.workerFile.existsSync() &&
-        DateTime.now().isBefore(deadline)) {
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }
+    await _workersExited(service.store.workspace);
     if (service.store.workDirectory.existsSync()) {
       service.store.workDirectory.deleteSync(recursive: true);
     }
@@ -669,6 +664,24 @@ void main() {
     skip: Platform.isWindows ? 'Uses a POSIX fixture wrapper' : false,
     timeout: const Timeout(Duration(minutes: 2)),
   );
+}
+
+/// Waits for every worker of [workspace] to exit. Each build starts one, and a
+/// worker that waited for another's lock writes its state after that one ends.
+Future<void> _workersExited(String workspace) async {
+  if (Platform.isWindows) return;
+  final DateTime deadline = DateTime.now().add(const Duration(seconds: 30));
+  while (true) {
+    final ProcessResult found = await Process.run('pgrep', <String>[
+      '-f',
+      workspace,
+    ]);
+    if (found.exitCode == 1) return;
+    if (found.exitCode != 0 || DateTime.now().isAfter(deadline)) {
+      fail('Workers still running: ${found.stdout}${found.stderr}');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
 }
 
 Map<String, Object?> _project(

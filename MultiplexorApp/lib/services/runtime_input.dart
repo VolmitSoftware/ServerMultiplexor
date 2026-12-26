@@ -78,6 +78,9 @@ final class RuntimeInput {
       return await _readLine(socket) == 'ok';
     } on IOException {
       return false;
+    } on OSError {
+      // Dart throws this bare when the connection is reset right away.
+      return false;
     } on TimeoutException {
       return false;
     } on FormatException {

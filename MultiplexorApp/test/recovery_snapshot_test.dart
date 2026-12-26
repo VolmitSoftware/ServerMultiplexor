@@ -120,12 +120,17 @@ void main() {
       final Directory source = Directory('${root.path}/source')..createSync();
       File('${source.path}/world').writeAsStringSync('data');
       final Directory snapshot = Directory('${root.path}/snapshot');
+      // Work that blocks the caller is done before the event loop turns once.
       Future<bool> waited(Future<Object?> work) async {
-        final bool free = await Future.any<bool>(<Future<bool>>[
-          work.then((Object? _) => false),
-          Future<bool>.delayed(Duration.zero, () => true),
-        ]);
-        await work;
+        bool done = false;
+        final Future<void> finished = work.then((Object? _) {
+          done = true;
+        });
+        for (int i = 0; i < 100; i++) {
+          await Future<void>.value();
+        }
+        final bool free = !done;
+        await finished;
         return free;
       }
 

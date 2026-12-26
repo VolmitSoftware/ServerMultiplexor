@@ -102,4 +102,20 @@ void main() {
     );
     expect(commands, <String>['send  Alice lobby']);
   });
+
+  test('a connection that is reset sends nothing', () async {
+    final bool sent = await IOOverrides.runZoned(
+      () => RuntimeInput.send(port: 25565, token: 'token', command: 'stop'),
+      // Dart reports a reset during connect without a SocketException.
+      socketConnect:
+          (
+            Object? host,
+            int port, {
+            Object? sourceAddress,
+            int sourcePort = 0,
+            Duration? timeout,
+          }) async => throw const OSError('Connection reset by peer', 54),
+    );
+    expect(sent, isFalse);
+  });
 }

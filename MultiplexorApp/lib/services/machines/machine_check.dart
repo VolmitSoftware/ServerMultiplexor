@@ -111,5 +111,8 @@ Future<bool?> _answers(String host, int port) async {
     return true;
   } on SocketException catch (error) {
     return error.message.contains('lookup') ? null : false;
+  } on OSError {
+    // Dart throws this bare when the connection is reset right away.
+    return false;
   }
 }
