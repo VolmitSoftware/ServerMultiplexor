@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
+const nativeVersions = new Set(['26.4', '26.4.1'])
 
 export async function protocolCapability(version, dependencies) {
   if (typeof version !== 'string' || !/^[0-9][0-9A-Za-z._-]{0,63}$/.test(version)) {
@@ -51,8 +52,8 @@ export async function protocolCapability(version, dependencies) {
 function inspectCapability(result, data, layers) {
   result.dataAvailable = Boolean(data.protocol && data.blocks && data.items && data.entities)
   result.resolvedVersion = data.version.minecraftVersion
-  if (result.requestedVersion === '26.4' && result.resolvedVersion !== result.requestedVersion) {
-    result.errors.push(`26.4 requires native registry data; minecraft-data resolved ${result.resolvedVersion}`)
+  if (nativeVersions.has(result.requestedVersion) && result.resolvedVersion !== result.requestedVersion) {
+    result.errors.push(`${result.requestedVersion} requires native registry data; minecraft-data resolved ${result.resolvedVersion}`)
   }
   result.protocolVersion = data.version.version
   result.mineflayerTested = layers.mineflayer.testedVersions.includes(result.resolvedVersion)
@@ -67,7 +68,7 @@ function inspectCapability(result, data, layers) {
         const options = { state, version: result.requestedVersion, isServer: false }
         const codec = direction === 'toServer' ? layers.protocol.createSerializer(options) : layers.protocol.createDeserializer(options)
         try {
-          if (state === 'play' && direction === 'toServer' && result.requestedVersion === '26.4') {
+          if (state === 'play' && direction === 'toServer' && nativeVersions.has(result.requestedVersion)) {
             checkSpectatorAction(codec, layers.protocol, options)
           }
         } finally {
@@ -84,7 +85,7 @@ function inspectCapability(result, data, layers) {
   return result
 }
 
-// Vanilla 26.4 STREAM_CODEC fixture for spectator_action targeting entity 127.
+// Vanilla 26.4 and 26.4.1 STREAM_CODEC fixture for spectator_action targeting entity 127.
 function checkSpectatorAction(writer, protocol, options) {
   const frame = Buffer.from('3f8001', 'hex')
   const reader = protocol.createDeserializer({ ...options, isServer: true })
@@ -92,7 +93,7 @@ function checkSpectatorAction(writer, protocol, options) {
     const { data, metadata } = reader.parsePacketBuffer(frame)
     if (metadata.size !== frame.length || data.name !== 'spectator_action' || data.params.entityId !== 127 ||
         !writer.createPacketBuffer(data).equals(frame)) {
-      throw new Error('26.4 spectator_action did not round-trip the vanilla nullableVarInt fixture')
+      throw new Error('spectator_action did not round-trip the vanilla nullableVarInt fixture')
     }
   } finally {
     reader.destroy()

@@ -112,7 +112,7 @@ jobs:
         run: npm test
 
       - name: Check Mineflayer dependencies
-        run: npm run doctor -- --version 26.4 --json
+        run: npm run doctor -- --version 26.4.1 --json
 
       - name: Package the gameplay harness and pinned sources
         if: runner.os == 'Linux'
@@ -530,7 +530,7 @@ jobs:
           tar -xzf "../archives/multiplexor-v$BUILD_VERSION-linux-x64.tar.gz"
           tar -xzf "../archives/multiplexor-v$BUILD_VERSION-gameplay.tar.gz"
           ./multiplexor gameplay setup
-          ./multiplexor gameplay doctor --version 26.4 --json
+          ./multiplexor gameplay doctor --version 26.4.1 --json
           cd MultiplexorApp/tool/mineflayer
           node --test test/protocol_capability_test.mjs test/viewer_assets_test.mjs
 

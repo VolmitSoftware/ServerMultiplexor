@@ -21,7 +21,12 @@ void main() {
     final resolver = AddonResolver(root.path);
     try {
       final addon = AddonCatalog.load(root.path).entries['protocollib']!;
-      for (final entry in {'26.2': 762, '26.3': 776, '26.4': 779}.entries) {
+      for (final entry in {
+        '26.2': 762,
+        '26.3': 776,
+        '26.4': 779,
+        '26.4.1': 781,
+      }.entries) {
         final result = await resolver.resolve(addon, 'paper', entry.key);
         expect(
           result.location,
@@ -90,7 +95,7 @@ void main() {
       });
     }
 
-    for (final String minecraft in <String>['26.2', '26.3', '26.4']) {
+    for (final String minecraft in <String>['26.2', '26.3', '26.4', '26.4.1']) {
       test(
         'EssentialsX falls back to an immutable official CI artifact on $minecraft',
         () async {

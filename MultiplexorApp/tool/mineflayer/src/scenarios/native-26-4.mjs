@@ -4,10 +4,10 @@ import { withTimeout } from '../scenario_context.mjs'
 
 export default {
   name: 'native-26-4',
-  description: 'Verify native 26.4 position, chat, block placement and digging, sign text, entity metadata and a barrel inventory transfer on an isolated server with an operator bot.',
+  description: 'Verify native 26.4 or 26.4.1 position, chat, block placement and digging, sign text, entity metadata and a barrel inventory transfer on an isolated server with an operator bot.',
   async run({ bot, expect, step, command, waitUntil, waitForEvent, options, report, signal }) {
-    expect(bot.version === '26.4' && bot.registry.version.minecraftVersion === '26.4',
-      'This scenario requires a native 26.4 connection and registry')
+    expect(['26.4', '26.4.1'].includes(bot.version) && bot.registry.version.minecraftVersion === bot.version,
+      'This scenario requires a native 26.4 or 26.4.1 connection and registry')
     const token = randomUUID()
     const timeout = options.assertionTimeoutMs
     const wait = (label, predicate) => waitUntil(predicate, { label, timeoutMs: timeout })

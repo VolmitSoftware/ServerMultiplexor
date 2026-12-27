@@ -4,7 +4,7 @@ import test from 'node:test'
 import { Vec3 } from 'vec3'
 import scenario from '../src/scenarios/native-26-4.mjs'
 
-function fixture({ front = true, acceptDig = true, acceptEdit = true } = {}) {
+function fixture({ version = '26.4', front = true, acceptDig = true, acceptEdit = true } = {}) {
   const point = new Vec3(2, 64, 0)
   const counts = { barrel: 0, oak_sign: 0, diamond: 0 }
   const names = Object.keys(counts)
@@ -15,8 +15,8 @@ function fixture({ front = true, acceptDig = true, acceptEdit = true } = {}) {
   let serverBlock = 'air'
   let signText = ''
   const bot = {
-    version: '26.4',
-    registry: { version: { minecraftVersion: '26.4' }, itemsByName: ids, blocksByName: ids,
+    version,
+    registry: { version: { minecraftVersion: version }, itemsByName: ids, blocksByName: ids,
       entitiesByName: { armor_stand: { metadataKeys: ['shared_flags'] } } },
     _client: new EventEmitter(),
     entity: { position: new Vec3(0, 64, 0), onGround: true },
@@ -74,13 +74,21 @@ function fixture({ front = true, acceptDig = true, acceptEdit = true } = {}) {
   return { context, commands }
 }
 
-for (const front of [true, false]) {
-  test(`native scenario edits and queries the ${front ? 'front' : 'back'} side opened during placement`, async () => {
-    const { context, commands } = fixture({ front })
+for (const [version, front] of [['26.4', true], ['26.4', false], ['26.4.1', true]]) {
+  test(`native scenario on ${version} edits and queries the ${front ? 'front' : 'back'} side opened during placement`, async () => {
+    const { context, commands } = fixture({ version, front })
     await scenario.run(context)
     assert.ok(commands.some(line => line.startsWith('/data get block')))
     assert.ok(commands.some(line => line.startsWith('/kill @e[type=minecraft:armor_stand,tag=mx_')))
     assert.equal(context.bot._client.listenerCount('open_sign_entity'), 0)
+  })
+}
+
+for (const [version, minecraftVersion] of [['26.3', '26.3'], ['26.4.1', '26.4']]) {
+  test(`native scenario rejects a ${version} connection with a ${minecraftVersion} registry`, async () => {
+    const { context } = fixture({ version })
+    context.bot.registry.version.minecraftVersion = minecraftVersion
+    await assert.rejects(scenario.run(context), /requires a native 26\.4 or 26\.4\.1 connection/)
   })
 }
 

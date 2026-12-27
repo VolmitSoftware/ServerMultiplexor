@@ -27,7 +27,7 @@ const List<Map<String, Object?>> builtinAddons = <Map<String, Object?>>[
         'type': 'jenkins',
         'url': 'https://ci.ender.zone/job/EssentialsX/',
         'artifactPattern': r'^EssentialsX-[^/]+\.jar$',
-        'minecraftVersions': <String>['26.2', '26.3', '26.4'],
+        'minecraftVersions': <String>['26.2', '26.3', '26.4', '26.4.1'],
         'label': 'development',
       },
     ],
@@ -213,6 +213,17 @@ const List<Map<String, Object?>> builtinAddons = <Map<String, Object?>>[
         'label': 'development',
         'serverTypes': <String>['paper', 'purpur', 'canvas', 'leaf', 'folia'],
         'minecraftVersions': <String>['26.4'],
+      },
+      <String, Object?>{
+        'type': 'url',
+        'url':
+            'https://ci.dmulloy2.net/job/ProtocolLib/781/artifact/build/libs/ProtocolLib.jar',
+        'sha256':
+            '0798e2bebc30364f8d984b4de507c63cbceee02f09e0174ae45bc547e5bc2613',
+        'version': '#781 (development)',
+        'label': 'development',
+        'serverTypes': <String>['paper', 'purpur', 'canvas', 'leaf', 'folia'],
+        'minecraftVersions': <String>['26.4.1'],
       },
       <String, Object?>{
         'type': 'github',

@@ -28,61 +28,63 @@ test('metadata without usable data is unsupported and never compiles an older co
   assert.match(result.errors[0], /no usable data for 26\.2/)
 })
 
-test('installed 26.4 codecs round-trip every vanilla packet fixture shipped in the gameplay archive', () => {
-  const fixtures = new URL('../vendor/minecraft-protocol/test/fixtures/java264/packet.json', import.meta.url)
-  const packets = JSON.parse(readFileSync(fixtures, 'utf8'))
-  assert.ok(packets.length > 0)
-  for (const { state, toClient, name, hex } of packets) {
-    const reader = protocol.createDeserializer({ version: '26.4', state, isServer: !toClient })
-    const writer = protocol.createSerializer({ version: '26.4', state, isServer: toClient })
-    try {
-      const frame = Buffer.from(hex, 'hex')
-      const { data, metadata } = reader.parsePacketBuffer(frame)
-      assert.equal(metadata.size, frame.length, name)
-      assert.equal(data.name, name)
-      assert.equal(writer.createPacketBuffer(data).toString('hex'), hex, name)
-    } finally {
-      reader.destroy()
-      writer.destroy()
+for (const version of ['26.4', '26.4.1']) {
+  test(`installed ${version} codecs round-trip every vanilla packet fixture shipped in the gameplay archive`, () => {
+    const fixtures = new URL('../vendor/minecraft-protocol/test/fixtures/java264/packet.json', import.meta.url)
+    const packets = JSON.parse(readFileSync(fixtures, 'utf8'))
+    assert.ok(packets.length > 0)
+    for (const { state, toClient, name, hex } of packets) {
+      const reader = protocol.createDeserializer({ version, state, isServer: !toClient })
+      const writer = protocol.createSerializer({ version, state, isServer: toClient })
+      try {
+        const frame = Buffer.from(hex, 'hex')
+        const { data, metadata } = reader.parsePacketBuffer(frame)
+        assert.equal(metadata.size, frame.length, name)
+        assert.equal(data.name, name)
+        assert.equal(writer.createPacketBuffer(data).toString('hex'), hex, name)
+      } finally {
+        reader.destroy()
+        writer.destroy()
+      }
     }
-  }
-})
-
-test('installed 26.4 codec decodes villager metadata serializer 18', () => {
-  const decoder = protocol.createDeserializer({ version: '26.4', state: 'play', isServer: false })
-  try {
-    const frame = Buffer.from([0x66, 1, 17, 18, 2, 3, 4, 0xff])
-    const decoded = decoder.proto.parsePacketBuffer('packet', frame)
-    assert.equal(decoded.metadata.size, frame.length)
-    assert.equal(decoded.data.name, 'entity_metadata')
-    assert.deepEqual(decoded.data.params.metadata, [
-      { key: 17, type: 'villager_data', value: { villagerType: 2, villagerProfession: 3, level: 4 } }
-    ])
-  } finally {
-    decoder.destroy()
-  }
-})
-
-test('26.4 rejects an alias to a tested release even when its codecs compile', async () => {
-  const result = await protocolCapability('26.4', layers())
-  assert.equal(result.status, 'unsupported')
-  assert.match(result.errors[0], /26.4 requires native registry data/)
-})
-
-test('26.4 doctor rejects codecs that compile but cannot decode a native nullableVarInt', async () => {
-  const dependencies = layers()
-  const data = dependencies.data()
-  data.version = { minecraftVersion: '26.4', version: 778 }
-  dependencies.data = () => data
-  dependencies.mineflayer.testedVersions = ['26.4']
-  dependencies.protocol.createDeserializer = () => ({
-    destroy() {},
-    parsePacketBuffer() { throw new Error('ctx.nullableVarInt is not a function') }
   })
-  const result = await protocolCapability('26.4', dependencies)
-  assert.equal(result.status, 'unsupported')
-  assert.deepEqual(result.errors, ['play.toServer: ctx.nullableVarInt is not a function'])
-})
+
+  test(`installed ${version} codec decodes villager metadata serializer 18`, () => {
+    const decoder = protocol.createDeserializer({ version, state: 'play', isServer: false })
+    try {
+      const frame = Buffer.from([0x66, 1, 17, 18, 2, 3, 4, 0xff])
+      const decoded = decoder.proto.parsePacketBuffer('packet', frame)
+      assert.equal(decoded.metadata.size, frame.length)
+      assert.equal(decoded.data.name, 'entity_metadata')
+      assert.deepEqual(decoded.data.params.metadata, [
+        { key: 17, type: 'villager_data', value: { villagerType: 2, villagerProfession: 3, level: 4 } }
+      ])
+    } finally {
+      decoder.destroy()
+    }
+  })
+
+  test(`${version} rejects an alias to a tested release even when its codecs compile`, async () => {
+    const result = await protocolCapability(version, layers())
+    assert.equal(result.status, 'unsupported')
+    assert.equal(result.errors[0], `${version} requires native registry data; minecraft-data resolved 26.1`)
+  })
+
+  test(`${version} doctor rejects codecs that compile but cannot decode a native nullableVarInt`, async () => {
+    const dependencies = layers()
+    const data = dependencies.data()
+    data.version = { minecraftVersion: version }
+    dependencies.data = () => data
+    dependencies.mineflayer.testedVersions = [version]
+    dependencies.protocol.createDeserializer = () => ({
+      destroy() {},
+      parsePacketBuffer() { throw new Error('ctx.nullableVarInt is not a function') }
+    })
+    const result = await protocolCapability(version, dependencies)
+    assert.equal(result.status, 'unsupported')
+    assert.deepEqual(result.errors, ['play.toServer: ctx.nullableVarInt is not a function'])
+  })
+}
 
 test('offline capability requires Mineflayer support in addition to data and codecs', async () => {
   const dependencies = layers()
@@ -143,7 +145,7 @@ test('dependency and lookup failures retain structured target evidence', async (
 })
 
 for (const [version, resolved, protocol] of [
-  ['1.21.11', '1.21.11', 774], ['26.1', '26.1', 775], ['26.1.2', '26.1', 775], ['26.4', '26.4', 778]
+  ['1.21.11', '1.21.11', 774], ['26.1', '26.1', 775], ['26.1.2', '26.1', 775], ['26.4', '26.4', 778], ['26.4.1', '26.4.1', 779]
 ]) {
   test(`${version} compiles installed codecs without connecting and reports real resolution`, async () => {
     const result = await protocolCapability(version)
@@ -173,11 +175,11 @@ test('doctor separates dependency health from target support and retains untarge
   assert.equal(ordinaryReport.status, 'passed')
   assert.equal('protocolCapability' in ordinaryReport, false)
   assert.equal('dependencyStatus' in ordinaryReport, false)
-  for (const version of ['1.21.11', '26.1.2', '26.2', '26.3', '26.4']) {
+  for (const version of ['1.21.11', '26.1.2', '26.2', '26.3', '26.4', '26.4.1']) {
     const targeted = spawnSync(process.execPath, [cli, 'doctor', '--version', version, '--json'], { encoding: 'utf8', timeout: 15000 })
-    assert.equal(targeted.status, ['1.21.11', '26.1.2', '26.4'].includes(version) ? 0 : 1, targeted.stderr)
+    assert.equal(targeted.status, ['1.21.11', '26.1.2', '26.4', '26.4.1'].includes(version) ? 0 : 1, targeted.stderr)
     const report = JSON.parse(targeted.stdout)
-    assert.equal(report.checks.find(check => check.name === 'prismarine-viewer').assetVersion, ({ '1.21.11': '1.21.4', '26.1.2': '26.1', '26.4': '26.4' })[version] ?? null)
+    assert.equal(report.checks.find(check => check.name === 'prismarine-viewer').assetVersion, ({ '1.21.11': '1.21.4', '26.1.2': '26.1', '26.4': '26.4', '26.4.1': '26.4' })[version] ?? null)
     assert.equal(report.dependencyStatus, 'passed')
     assert.equal(report.protocolCapability.requestedVersion, version)
   }
