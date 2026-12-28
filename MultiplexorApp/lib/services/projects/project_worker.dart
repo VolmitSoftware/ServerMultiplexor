@@ -81,6 +81,9 @@ class ProjectWorker {
   final Map<String, String> _sourceHashes = <String, String>{};
   final Map<String, String> _toolchain = <String, String>{};
   final Map<String, Object> _declarationFailures = <String, Object>{};
+
+  /// Projects whose files could not be read. No build that needs one can run.
+  final Set<String> _unreadable = <String>{};
   late final ProjectJavaHomes _javaHomes;
   late ProjectPlan plan;
   late final List<Map<String, Object?>> jobs;
@@ -530,11 +533,18 @@ class ProjectWorker {
           _tagHashes[sourceId] = await projectTagFingerprint(
             origin.gitDirectory,
           );
-          ProjectSourceTree tree = await indexProjectSources(
-            origin.directory,
-            boundary: origin.boundary,
-            cache: store.sourceIndex(origin.directory),
-          );
+          ProjectSourceTree tree;
+          try {
+            tree = await indexProjectSources(
+              origin.directory,
+              boundary: origin.boundary,
+              cache: store.sourceIndex(origin.directory),
+            );
+          } on FileSystemException catch (error, trace) {
+            _unreadable.add(sourceId);
+            _recordFailure(sourceId, 'sources', error, trace);
+            continue;
+          }
           _trees[sourceId] = tree;
           _sourceHashes[sourceId] = tree.hash;
           if (source.definitionHash.isNotEmpty &&
@@ -556,9 +566,14 @@ class ProjectWorker {
       if (declarations.existsSync()) await declarations.delete(recursive: true);
     }
     final inputPaths = <String, String>{};
+    final unreadableInputs = <String, Object>{};
     for (final owner in projects.values) {
       final origin = _origins[owner.id];
-      if (origin == null || owner.sourceInputs.isEmpty) continue;
+      if (origin == null ||
+          owner.sourceInputs.isEmpty ||
+          _unreadable.contains(owner.id)) {
+        continue;
+      }
       ProjectRepository? repository;
       if (!origin.source.isWorkingTree) {
         repository = await ProjectRepository.open(owner.directory);
@@ -598,16 +613,29 @@ class ProjectWorker {
         }
         if (cancelled) return;
         inputPaths[input.key] = path;
-        final tree = await indexProjectSources(
-          path,
-          boundary: boundary,
-          filterSources: false,
-          cache: store.sourceIndex(path),
-        );
-        _inputTrees[input.key] = tree;
-        _inputHashes[input.key] = tree.hash;
+        try {
+          final tree = await indexProjectSources(
+            path,
+            boundary: boundary,
+            filterSources: false,
+            cache: store.sourceIndex(path),
+          );
+          _inputTrees[input.key] = tree;
+          _inputHashes[input.key] = tree.hash;
+        } on FileSystemException catch (error, trace) {
+          unreadableInputs[input.key] = error;
+          _workerLog('$relative input: $error\n$trace');
+        }
+      }
+      for (final relative in owner.sourceInputs) {
+        final key = ProjectSourceInput(owner.sourceRoot, relative).key;
+        final error = unreadableInputs[key];
+        if (error == null) continue;
+        _unreadable.add(owner.id);
+        _recordFailure(owner.id, 'input $relative', error);
       }
     }
+    plan = _replan(projects, requested);
     await _snapshot();
   }
 
@@ -710,15 +738,24 @@ class ProjectWorker {
     } on ProjectSourceChangedException {
       rethrow;
     } catch (error, trace) {
-      _declarationFailures[sourceId] = error;
-      File log = _declarationLog(sourceId);
-      log.parent.createSync(recursive: true);
-      log.writeAsStringSync(
-        '${projectErrorText(error)}\n',
-        mode: FileMode.append,
-      );
-      _workerLog('$sourceId declaration: $error\n$trace');
+      _recordFailure(sourceId, 'declaration', error, trace);
     }
+  }
+
+  void _recordFailure(
+    String project,
+    String step,
+    Object error, [
+    StackTrace? trace,
+  ]) {
+    _declarationFailures[project] = error;
+    File log = _declarationLog(project);
+    log.parent.createSync(recursive: true);
+    log.writeAsStringSync(
+      '${projectErrorText(error)}\n',
+      mode: FileMode.append,
+    );
+    _workerLog('$project $step: $error${trace == null ? '' : '\n$trace'}');
   }
 
   Future<BuildProject> _declare(
@@ -772,7 +809,7 @@ class ProjectWorker {
       String targetId = key.split(':').last;
       Object? failure = _declarationFailures[projectId];
       if (failure != null) {
-        _reject(key, '$failure', _declarationLog(projectId));
+        _reject(key, '$failure', log: _declarationLog(projectId));
       } else if (!projects[projectId]!.targets.any(
         (ProjectTarget target) => target.id == targetId,
       )) {
@@ -784,8 +821,26 @@ class ProjectWorker {
         job['finishedAt'] = DateTime.now().toUtc().toIso8601String();
       } else {
         try {
-          ProjectPlan(projects, <String>[key]);
-          declared.add(key);
+          ProjectPlan wanted = ProjectPlan(projects, <String>[key]);
+          String? source = wanted
+              .sourcesFor(projectId)
+              .where(_unreadable.contains)
+              .firstOrNull;
+          if (source != null) {
+            _reject(
+              key,
+              '${_declarationFailures[source]}',
+              log: _declarationLog(source),
+            );
+          } else if (wanted.keys.any(
+            (String needed) => wanted
+                .sourcesFor(wanted.projectFor(needed).id)
+                .any(_unreadable.contains),
+          )) {
+            _reject(key, 'A required build did not succeed', status: 'blocked');
+          } else {
+            declared.add(key);
+          }
         } on FormatException catch (error) {
           _reject(key, 'Cannot plan $key: ${error.message}');
         }
@@ -794,12 +849,17 @@ class ProjectWorker {
     return ProjectPlan(projects, declared);
   }
 
-  void _reject(String key, String error, [File? log]) {
+  void _reject(
+    String key,
+    String error, {
+    File? log,
+    String status = 'failed',
+  }) {
     Map<String, Object?> job = jobs.firstWhere(
       (Map<String, Object?> job) => job['key'] == key,
     );
     if (job['status'] == 'failed') return;
-    job['status'] = 'failed';
+    job['status'] = status;
     job['error'] = error;
     if (log != null) job['logPath'] = log.path;
     job['finishedAt'] = DateTime.now().toUtc().toIso8601String();

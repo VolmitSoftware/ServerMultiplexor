@@ -1021,10 +1021,14 @@ done
           <String>['app:one'],
         );
         expect(await ProjectWorker(store, state).execute(), 1);
-        expect(state['error'], isNotNull);
+        Map<String, Object?> job = projectObject(
+          (state['jobs'] as List<Object?>).single,
+        );
+        expect(job['status'], 'failed');
+        expect(job['error'], isNotNull);
         expect(
-          projectObject((state['jobs'] as List<Object?>).single)['logPath'],
-          isNull,
+          Directory(ProjectWorkspace(store, 'app', 'one').tree).existsSync(),
+          isFalse,
         );
       }
     },
@@ -1996,6 +2000,64 @@ done
       contains('Cannot read broken targets'),
     );
     expect(File(jobs['broken:one']!['logPath'] as String).existsSync(), isTrue);
+    expect(jobs['consumer:one']!['status'], 'blocked');
+    expect(jobs['app:one']!['status'], 'succeeded');
+  }, skip: Platform.isWindows);
+
+  test('a link out of the source root fails only what needs it', () async {
+    void linkOut(String path) {
+      Directory outside = Directory(p.join(fixture.path, 'outside'))
+        ..createSync(recursive: true);
+      Link(path).createSync(outside.path, recursive: true);
+    }
+
+    BuildProject broken = project('broken', <Map<String, Object?>>[
+      target('one'),
+    ]);
+    linkOut(p.join(broken.directory, '.deps', 'library'));
+    linkOut(p.join(fixture.path, 'sources', 'shared', 'library'));
+    Directory(
+      p.join(fixture.path, 'sources', 'assets'),
+    ).createSync(recursive: true);
+    List<BuildProject> projects = <BuildProject>[
+      broken,
+      project(
+        'composite',
+        <Map<String, Object?>>[target('one')],
+        sources: <String>['broken'],
+      ),
+      project('consumer', <Map<String, Object?>>[
+        target('one', dependencies: <String>['broken:one']),
+      ]),
+      project(
+        'guide',
+        <Map<String, Object?>>[target('one')],
+        inputs: <String>['shared'],
+      ),
+      project(
+        'manual',
+        <Map<String, Object?>>[target('one')],
+        inputs: <String>['shared'],
+      ),
+      project(
+        'app',
+        <Map<String, Object?>>[target('one')],
+        inputs: <String>['assets'],
+      ),
+    ];
+    Map<String, Object?> state = run('linked', projects, <String>[
+      for (BuildProject item in projects) '${item.id}:one',
+    ]);
+    expect(await ProjectWorker(store, state).execute(), 1);
+    Map<String, Map<String, Object?>> jobs = jobsByKey(state);
+    for (String id in <String>['broken', 'composite', 'guide', 'manual']) {
+      expect(jobs['$id:one']!['status'], 'failed', reason: id);
+      expect(
+        jobs['$id:one']!['error'],
+        contains('Source link leaves the registered source root'),
+      );
+      expect(File(jobs['$id:one']!['logPath'] as String).existsSync(), isTrue);
+    }
     expect(jobs['consumer:one']!['status'], 'blocked');
     expect(jobs['app:one']!['status'], 'succeeded');
   }, skip: Platform.isWindows);
